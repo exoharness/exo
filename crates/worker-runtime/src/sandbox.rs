@@ -119,6 +119,13 @@ impl CloudflareBackend {
             request.lifecycle.idle_ttl.is_some_and(|ttl| !ttl.is_zero()),
             "Cloudflare sandboxes require a positive idle timeout"
         );
+        ensure!(
+            request
+                .spec
+                .resources
+                .is_none_or(|shape| shape.cpu_millis.is_none()),
+            "Cloudflare sandboxes do not support fractional CPU quotas"
+        );
         request.spec.image = self
             .0
             .call(HostRequest::Sandbox {

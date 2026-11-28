@@ -187,7 +187,8 @@ Use `SandboxResourceShape::new_with_cpu_millis(500, 1024)` for half a core and
 1 GiB of RAM. Firecracker rounds the guest vCPU count up and enforces the exact
 host quota with cgroup v2. CPU grants below 10 millicores are rejected.
 Read `cpu_millis()` when accounting for CPU reservations; `vcpu_count` describes
-the guest topology. The existing whole-vCPU constructor retains its behavior.
+the guest topology. With Lima, use a bridge built from the same Exo version
+when requesting a fractional CPU quota.
 
 Call `host_resource_reservation(resources, None)` before acquisition or growth.
 It returns the full host reservation using `memory_overhead_percent` (10% by default).

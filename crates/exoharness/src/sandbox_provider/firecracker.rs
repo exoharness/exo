@@ -1319,7 +1319,10 @@ impl FirecrackerSandboxBackend {
         let lease = captured?;
         clock?;
 
-        let resource_grant = source.live_resource_grant()?;
+        let resource_grant = (source.resource_grant.is_some()
+            || source.runtime.growth_capacity.is_some())
+        .then(|| balloon::resources(&source))
+        .transpose()?;
         Ok(CapturedSnapshot {
             manifest: FirecrackerSnapshotManifest {
                 format_version: SNAPSHOT_FORMAT_VERSION,
@@ -1733,16 +1736,14 @@ impl ManagedSandboxBackend for FirecrackerSandboxBackend {
             }
             None => None,
         };
-        let resources = saved.map_or(resources, |grant| max_resources(grant, resources));
-        SandboxResourceShape::new_with_cpu_millis(
-            resources.cpu_millis(),
-            u32::try_from(
-                self.shared
-                    .config
-                    .memory_footprint_mib(resources.memory_mib.get()),
-            )?,
-        )
-        .context("Firecracker host memory reservation overflow")
+        let mut reservation = saved.map_or(resources, |grant| max_resources(grant, resources));
+        reservation.memory_mib = u32::try_from(
+            self.shared
+                .config
+                .memory_footprint_mib(reservation.memory_mib.get()),
+        )?
+        .try_into()?;
+        Ok(reservation)
     }
 
     fn with_external_proxy(
@@ -2479,7 +2480,8 @@ impl Shared {
                     // TODO: Reapply memory limits on warm adoption even when nothing grew.
                     // Changing memory_overhead_percent across restarts can leave memory.max
                     // inconsistent with host_resource_reservation.
-                    self.initialize_resources(&machine.record).await?;
+                    self.initialize_resources(&machine.record, Some(resources.cpu_millis()))
+                        .await?;
                     return Ok(machine);
                 }
                 self.host_fingerprint
@@ -2518,7 +2520,7 @@ impl Shared {
             GuestClient::new(Arc::clone(self), machine.vsock_path.clone())
                 .sync_clock()
                 .await?;
-            self.initialize_resources(&machine.record).await?;
+            self.initialize_resources(&machine.record, None).await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -2569,7 +2571,11 @@ impl Shared {
         Ok(machine)
     }
 
-    async fn initialize_resources(self: &Arc<Self>, record: &MachineRecord) -> Result<()> {
+    async fn initialize_resources(
+        self: &Arc<Self>,
+        record: &MachineRecord,
+        adopted_boot_cpu_millis: Option<u32>,
+    ) -> Result<()> {
         if record.runtime.growth_capacity.is_some() {
             let resources = balloon::resources(record)?;
             let deadline = balloon::deadline(resources.memory_mib.get());
@@ -2584,11 +2590,12 @@ impl Shared {
                         // A journaled expansion can precede the host-limit writes.
                         balloon::apply_host_memory_limits(&config, &cgroup, resources)?;
                     }
-                    // A journaled quota-only increase may leave the guest vCPU count unchanged.
-                    let cpu_max = cgroup.join("cpu.max");
-                    let quota = balloon::cpu_quota(resources.cpu_millis());
-                    if fs::read_to_string(&cpu_max)?.trim() != quota {
-                        fs::write(cpu_max, quota)?;
+                    if adopted_boot_cpu_millis.is_some_and(|boot| resources.cpu_millis() > boot) {
+                        let cpu_max = cgroup.join("cpu.max");
+                        let quota = balloon::cpu_quota(resources.cpu_millis());
+                        if fs::read_to_string(&cpu_max)?.trim() != quota {
+                            fs::write(cpu_max, quota)?;
+                        }
                     }
                     balloon::initialize_until(&config, record, deadline)
                 })
@@ -3148,12 +3155,16 @@ fn max_resources(left: SandboxResourceShape, right: SandboxResourceShape) -> San
 }
 
 fn validate_resource_shape(resources: SandboxResourceShape) -> Result<()> {
-    ensure!(
-        resources.cpu_millis() >= balloon::MIN_CPU_MILLIS
-            && resources.cpu_millis().div_ceil(1000) == u32::from(resources.vcpu_count.get()),
-        "Firecracker CPU quota must be at least {} millicores and round up to the guest vCPU count",
-        balloon::MIN_CPU_MILLIS,
-    );
+    if let Some(cpu_millis) = resources.cpu_millis {
+        let millis = cpu_millis.get();
+        ensure!(
+            millis >= balloon::MIN_CPU_MILLIS
+                && !millis.is_multiple_of(1000)
+                && millis.div_ceil(1000) == u32::from(resources.vcpu_count.get()),
+            "Firecracker cpu_millis must be a fractional quota of at least {} millicores that rounds up to the guest vCPU count",
+            balloon::MIN_CPU_MILLIS,
+        );
+    }
     if resources.vcpu_count.get() > 32 {
         bail!("Firecracker vCPU count must be between 1 and 32");
     }
@@ -3484,7 +3495,7 @@ fn machine_from_record(config: &FirecrackerConfig, record: MachineRecord) -> Mac
 
 impl MachineRecord {
     fn live_resource_grant(&self) -> Result<Option<SandboxResourceShape>> {
-        if self.runtime.growth_capacity.is_none() && self.resource_grant.is_none() {
+        if self.runtime.growth_capacity.is_none() {
             return Ok(None);
         }
         Ok(Some(balloon::resources(self)?))

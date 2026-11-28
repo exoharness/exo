@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
+use std::hash::{Hash, Hasher};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::ops::Bound;
 use std::path::PathBuf;
@@ -812,11 +813,11 @@ pub struct DurableFileSystem {
     pub mode: FileSystemMountMode,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SandboxResourceShape {
     pub vcpu_count: NonZeroU8,
     pub memory_mib: NonZeroU32,
-    /// Optional host CPU quota. When present, the guest vCPU count is its ceiling in cores.
+    /// Fractional host CPU quota. Omit for whole cores; the guest vCPU count rounds up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_millis: Option<NonZeroU32>,
 }
@@ -850,6 +851,18 @@ impl SandboxResourceShape {
     pub fn cpu_millis(self) -> u32 {
         self.cpu_millis
             .map_or_else(|| u32::from(self.vcpu_count.get()) * 1000, NonZeroU32::get)
+    }
+}
+
+impl Hash for SandboxResourceShape {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Whole-core hashes identify persisted sandboxes. Zero cannot start a legacy vCPU count.
+        if let Some(cpu_millis) = self.cpu_millis {
+            0_u8.hash(state);
+            cpu_millis.hash(state);
+        }
+        self.vcpu_count.hash(state);
+        self.memory_mib.hash(state);
     }
 }
 
@@ -1646,7 +1659,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sandbox_cpu_quota_round_trips_without_changing_whole_cpu_requests() {
+    fn sandbox_cpu_quota_preserves_whole_core_identity_and_wire_format() {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+        #[derive(Hash)]
+        struct LegacyResources {
+            vcpu_count: NonZeroU8,
+            memory_mib: NonZeroU32,
+        }
+
         let whole = r#"{"vcpu_count":1,"memory_mib":1024}"#;
         let shape: SandboxResourceShape = serde_json::from_str(whole).unwrap();
         assert_eq!(shape.cpu_millis(), 1000);
@@ -1655,10 +1676,22 @@ mod tests {
             SandboxResourceShape::new_with_cpu_millis(1000, 1024)
         );
         assert_eq!(serde_json::to_string(&shape).unwrap(), whole);
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        assert_eq!(
+            hasher.hash_one(shape),
+            hasher.hash_one(LegacyResources {
+                vcpu_count: shape.vcpu_count,
+                memory_mib: shape.memory_mib,
+            }),
+        );
 
         let fractional = r#"{"vcpu_count":2,"memory_mib":1024,"cpu_millis":1500}"#;
         let shape = SandboxResourceShape::new_with_cpu_millis(1500, 1024).unwrap();
         assert_eq!(shape.vcpu_count.get(), 2);
+        assert_ne!(
+            hasher.hash_one(shape),
+            hasher.hash_one(SandboxResourceShape::new(2, 1024).unwrap())
+        );
         assert_eq!(serde_json::to_string(&shape).unwrap(), fractional);
         assert_eq!(
             serde_json::from_str::<SandboxResourceShape>(fractional).unwrap(),
