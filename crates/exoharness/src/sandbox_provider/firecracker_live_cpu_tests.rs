@@ -180,7 +180,7 @@ async fn live_cpu_and_memory_grow_from_small_request_to_node_capacity() -> Resul
         let cgroup = firecracker_cgroup_dir(&config, &id);
         assert_eq!(
             fs::read_to_string(cgroup.join("cpu.max"))?.trim(),
-            balloon::cpu_quota(capacity.vcpu_count.get())
+            balloon::cpu_quota(capacity.cpu_millis())
         );
         let reservation = backend.host_resource_reservation(capacity, None)?;
         assert_eq!(

@@ -411,6 +411,13 @@ impl SmolvmSandboxBackend {
     /// or creating a machine. The default binary probe above only selects which
     /// runtime to use; it does not decide which features a request needs.
     async fn require_capabilities(&self, request: &SandboxRequest) -> Result<()> {
+        ensure!(
+            request
+                .spec
+                .resources
+                .is_none_or(|shape| shape.cpu_millis.is_none()),
+            "SmolVM does not support fractional CPU quotas"
+        );
         let protected = request.policy.requires_proxy() || self.external_proxy.is_some();
         if protected {
             ensure!(

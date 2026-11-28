@@ -19,7 +19,10 @@ fn command(argv: &[&str]) -> SandboxCommand {
     }
 }
 
-async fn assert_cpu_grant(handle: &dyn ManagedSandboxHandle, count: u8) -> anyhow::Result<()> {
+async fn assert_cpu_grant(
+    handle: &dyn ManagedSandboxHandle,
+    grant: SandboxResourceShape,
+) -> anyhow::Result<()> {
     #[derive(serde::Deserialize)]
     struct ProviderState {
         machine_id: String,
@@ -33,8 +36,9 @@ async fn assert_cpu_grant(handle: &dyn ManagedSandboxHandle, count: u8) -> anyho
         .join("cpu.max");
     assert_eq!(
         std::fs::read_to_string(quota)?.trim(),
-        format!("{} 100000", u32::from(count) * 100_000)
+        format!("{} 100000", grant.cpu_millis() * 100)
     );
+    let count = grant.vcpu_count;
     let output = handle
         .exec(&command(&[
             "python3",
@@ -76,7 +80,7 @@ async fn firecracker_memory_growth_retries_and_restores() -> anyhow::Result<()> 
         },
         spec: SandboxSpec {
             image: "docker.io/library/python:3.14-alpine".into(),
-            resources: SandboxResourceShape::new(1, 512),
+            resources: SandboxResourceShape::new_with_cpu_millis(500, 512),
             default_workdir: "/workspace".into(),
             tcp_ports: vec![],
             mounts: vec![],
@@ -85,7 +89,14 @@ async fn firecracker_memory_growth_retries_and_restores() -> anyhow::Result<()> 
     };
     let result = async {
         let mut handle = backend.acquire(request.clone()).await?;
-        assert_cpu_grant(handle.as_ref(), 1).await?;
+        let initial = request.spec.resources.unwrap();
+        assert_cpu_grant(handle.as_ref(), initial).await?;
+        assert_eq!(
+            backend
+                .host_resource_reservation(initial, None)?
+                .cpu_millis(),
+            500
+        );
         let mut process = handle
             .start_process(&command(&[
                 "/bin/sh",
@@ -96,7 +107,13 @@ async fn firecracker_memory_growth_retries_and_restores() -> anyhow::Result<()> 
         let mut ready = [0; 5];
         process.stdout.read_exact(&mut ready).await?;
         assert_eq!(&ready, b"ready");
-        let expanded = SandboxResourceShape::new(2, 1024).unwrap();
+        let whole_core = SandboxResourceShape::new(1, 512).unwrap();
+        assert!(matches!(handle.expand_resources(whole_core).await?,
+            exoharness::SandboxResourceUpdate::Applied { grant } if grant == whole_core));
+        assert_cpu_grant(handle.as_ref(), whole_core).await?;
+        assert!(handle.expand_resources(initial).await.is_err());
+
+        let expanded = SandboxResourceShape::new_with_cpu_millis(1500, 1024).unwrap();
         let expanded_reservation = backend.host_resource_reservation(expanded, None)?;
         assert!(
             expanded_reservation.memory_mib
@@ -115,7 +132,7 @@ async fn firecracker_memory_growth_retries_and_restores() -> anyhow::Result<()> 
                 .is_err()
         );
         assert_eq!(handle.live_resource_grant().await?, Some(expanded));
-        assert_cpu_grant(handle.as_ref(), expanded.vcpu_count.get()).await?;
+        assert_cpu_grant(handle.as_ref(), expanded).await?;
         process.stdin.write_all(b"retained\n").await?;
         process.stdin.close().await?;
         let mut retained = String::new();
@@ -162,7 +179,7 @@ print('verified-768-MiB')
                 .acquire_from_snapshot(request.clone(), snapshot.clone())
                 .await?;
             assert_eq!(handle.live_resource_grant().await?, Some(expanded));
-            assert_cpu_grant(handle.as_ref(), expanded.vcpu_count.get()).await?;
+            assert_cpu_grant(handle.as_ref(), expanded).await?;
             let output = handle
                 .exec(&command(&[
                     "/bin/sh",

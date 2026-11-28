@@ -295,6 +295,13 @@ impl CliContainerSandboxBackend {
     }
 
     async fn prepare_request(&self, request: SandboxRequest) -> Result<SandboxRequest> {
+        ensure!(
+            request
+                .spec
+                .resources
+                .is_none_or(|shape| shape.cpu_millis.is_none()),
+            "container sandboxes do not support fractional CPU quotas"
+        );
         validate_durable_file_system_mounts(
             &request.spec.mounts,
             &request.spec.durable_file_systems,
@@ -878,6 +885,13 @@ impl ManagedSandboxBackend for LocalProcessSandboxBackend {
     ) -> SandboxResult<Arc<dyn ManagedSandboxHandle>> {
         (|| -> Result<()> {
             request.policy.validate_basic("local process")?;
+            ensure!(
+                request
+                    .spec
+                    .resources
+                    .is_none_or(|shape| shape.cpu_millis.is_none()),
+                "local process sandboxes do not support fractional CPU quotas"
+            );
             ensure!(
                 request.policy.networking == SandboxNetworkPolicy::Unrestricted,
                 "local process does not support policy.networking.disabled"

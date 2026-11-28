@@ -816,6 +816,9 @@ pub struct DurableFileSystem {
 pub struct SandboxResourceShape {
     pub vcpu_count: NonZeroU8,
     pub memory_mib: NonZeroU32,
+    /// Optional host CPU quota. When present, the guest vCPU count is its ceiling in cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_millis: Option<NonZeroU32>,
 }
 
 pub const DEFAULT_SANDBOX_VCPU_COUNT: u8 = 2;
@@ -829,7 +832,24 @@ impl SandboxResourceShape {
         Some(Self {
             vcpu_count: NonZeroU8::new(vcpu_count)?,
             memory_mib: NonZeroU32::new(memory_mib)?,
+            cpu_millis: None,
         })
+    }
+
+    /// Specify CPU in millicores. For example, 500 millicores gets one guest vCPU.
+    pub fn new_with_cpu_millis(cpu_millis: u32, memory_mib: u32) -> Option<Self> {
+        let vcpu_count = u8::try_from(cpu_millis.div_ceil(1000)).ok()?;
+        let mut shape = Self::new(vcpu_count, memory_mib)?;
+        if !cpu_millis.is_multiple_of(1000) {
+            shape.cpu_millis = NonZeroU32::new(cpu_millis);
+        }
+        Some(shape)
+    }
+
+    /// CPU quota in millicores, including for shapes specified in whole vCPUs.
+    pub fn cpu_millis(self) -> u32 {
+        self.cpu_millis
+            .map_or_else(|| u32::from(self.vcpu_count.get()) * 1000, NonZeroU32::get)
     }
 }
 
@@ -840,6 +860,7 @@ impl Default for SandboxResourceShape {
                 .expect("default sandbox vCPU count must be positive"),
             memory_mib: NonZeroU32::new(DEFAULT_SANDBOX_MEMORY_MIB)
                 .expect("default sandbox memory must be positive"),
+            cpu_millis: None,
         }
     }
 }
@@ -1623,6 +1644,27 @@ pub(crate) fn initial_secret_revision() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_cpu_quota_round_trips_without_changing_whole_cpu_requests() {
+        let whole = r#"{"vcpu_count":1,"memory_mib":1024}"#;
+        let shape: SandboxResourceShape = serde_json::from_str(whole).unwrap();
+        assert_eq!(shape.cpu_millis(), 1000);
+        assert_eq!(
+            Some(shape),
+            SandboxResourceShape::new_with_cpu_millis(1000, 1024)
+        );
+        assert_eq!(serde_json::to_string(&shape).unwrap(), whole);
+
+        let fractional = r#"{"vcpu_count":2,"memory_mib":1024,"cpu_millis":1500}"#;
+        let shape = SandboxResourceShape::new_with_cpu_millis(1500, 1024).unwrap();
+        assert_eq!(shape.vcpu_count.get(), 2);
+        assert_eq!(serde_json::to_string(&shape).unwrap(), fractional);
+        assert_eq!(
+            serde_json::from_str::<SandboxResourceShape>(fractional).unwrap(),
+            shape
+        );
+    }
 
     #[test]
     fn turn_started_preserves_user_and_accepts_older_events() {

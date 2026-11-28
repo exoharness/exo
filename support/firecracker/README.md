@@ -183,6 +183,12 @@ and completes only after the guest confirms the requested online count.
 Capacity is bounded by the jailer allocation, KVM, and Firecracker's 32-vCPU maximum.
 Existing VMs and RAM snapshots retain their boot geometry when detected capacity changes.
 
+Use `SandboxResourceShape::new_with_cpu_millis(500, 1024)` for half a core and
+1 GiB of RAM. Firecracker rounds the guest vCPU count up and enforces the exact
+host quota with cgroup v2. CPU grants below 10 millicores are rejected.
+Read `cpu_millis()` when accounting for CPU reservations; `vcpu_count` describes
+the guest topology. The existing whole-vCPU constructor retains its behavior.
+
 Call `host_resource_reservation(resources, None)` before acquisition or growth.
 It returns the full host reservation using `memory_overhead_percent` (10% by default).
 Before restore, pass `Some(&snapshot)` to reserve at least its saved CPU and memory
