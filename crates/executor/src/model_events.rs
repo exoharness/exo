@@ -62,10 +62,13 @@ fn build_usage_record(
         completion_tokens: usage.and_then(|u| u.completion_tokens),
         prompt_cached_tokens: usage.and_then(|u| u.prompt_cached_tokens),
         prompt_cache_creation_tokens: usage.and_then(|u| u.prompt_cache_creation_tokens),
+        prompt_cache_creation_5m_tokens: usage.and_then(|u| u.prompt_cache_creation_5m_tokens),
+        prompt_cache_creation_1h_tokens: usage.and_then(|u| u.prompt_cache_creation_1h_tokens),
         completion_reasoning_tokens: usage.and_then(|u| u.completion_reasoning_tokens),
         cost_usd,
         ttft_ms: response.ttft.map(|d| d.as_millis() as u64),
         duration_ms: response.duration.map(|d| d.as_millis() as u64),
+        ..Default::default()
     }))
 }
 
@@ -73,6 +76,7 @@ fn build_usage_record(
 mod tests {
     use super::*;
 
+    // Tool-only steps must preserve cache TTL usage, including zero, for downstream pricing.
     #[test]
     fn tool_only_responses_retain_usage_and_provider_cost() {
         let response = ModelResponse {
@@ -89,6 +93,8 @@ mod tests {
             usage: Some(lingua::UniversalUsage {
                 prompt_tokens: Some(12),
                 completion_tokens: Some(3),
+                prompt_cache_creation_5m_tokens: Some(0),
+                prompt_cache_creation_1h_tokens: Some(8),
                 ..Default::default()
             }),
             model: Some("model".into()),
@@ -108,6 +114,8 @@ mod tests {
         };
         assert!(messages.is_empty());
         assert_eq!(usage.prompt_tokens, Some(12));
+        assert_eq!(usage.prompt_cache_creation_5m_tokens, Some(0));
+        assert_eq!(usage.prompt_cache_creation_1h_tokens, Some(8));
         assert_eq!(usage.cost_usd, Some(0.0));
         assert!(
             matches!(&events[1], EventData::ToolRequested { tool_call_id, .. } if tool_call_id == "call")

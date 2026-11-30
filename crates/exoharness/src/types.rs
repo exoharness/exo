@@ -557,6 +557,14 @@ pub struct UsageRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_creation_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_creation_5m_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_creation_1h_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_creation_30m_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_creation_12h_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_reasoning_tokens: Option<i64>,
     /// Cost in USD, computed at call time from the price table baked into
     /// this binary. `None` if the model is not in the table.
@@ -1780,6 +1788,36 @@ mod tests {
         }
     }
 
+    // Persisted usage predates TTL breakdowns and must remain readable without inventing counts.
+    #[test]
+    fn messages_event_deserializes_usage_without_cache_ttls() {
+        let value = serde_json::json!({
+            "type": "messages",
+            "messages": [],
+            "response_id": null,
+            "usage": {
+                "model": "model",
+                "prompt_cache_creation_tokens": 100,
+            },
+        });
+        let event: EventData = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), value);
+        let EventData::Messages {
+            usage: Some(usage), ..
+        } = event
+        else {
+            panic!("expected usage");
+        };
+        assert_eq!(
+            *usage,
+            UsageRecord {
+                model: "model".into(),
+                prompt_cache_creation_tokens: Some(100),
+                ..Default::default()
+            }
+        );
+    }
+
     #[test]
     fn tool_result_event_deserializes_without_result_field() {
         let json = serde_json::json!({
@@ -1794,6 +1832,7 @@ mod tests {
         }
     }
 
+    // TTL counts, including explicit zero, must survive event serialization and replay.
     #[test]
     fn messages_event_serializes_usage_when_present() {
         let event = EventData::Messages {
@@ -1803,6 +1842,10 @@ mod tests {
                 model: "claude-sonnet-4-6".to_string(),
                 prompt_tokens: Some(100),
                 completion_tokens: Some(50),
+                prompt_cache_creation_5m_tokens: Some(0),
+                prompt_cache_creation_1h_tokens: Some(20),
+                prompt_cache_creation_30m_tokens: Some(30),
+                prompt_cache_creation_12h_tokens: Some(40),
                 cost_usd: Some(0.001),
                 ..Default::default()
             })),
@@ -1820,7 +1863,16 @@ mod tests {
         assert!((usage.get("cost_usd").and_then(Value::as_f64).unwrap() - 0.001).abs() < 1e-9);
         // Round-trip back through the legacy-event parser
         let parsed: EventData = serde_json::from_value(value).expect("round-trip parse");
-        assert!(matches!(parsed, EventData::Messages { usage: Some(_), .. }));
+        let EventData::Messages {
+            usage: expected, ..
+        } = event
+        else {
+            panic!("expected usage");
+        };
+        let EventData::Messages { usage: actual, .. } = parsed else {
+            panic!("expected usage");
+        };
+        assert_eq!(actual, expected);
     }
 
     #[test]
