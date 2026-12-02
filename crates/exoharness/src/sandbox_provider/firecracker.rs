@@ -423,9 +423,9 @@ impl FirecrackerHostFingerprint {
     fn validate_resources(&self, resources: SandboxResourceShape) -> Result<()> {
         if let Some(capacity) = self.growth_capacity {
             ensure!(
-                resources.vcpu_count <= capacity.resources.vcpu_count,
-                "requested CPUs exceed sandbox allocation capacity {}",
-                capacity.resources.vcpu_count
+                resources.cpu_millis() <= capacity.resources.cpu_millis(),
+                "requested CPUs exceed sandbox allocation capacity of {} millicores",
+                capacity.resources.cpu_millis()
             );
             ensure!(
                 resources.memory_mib <= capacity.resources.memory_mib,
@@ -1319,7 +1319,10 @@ impl FirecrackerSandboxBackend {
         let lease = captured?;
         clock?;
 
-        let resource_grant = source.live_resource_grant()?;
+        let resource_grant = (source.resource_grant.is_some()
+            || source.runtime.growth_capacity.is_some())
+        .then(|| balloon::resources(&source))
+        .transpose()?;
         Ok(CapturedSnapshot {
             manifest: FirecrackerSnapshotManifest {
                 format_version: SNAPSHOT_FORMAT_VERSION,
@@ -1719,6 +1722,7 @@ impl ManagedSandboxBackend for FirecrackerSandboxBackend {
         resources: SandboxResourceShape,
         snapshot: Option<&SnapshotPayload>,
     ) -> Result<SandboxResourceShape> {
+        validate_resource_shape(resources)?;
         let saved = match snapshot {
             Some(payload) if payload.format == SnapshotFormat::FirecrackerFilesystemRef => {
                 filesystem::resource_grant(payload)?
@@ -1732,19 +1736,14 @@ impl ManagedSandboxBackend for FirecrackerSandboxBackend {
             }
             None => None,
         };
-        let resources = saved.map_or(resources, |grant| SandboxResourceShape {
-            vcpu_count: grant.vcpu_count.max(resources.vcpu_count),
-            memory_mib: grant.memory_mib.max(resources.memory_mib),
-        });
-        SandboxResourceShape::new(
-            resources.vcpu_count.get(),
-            u32::try_from(
-                self.shared
-                    .config
-                    .memory_footprint_mib(resources.memory_mib.get()),
-            )?,
-        )
-        .context("Firecracker host memory reservation overflow")
+        let mut reservation = saved.map_or(resources, |grant| max_resources(grant, resources));
+        reservation.memory_mib = u32::try_from(
+            self.shared
+                .config
+                .memory_footprint_mib(reservation.memory_mib.get()),
+        )?
+        .try_into()?;
+        Ok(reservation)
     }
 
     fn with_external_proxy(
@@ -2481,7 +2480,8 @@ impl Shared {
                     // TODO: Reapply memory limits on warm adoption even when nothing grew.
                     // Changing memory_overhead_percent across restarts can leave memory.max
                     // inconsistent with host_resource_reservation.
-                    self.initialize_resources(&machine.record).await?;
+                    self.initialize_resources(&machine.record, Some(resources.cpu_millis()))
+                        .await?;
                     return Ok(machine);
                 }
                 self.host_fingerprint
@@ -2520,7 +2520,7 @@ impl Shared {
             GuestClient::new(Arc::clone(self), machine.vsock_path.clone())
                 .sync_clock()
                 .await?;
-            self.initialize_resources(&machine.record).await?;
+            self.initialize_resources(&machine.record, None).await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -2571,7 +2571,11 @@ impl Shared {
         Ok(machine)
     }
 
-    async fn initialize_resources(self: &Arc<Self>, record: &MachineRecord) -> Result<()> {
+    async fn initialize_resources(
+        self: &Arc<Self>,
+        record: &MachineRecord,
+        adopted_boot_cpu_millis: Option<u32>,
+    ) -> Result<()> {
         if record.runtime.growth_capacity.is_some() {
             let resources = balloon::resources(record)?;
             let deadline = balloon::deadline(resources.memory_mib.get());
@@ -2586,11 +2590,12 @@ impl Shared {
                         // A journaled expansion can precede the host-limit writes.
                         balloon::apply_host_memory_limits(&config, &cgroup, resources)?;
                     }
-                    if resources.vcpu_count.get() > record.runtime.vcpu_count {
-                        fs::write(
-                            cgroup.join("cpu.max"),
-                            balloon::cpu_quota(resources.vcpu_count.get()),
-                        )?;
+                    if adopted_boot_cpu_millis.is_some_and(|boot| resources.cpu_millis() > boot) {
+                        let cpu_max = cgroup.join("cpu.max");
+                        let quota = balloon::cpu_quota(resources.cpu_millis());
+                        if fs::read_to_string(&cpu_max)?.trim() != quota {
+                            fs::write(cpu_max, quota)?;
+                        }
                     }
                     balloon::initialize_until(&config, record, deadline)
                 })
@@ -2687,11 +2692,11 @@ impl Shared {
             |(_, runtime)| runtime.clone(),
         );
         let resource_grant = resource_grant
-            .or_else(|| runtime.growth_capacity.map(|_| resources))
-            .map(|grant| SandboxResourceShape {
-                vcpu_count: grant.vcpu_count.max(resources.vcpu_count),
-                memory_mib: grant.memory_mib.max(resources.memory_mib),
-            });
+            .or_else(|| {
+                (runtime.growth_capacity.is_some() || resources.cpu_millis.is_some())
+                    .then_some(resources)
+            })
+            .map(|grant| max_resources(grant, resources));
         balloon::validate_grant(&runtime, resource_grant)?;
         self.host_fingerprint
             .validate_resources(resource_grant.unwrap_or(resources))?;
@@ -3139,7 +3144,27 @@ fn firecracker_host_fingerprint(
     })
 }
 
+fn max_resources(left: SandboxResourceShape, right: SandboxResourceShape) -> SandboxResourceShape {
+    let mut resources = if left.cpu_millis() >= right.cpu_millis() {
+        left
+    } else {
+        right
+    };
+    resources.memory_mib = left.memory_mib.max(right.memory_mib);
+    resources
+}
+
 fn validate_resource_shape(resources: SandboxResourceShape) -> Result<()> {
+    if let Some(cpu_millis) = resources.cpu_millis {
+        let millis = cpu_millis.get();
+        ensure!(
+            millis >= balloon::MIN_CPU_MILLIS
+                && !millis.is_multiple_of(1000)
+                && millis.div_ceil(1000) == u32::from(resources.vcpu_count.get()),
+            "Firecracker cpu_millis must be a fractional quota of at least {} millicores that rounds up to the guest vCPU count",
+            balloon::MIN_CPU_MILLIS,
+        );
+    }
     if resources.vcpu_count.get() > 32 {
         bail!("Firecracker vCPU count must be between 1 and 32");
     }
@@ -3440,6 +3465,10 @@ fn hash_runtime_fingerprint(hasher: &mut Sha256, runtime: &FirecrackerRuntimeFin
         hasher.update(capacity.resources.vcpu_count.get().to_le_bytes());
         hasher.update(capacity.resources.memory_mib.get().to_le_bytes());
         hasher.update(capacity.memory_slot_size_mib.to_le_bytes());
+        if let Some(cpu_millis) = capacity.resources.cpu_millis {
+            hash_snapshot_string(hasher, "cpu_millis");
+            hasher.update(cpu_millis.get().to_le_bytes());
+        }
     }
     hasher.update([u8::from(runtime.allow_guest_root)]);
     hash_snapshot_string(
@@ -4747,7 +4776,7 @@ fn spawn_jailed_firecracker(
     let host_uid = jailer_uid(config, record)?;
     let resources = balloon::resources(record)?;
     let memory_max = config.memory_footprint_mib(resources.memory_mib.get()) * 1024 * 1024;
-    let cpu_max = balloon::cpu_quota(resources.vcpu_count.get());
+    let cpu_max = balloon::cpu_quota(resources.cpu_millis());
     // Always use the matching jailer: it creates the mount/PID namespaces and
     // cgroup, then drops to a unique unprivileged UID before execing Firecracker.
     // https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md#jailer-operation
