@@ -802,26 +802,68 @@ fn lock_restore_destinations(targets: &[(PathBuf, Option<PathBuf>)]) -> Result<V
     Ok(locks)
 }
 
-fn grow_workspace(path: &Path, size: u64) -> Result<()> {
-    let disk = OpenOptions::new().write(true).open(path)?;
-    if disk.metadata()?.len() >= size {
-        return Ok(());
+#[cfg(target_os = "linux")]
+fn run_workspace_tool(
+    disk: &File,
+    uid: u32,
+    program: &str,
+    args: &[&str],
+    allowed_status: &[i32],
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let fd = disk.as_raw_fd();
+    let mut command = Command::new(trusted_host_command(program)?);
+    command
+        .env_clear()
+        .uid(uid)
+        .gid(uid)
+        .args(args)
+        .arg(format!("/proc/self/fd/{fd}"));
+    // SAFETY: the child only makes syscalls and the disk descriptor stays open until it exits.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1
+                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
-    let output = Command::new(trusted_host_command("e2fsck")?)
-        .arg("-pf")
-        .arg(path)
+    let output = command
         .output()
-        .context("checking the staged Firecracker workspace")?;
+        .with_context(|| format!("running {program}"))?;
     ensure!(
-        matches!(output.status.code(), Some(0 | 1)),
-        "e2fsck failed for the staged Firecracker workspace ({}): {}{}",
+        output
+            .status
+            .code()
+            .is_some_and(|code| allowed_status.contains(&code)),
+        "{program} failed for the staged Firecracker workspace ({}): {}{}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn grow_workspace(path: &Path, size: u64, uid: u32) -> Result<()> {
+    let disk = OpenOptions::new().read(true).write(true).open(path)?;
+    if disk.metadata()?.len() >= size {
+        return Ok(());
+    }
+    // The parsers operate on guest-controlled data. Give the VM's unprivileged
+    // UID access to this copy via an open descriptor, leaving the parent private.
+    chown(path, Some(uid), Some(uid))?;
+    run_workspace_tool(&disk, uid, "e2fsck", &["-pf"], &[0, 1])?;
     disk.set_len(size)?;
-    run_checked("resize2fs", &[&path.to_string_lossy()])
-        .context("growing the staged Firecracker workspace")
+    run_workspace_tool(&disk, uid, "resize2fs", &[], &[0])
+}
+
+#[cfg(not(target_os = "linux"))]
+fn grow_workspace(_path: &Path, _size: u64, _uid: u32) -> Result<()> {
+    bail!("Firecracker workspace growth requires Linux")
 }
 
 fn install_disks(
@@ -838,12 +880,7 @@ fn install_disks(
         if let Some(workspace) = &record.workspace_id {
             targets.push((
                 root.join("workspace.ext4"),
-                Some(
-                    config
-                        .state_root
-                        .join("workspaces")
-                        .join(format!("{workspace}.ext4")),
-                ),
+                Some(workspace_disk(config, workspace)),
             ));
         }
         for (index, mount) in request.spec.mounts.iter().enumerate() {
@@ -873,7 +910,7 @@ fn install_disks(
             .is_some_and(|name| name == "workspace.ext4")
             && let Some(size) = request.spec.durable_file_systems[0].size_bytes
         {
-            grow_workspace(&jailed, size.get())?;
+            grow_workspace(&jailed, size.get(), jailer_uid(config, record)?)?;
         }
         File::open(&jailed)?.sync_all()?;
         if let Some(target) = target {

@@ -1594,6 +1594,30 @@ impl FirecrackerSandboxBackend {
                 })?;
         }
 
+        if !pre_staged
+            && let Some(workspace) = request.spec.durable_file_systems.first()
+            && let Some(size) = workspace.size_bytes
+        {
+            let path = workspace_disk(
+                &self.shared.config,
+                &workspace_id(&request.sandbox_id, &workspace.name),
+            );
+            match tokio::fs::metadata(&path).await {
+                Ok(metadata) if metadata.len() < size.get() => {
+                    return Err(crate::SandboxFailure::InvalidRequest {
+                        message: "growing an existing Firecracker workspace requires a filesystem checkpoint restore".into(),
+                    }
+                    .into());
+                }
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("checking workspace disk {}", path.display()))
+                        .into());
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+
         if let Some(state) = request
             .provider_state
             .as_ref()
@@ -2663,13 +2687,7 @@ impl Shared {
                 .spec
                 .durable_file_systems
                 .first()
-                .map(|file_system| {
-                    stable_id(&format!(
-                        "{}\n{}",
-                        request.sandbox_id.as_str(),
-                        file_system.name
-                    ))
-                })
+                .map(|file_system| workspace_id(&request.sandbox_id, &file_system.name))
         } else {
             None
         };
@@ -3380,6 +3398,17 @@ fn binary_version(path: &Path) -> Result<String> {
         .find(|part| part.starts_with('v') && part[1..].contains('.'))
         .map(str::to_string)
         .ok_or_else(|| anyhow!("could not parse version from {}", path.display()))
+}
+
+fn workspace_id(sandbox_id: &str, name: &str) -> String {
+    stable_id(&format!("{sandbox_id}\n{name}"))
+}
+
+fn workspace_disk(config: &FirecrackerConfig, id: &str) -> PathBuf {
+    config
+        .state_root
+        .join("workspaces")
+        .join(format!("{id}.ext4"))
 }
 
 fn machine_id(sandbox_id: &str, spec_hash: &str) -> String {
@@ -4622,37 +4651,19 @@ fn prepare_and_launch_blocking(
     fs::set_permissions(&overlay, Permissions::from_mode(0o600))?;
 
     if let Some(workspace_id) = record.workspace_id.as_ref() {
-        let workspace = config
-            .state_root
-            .join("workspaces")
-            .join(format!("{workspace_id}.ext4"));
+        let workspace = workspace_disk(config, workspace_id);
         let jailed_workspace = root.join("workspace.ext4");
-        if !pre_staged {
-            let requested_size = request.spec.durable_file_systems[0].size_bytes;
-            if !workspace.try_exists()? {
-                let size = match requested_size {
-                    Some(size) => size.get(),
-                    None => gib_bytes(config.workspace_size_gib, "workspace")?,
-                };
-                let file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&workspace)
-                    .with_context(|| {
-                        format!(
-                            "creating Firecracker workspace disk {}",
-                            workspace.display()
-                        )
-                    })?;
-                file.set_len(size)?;
-                run_checked("mkfs.ext4", &["-q", "-F", &workspace.to_string_lossy()])?;
-                fs::set_permissions(&workspace, Permissions::from_mode(0o600))?;
-            } else if let Some(size) = requested_size {
-                ensure!(
-                    fs::metadata(&workspace)?.len() >= size.get(),
-                    "growing an existing Firecracker workspace requires a filesystem checkpoint restore"
-                );
-            }
+        if !pre_staged && !workspace.try_exists()? {
+            let size = match request.spec.durable_file_systems[0].size_bytes {
+                Some(size) => size.get(),
+                None => gib_bytes(config.workspace_size_gib, "workspace")?,
+            };
+            let directory = workspace.parent().context("workspace disk has no parent")?;
+            let staged = tempfile::NamedTempFile::new_in(directory)?;
+            staged.as_file().set_len(size)?;
+            run_checked("mkfs.ext4", &["-q", "-F", &staged.path().to_string_lossy()])?;
+            staged.as_file().sync_all()?;
+            staged.persist_noclobber(&workspace)?;
         }
         link_durable_disk(&workspace, &jailed_workspace, pre_staged)?;
         chown(&jailed_workspace, Some(host_uid), Some(host_uid))?;

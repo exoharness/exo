@@ -404,14 +404,16 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
     let config = native_config(temp.path().join("a"), &image);
     let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
     let mut request = native_request(&config, "retained", &image)?;
-    request.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(128 * MIB);
+    request.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(4096);
+    assert!(backend.acquire(request.clone()).await.is_err());
 
+    request.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(128 * MIB);
     let original = backend.acquire(request.clone()).await?;
     shell(
         &original,
         "printf root > /tmp/root-marker; printf repo > /repo/repo-marker; \
          printf workspace > /workspace/workspace-marker; \
-         dd if=/dev/zero of=/workspace/initial bs=1M count=32 status=none",
+         dd if=/dev/zero of=/workspace/initial bs=1M count=32",
     )
     .await?;
     let free_kib = "df -Pk /workspace | awk 'NR == 2 {print $4}'";
@@ -421,13 +423,21 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
         "the new write must exceed old free space"
     );
     request.provider_state = original.provider_state();
+    let mut target = request.clone();
+    target.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(256 * MIB);
+    let rejected = backend
+        .acquire(target.clone())
+        .await
+        .err()
+        .context("ordinary acquire must reject workspace growth")?;
+    assert!(format!("{rejected:#}").contains("requires a filesystem checkpoint restore"));
+    assert_eq!(shell(&original, "cat /tmp/root-marker").await?, "root");
+
     let snapshot = backend
         .suspend(request.clone(), crate::SnapshotKind::Filesystem)
         .await?;
     drop(original);
 
-    let mut target = request.clone();
-    target.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(256 * MIB);
     let grown = backend
         .acquire_from_snapshot(target.clone(), snapshot.clone())
         .await?;
@@ -448,7 +458,7 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
     shell(
         &grown,
         "test \"$(wc -c </workspace/initial)\" -eq 33554432; \
-         dd if=/dev/zero of=/workspace/additional bs=1M count=80 status=none; \
+         dd if=/dev/zero of=/workspace/additional bs=1M count=80; \
          printf after-grow >>/workspace/additional",
     )
     .await?;
