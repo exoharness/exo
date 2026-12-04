@@ -2787,6 +2787,7 @@ esac"#,
                 name: "cache".into(),
                 mount_path: "/cache".into(),
                 mode: crate::FileSystemMountMode::ReadWrite,
+                size_bytes: None,
             });
         let error = backend
             .acquire_from_snapshot(unsupported, payload.clone())
@@ -2865,6 +2866,7 @@ esac"#,
             name: "cache".into(),
             mount_path: "/cache".into(),
             mode: crate::FileSystemMountMode::ReadWrite,
+            size_bytes: None,
         }];
         let err = reject_unsupported_spec(&spec, &policy, &spec.image)
             .unwrap_err()

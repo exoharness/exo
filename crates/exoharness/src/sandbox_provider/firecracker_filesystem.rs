@@ -55,7 +55,15 @@ impl FilesystemLayout {
     fn from_spec(spec: &SandboxSpec) -> Self {
         Self {
             workdir: spec.default_workdir.clone(),
-            workspaces: spec.durable_file_systems.clone(),
+            workspaces: spec
+                .durable_file_systems
+                .iter()
+                .cloned()
+                .map(|mut workspace| {
+                    workspace.size_bytes = None;
+                    workspace
+                })
+                .collect(),
             mounts: spec
                 .mounts
                 .iter()
@@ -794,6 +802,28 @@ fn lock_restore_destinations(targets: &[(PathBuf, Option<PathBuf>)]) -> Result<V
     Ok(locks)
 }
 
+fn grow_workspace(path: &Path, size: u64) -> Result<()> {
+    let disk = OpenOptions::new().write(true).open(path)?;
+    if disk.metadata()?.len() >= size {
+        return Ok(());
+    }
+    let output = Command::new(trusted_host_command("e2fsck")?)
+        .arg("-pf")
+        .arg(path)
+        .output()
+        .context("checking the staged Firecracker workspace")?;
+    ensure!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "e2fsck failed for the staged Firecracker workspace ({}): {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    disk.set_len(size)?;
+    run_checked("resize2fs", &[&path.to_string_lossy()])
+        .context("growing the staged Firecracker workspace")
+}
+
 fn install_disks(
     config: &FirecrackerConfig,
     record: &MachineRecord,
@@ -838,6 +868,13 @@ fn install_disks(
         }
         copy_sparse_reflink(source, &jailed)?;
         fs::set_permissions(&jailed, Permissions::from_mode(0o600))?;
+        if jailed
+            .file_name()
+            .is_some_and(|name| name == "workspace.ext4")
+            && let Some(size) = request.spec.durable_file_systems[0].size_bytes
+        {
+            grow_workspace(&jailed, size.get())?;
+        }
         File::open(&jailed)?.sync_all()?;
         if let Some(target) = target {
             installed.targets.push((jailed, target));
