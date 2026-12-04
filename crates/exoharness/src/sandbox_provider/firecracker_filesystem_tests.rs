@@ -13,6 +13,7 @@ fn fixture(config: &FirecrackerConfig) -> Result<SnapshotPayload> {
             mounts: vec![],
         },
         disk_sizes: vec![4],
+        source_workspace: None,
     };
     let directory = manifest.directory(config);
     fs::create_dir_all(&directory)?;
@@ -444,6 +445,31 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
         .await?;
     drop(original);
 
+    let workspace = workspace_disk(
+        &config,
+        &workspace_id(
+            &request.sandbox_id,
+            &request.spec.durable_file_systems[0].name,
+        ),
+    );
+    assert!(workspace.is_file());
+    let capture = backend.filesystem_snapshot_files(snapshot.clone()).await?;
+    let missing = capture.disks[1].with_extension("missing");
+    fs::rename(&capture.disks[1], &missing)?;
+    let rejected = backend
+        .reclaim_suspended_workspace(&request.sandbox_id, snapshot.clone())
+        .await;
+    fs::rename(missing, &capture.disks[1])?;
+    assert!(rejected.is_err());
+    assert!(workspace.is_file());
+    drop(capture);
+    assert!(
+        backend
+            .reclaim_suspended_workspace(&request.sandbox_id, snapshot.clone())
+            .await?
+    );
+    assert!(!workspace.exists());
+
     let grown = backend
         .acquire_from_snapshot(target.clone(), snapshot.clone())
         .await?;
@@ -477,6 +503,12 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
         .suspend(target.clone(), crate::SnapshotKind::Filesystem)
         .await?;
     drop(grown);
+    assert!(
+        !backend
+            .reclaim_suspended_workspace(&request.sandbox_id, snapshot.clone())
+            .await?
+    );
+    assert!(workspace.is_file());
     // A smaller grant is a minimum and must leave the grown filesystem intact.
     target.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(128 * MIB);
     let restored = backend

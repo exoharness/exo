@@ -98,6 +98,25 @@ impl FilesystemLayout {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WorkspaceSource {
+    device: u64,
+    inode: u64,
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+}
+
+impl From<&fs::Metadata> for WorkspaceSource {
+    fn from(metadata: &fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            modified_seconds: metadata.mtime(),
+            modified_nanoseconds: metadata.mtime_nsec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FilesystemManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resource_grant: Option<SandboxResourceShape>,
@@ -107,6 +126,8 @@ struct FilesystemManifest {
     base_image_sha256: String,
     layout: FilesystemLayout,
     disk_sizes: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_workspace: Option<WorkspaceSource>,
 }
 
 pub(super) fn resource_grant(payload: &SnapshotPayload) -> Result<Option<SandboxResourceShape>> {
@@ -254,6 +275,11 @@ fn capture_disks(
                 .push(fs::metadata(temporary.path().join(name))?.len());
         }
         if suspend {
+            if !manifest.layout.workspaces.is_empty() {
+                manifest.source_workspace = Some(WorkspaceSource::from(&fs::metadata(
+                    root.join("workspace.ext4"),
+                )?));
+            }
             publish_capture(config, temporary.path(), &manifest)?;
         }
         Ok(())
@@ -287,6 +313,49 @@ impl FirecrackerSandboxBackend {
         tokio::task::spawn_blocking(move || open_capture(&config, payload)).await?
     }
 
+    /// Reclaims the detached workspace of a published suspension. Callers must first
+    /// commit the checkpoint reference so the verified capture can be found on restore.
+    pub async fn reclaim_suspended_workspace(
+        &self,
+        sandbox_id: &str,
+        payload: SnapshotPayload,
+    ) -> Result<bool> {
+        let manifest = FilesystemManifest::from_payload(&payload)?;
+        ensure!(
+            manifest.sandbox_id == sandbox_id,
+            "checkpoint belongs to another sandbox"
+        );
+        let Some(source) = manifest.source_workspace.as_ref() else {
+            return Ok(false);
+        };
+        let Some(workspace) = manifest.layout.workspaces.first() else {
+            return Ok(false);
+        };
+        let _guard = self.shared.lifecycle_locks.lock_sandbox(sandbox_id).await;
+        let config = self.shared.config.clone();
+        let path = workspace_disk(&config, &workspace_id(sandbox_id, &workspace.name));
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || {
+            let _capture = open_capture(&config, payload)?;
+            let _disk_lock = capture_store::exclusive_lock(&path.with_extension("lock"))?;
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            if !metadata.is_file()
+                || metadata.nlink() != 1
+                || WorkspaceSource::from(&metadata) != source
+            {
+                return Ok(false);
+            }
+            fs::remove_file(&path)?;
+            File::open(path.parent().context("workspace has no parent directory")?)?.sync_all()?;
+            Ok(true)
+        })
+        .await?
+    }
+
     /// Imports verified, stable disk files, in capture order, onto this worker's XFS.
     /// Used by the hosted sandbox service for durable checkpoint recovery.
     pub async fn import_filesystem_snapshot(
@@ -302,6 +371,7 @@ impl FirecrackerSandboxBackend {
                 return Err(anyhow::anyhow!("filesystem import disk set is incomplete").into());
             }
             manifest.key = new_capture_key();
+            manifest.source_workspace = None;
             let (temporary, _staging_lease) = manifest.staging_directory(&config)?;
             prepare_imported_base(
                 &config,
@@ -590,6 +660,7 @@ pub(super) async fn snapshot_filesystem(
                 )?,
                 layout,
                 disk_sizes: Vec::new(),
+                source_workspace: None,
             };
             capture_disks(
                 &capture_shared.config,
