@@ -3047,13 +3047,24 @@ fn validate_request(mut request: FirecrackerRequest) -> Result<FirecrackerReques
             if file_system.mode == FileSystemMountMode::ReadOnly {
                 bail!("Firecracker durable workspace must be read-write");
             }
-            if file_system.mount_path != request.spec.default_workdir {
-                bail!(
-                    "Firecracker durable workspace path {:?} must match the default workdir {:?}",
-                    file_system.mount_path,
-                    request.spec.default_workdir
-                );
-            }
+            let mount = Path::new(&file_system.mount_path);
+            let workdir = Path::new(&request.spec.default_workdir);
+            ensure!(
+                mount.is_absolute()
+                    && mount != Path::new("/")
+                    && !file_system.mount_path.contains('\0')
+                    && !file_system.mount_path.chars().any(char::is_whitespace)
+                    && workdir.starts_with(mount)
+                    && [mount, workdir]
+                        .iter()
+                        .all(|path| path.components().all(|part| {
+                            matches!(
+                                part,
+                                std::path::Component::RootDir | std::path::Component::Normal(_)
+                            )
+                        })),
+                "Firecracker durable workspace must be an absolute non-root path containing the default workdir"
+            );
         }
         _ => bail!("Firecracker supports at most one durable file system"),
     }
@@ -4903,7 +4914,7 @@ fn firecracker_vm_configuration(
     boot_args.push_str(&request.spec.default_workdir);
     if record.workspace_id.is_some() {
         boot_args.push_str(" exo_workspace=");
-        boot_args.push_str(&request.spec.default_workdir);
+        boot_args.push_str(&request.spec.durable_file_systems[0].mount_path);
     }
     let mut drives = vec![
         FirecrackerDrive {

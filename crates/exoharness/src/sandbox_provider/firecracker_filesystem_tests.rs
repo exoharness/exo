@@ -401,9 +401,14 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
     const MIB: u64 = 1024 * 1024;
     let temp = tempfile::Builder::new().prefix("exo-fs-").tempdir()?;
     let image = std::env::var("FIRECRACKER_IMAGE")?;
-    let config = native_config(temp.path().join("a"), &image);
+    let config = FirecrackerConfig {
+        allow_guest_root: false,
+        ..native_config(temp.path().join("a"), &image)
+    };
     let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
     let mut request = native_request(&config, "retained", &image)?;
+    request.spec.default_workdir = "/tmp/home/workspace".into();
+    request.spec.durable_file_systems[0].mount_path = "/tmp".into();
     request.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(4096);
     assert!(backend.acquire(request.clone()).await.is_err());
 
@@ -411,12 +416,13 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
     let original = backend.acquire(request.clone()).await?;
     shell(
         &original,
-        "printf root > /tmp/root-marker; printf repo > /repo/repo-marker; \
-         printf workspace > /workspace/workspace-marker; \
-         dd if=/dev/zero of=/workspace/initial bs=1M count=32",
+        "printf repo > /repo/repo-marker; \
+         printf workspace > /tmp/home/workspace/workspace-marker; \
+         printf cache > /tmp/home/cache; printf scratch > /tmp/scratch; \
+         dd if=/dev/zero of=/tmp/home/workspace/initial bs=1M count=32",
     )
     .await?;
-    let free_kib = "df -Pk /workspace | awk 'NR == 2 {print $4}'";
+    let free_kib = "df -Pk /tmp | awk 'NR == 2 {print $4}'";
     let before: u64 = shell(&original, free_kib).await?.trim().parse()?;
     assert!(
         before < 80 * 1024,
@@ -431,7 +437,7 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
         .err()
         .context("ordinary acquire must reject workspace growth")?;
     assert!(format!("{rejected:#}").contains("requires a filesystem checkpoint restore"));
-    assert_eq!(shell(&original, "cat /tmp/root-marker").await?, "root");
+    assert_eq!(shell(&original, "cat /tmp/home/cache").await?, "cache");
 
     let snapshot = backend
         .suspend(request.clone(), crate::SnapshotKind::Filesystem)
@@ -450,16 +456,16 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
     assert_eq!(
         shell(
             &grown,
-            "cat /tmp/root-marker /repo/repo-marker /workspace/workspace-marker"
+            "cat /repo/repo-marker /tmp/home/workspace/workspace-marker /tmp/home/cache /tmp/scratch"
         )
         .await?,
-        "rootrepoworkspace"
+        "repoworkspacecachescratch"
     );
     shell(
         &grown,
-        "test \"$(wc -c </workspace/initial)\" -eq 33554432; \
-         dd if=/dev/zero of=/workspace/additional bs=1M count=80; \
-         printf after-grow >>/workspace/additional",
+        "test \"$(wc -c </tmp/home/workspace/initial)\" -eq 33554432; \
+         dd if=/dev/zero of=/tmp/home/workspace/additional bs=1M count=80; \
+         printf after-grow >>/tmp/home/workspace/additional",
     )
     .await?;
 
@@ -477,7 +483,7 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
         .acquire_from_snapshot(target.clone(), grown_snapshot.clone())
         .await?;
     assert_eq!(
-        shell(&restored, "tail -c 10 /workspace/additional").await?,
+        shell(&restored, "tail -c 10 /tmp/home/workspace/additional").await?,
         "after-grow"
     );
     let final_free: u64 = shell(&restored, free_kib).await?.trim().parse()?;
