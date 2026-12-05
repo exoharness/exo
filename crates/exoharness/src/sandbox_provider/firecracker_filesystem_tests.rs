@@ -415,6 +415,13 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
 
     request.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(128 * MIB);
     let original = backend.acquire(request.clone()).await?;
+    let workspace_name = &request.spec.durable_file_systems[0].name;
+    assert!(
+        backend
+            .delete_detached_workspace(&request.sandbox_id, workspace_name)
+            .await
+            .is_err()
+    );
     shell(
         &original,
         "printf repo > /repo/repo-marker; \
@@ -525,6 +532,13 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
     );
     backend.terminate(target).await?;
     drop(restored);
+    assert!(workspace.is_file());
+    for _ in 0..2 {
+        backend
+            .delete_detached_workspace(&request.sandbox_id, workspace_name)
+            .await?;
+        assert!(!workspace.exists());
+    }
     backend.delete_snapshot(grown_snapshot).await?;
     backend.delete_snapshot(snapshot).await?;
     Ok(())

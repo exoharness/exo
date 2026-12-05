@@ -302,6 +302,29 @@ pub(super) fn delete_capture(config: &FirecrackerConfig, payload: SnapshotPayloa
     capture_store::delete(&FilesystemManifest::from_payload(&payload)?.directory(config))
 }
 
+fn remove_workspace_disk(path: &Path, source: Option<&WorkspaceSource>) -> Result<bool> {
+    let _disk_lock = capture_store::exclusive_lock(&path.with_extension("lock"))?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let detached = metadata.is_file() && metadata.nlink() == 1;
+    if let Some(source) = source
+        && (!detached || &WorkspaceSource::from(&metadata) != source)
+    {
+        return Ok(false);
+    }
+    ensure!(
+        detached,
+        "workspace disk is still attached or invalid: {}",
+        path.display()
+    );
+    fs::remove_file(path)?;
+    File::open(path.parent().context("workspace has no parent directory")?)?.sync_all()?;
+    Ok(true)
+}
+
 impl FirecrackerSandboxBackend {
     /// Opens the immutable files referenced by a filesystem snapshot for upload.
     /// Used by the hosted sandbox service for durable checkpoint uploads.
@@ -331,27 +354,30 @@ impl FirecrackerSandboxBackend {
         let Some(workspace) = manifest.layout.workspaces.first() else {
             return Ok(false);
         };
-        let _guard = self.shared.lifecycle_locks.lock_sandbox(sandbox_id).await;
+        let guard = self.shared.lifecycle_locks.lock_sandbox(sandbox_id).await;
+        let path = workspace_disk(
+            &self.shared.config,
+            &workspace_id(sandbox_id, &workspace.name),
+        );
         let config = self.shared.config.clone();
-        let path = workspace_disk(&config, &workspace_id(sandbox_id, &workspace.name));
         let source = source.clone();
         tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             let _capture = open_capture(&config, payload)?;
-            let _disk_lock = capture_store::exclusive_lock(&path.with_extension("lock"))?;
-            let metadata = match fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(error.into()),
-            };
-            if !metadata.is_file()
-                || metadata.nlink() != 1
-                || WorkspaceSource::from(&metadata) != source
-            {
-                return Ok(false);
-            }
-            fs::remove_file(&path)?;
-            File::open(path.parent().context("workspace has no parent directory")?)?.sync_all()?;
-            Ok(true)
+            remove_workspace_disk(&path, Some(&source))
+        })
+        .await?
+    }
+
+    /// Deletes the detached disk after destructive termination. The caller must
+    /// own the sandbox lifecycle and have fenced any replacement allocation.
+    pub async fn delete_detached_workspace(&self, sandbox_id: &str, name: &str) -> Result<()> {
+        let guard = self.shared.lifecycle_locks.lock_sandbox(sandbox_id).await;
+        let path = workspace_disk(&self.shared.config, &workspace_id(sandbox_id, name));
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            remove_workspace_disk(&path, None)?;
+            Ok(())
         })
         .await?
     }
