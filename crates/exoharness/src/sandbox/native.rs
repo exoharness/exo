@@ -1084,6 +1084,9 @@ fn validate_durable_file_system_mounts(
 
 pub(crate) fn validate_durable_file_systems(file_systems: &[DurableFileSystem]) -> Result<()> {
     for (index, file_system) in file_systems.iter().enumerate() {
+        if file_system.size_bytes.is_some() {
+            bail!("durable file system size overrides require Firecracker");
+        }
         if file_system.name.trim().is_empty() {
             bail!("durable file system name must not be empty");
         }
@@ -3039,6 +3042,7 @@ mod tests {
                     name: "reference".into(),
                     mount_path: "/reference".into(),
                     mode: crate::FileSystemMountMode::ReadOnly,
+                    size_bytes: None,
                 }],
             },
             lifecycle: Default::default(),
