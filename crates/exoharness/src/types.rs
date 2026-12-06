@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
-use std::num::{NonZeroU8, NonZeroU32};
+use std::hash::{Hash, Hasher};
+use std::num::{NonZeroU8, NonZeroU32, NonZeroU64};
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -805,11 +806,27 @@ pub struct FileSystemMount {
     pub internal: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DurableFileSystem {
     pub name: String,
     pub mount_path: String,
     pub mode: FileSystemMountMode,
+    /// Minimum backing size requested for a Firecracker workspace, in bytes.
+    /// Growth of an existing workspace requires a filesystem checkpoint restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<NonZeroU64>,
+}
+
+impl Hash for DurableFileSystem {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.mount_path.hash(state);
+        self.mode.hash(state);
+        // Preserve the identity of existing sandboxes with no size override.
+        if let Some(size) = self.size_bytes {
+            size.hash(state);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]

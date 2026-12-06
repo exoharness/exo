@@ -55,7 +55,15 @@ impl FilesystemLayout {
     fn from_spec(spec: &SandboxSpec) -> Self {
         Self {
             workdir: spec.default_workdir.clone(),
-            workspaces: spec.durable_file_systems.clone(),
+            workspaces: spec
+                .durable_file_systems
+                .iter()
+                .cloned()
+                .map(|mut workspace| {
+                    workspace.size_bytes = None;
+                    workspace
+                })
+                .collect(),
             mounts: spec
                 .mounts
                 .iter()
@@ -90,6 +98,25 @@ impl FilesystemLayout {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WorkspaceSource {
+    device: u64,
+    inode: u64,
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+}
+
+impl From<&fs::Metadata> for WorkspaceSource {
+    fn from(metadata: &fs::Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            modified_seconds: metadata.mtime(),
+            modified_nanoseconds: metadata.mtime_nsec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FilesystemManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resource_grant: Option<SandboxResourceShape>,
@@ -99,6 +126,8 @@ struct FilesystemManifest {
     base_image_sha256: String,
     layout: FilesystemLayout,
     disk_sizes: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_workspace: Option<WorkspaceSource>,
 }
 
 pub(super) fn resource_grant(payload: &SnapshotPayload) -> Result<Option<SandboxResourceShape>> {
@@ -246,6 +275,11 @@ fn capture_disks(
                 .push(fs::metadata(temporary.path().join(name))?.len());
         }
         if suspend {
+            if !manifest.layout.workspaces.is_empty() {
+                manifest.source_workspace = Some(WorkspaceSource::from(&fs::metadata(
+                    root.join("workspace.ext4"),
+                )?));
+            }
             publish_capture(config, temporary.path(), &manifest)?;
         }
         Ok(())
@@ -268,6 +302,29 @@ pub(super) fn delete_capture(config: &FirecrackerConfig, payload: SnapshotPayloa
     capture_store::delete(&FilesystemManifest::from_payload(&payload)?.directory(config))
 }
 
+fn remove_workspace_disk(path: &Path, source: Option<&WorkspaceSource>) -> Result<bool> {
+    let _disk_lock = capture_store::exclusive_lock(&path.with_extension("lock"))?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let detached = metadata.is_file() && metadata.nlink() == 1;
+    if let Some(source) = source
+        && (!detached || &WorkspaceSource::from(&metadata) != source)
+    {
+        return Ok(false);
+    }
+    ensure!(
+        detached,
+        "workspace disk is still attached or invalid: {}",
+        path.display()
+    );
+    fs::remove_file(path)?;
+    File::open(path.parent().context("workspace has no parent directory")?)?.sync_all()?;
+    Ok(true)
+}
+
 impl FirecrackerSandboxBackend {
     /// Opens the immutable files referenced by a filesystem snapshot for upload.
     /// Used by the hosted sandbox service for durable checkpoint uploads.
@@ -277,6 +334,52 @@ impl FirecrackerSandboxBackend {
     ) -> Result<FirecrackerFilesystemCapture> {
         let config = self.shared.config.clone();
         tokio::task::spawn_blocking(move || open_capture(&config, payload)).await?
+    }
+
+    /// Reclaims the detached workspace of a published suspension. Callers must first
+    /// commit the checkpoint reference so the verified capture can be found on restore.
+    pub async fn reclaim_suspended_workspace(
+        &self,
+        sandbox_id: &str,
+        payload: SnapshotPayload,
+    ) -> Result<bool> {
+        let manifest = FilesystemManifest::from_payload(&payload)?;
+        ensure!(
+            manifest.sandbox_id == sandbox_id,
+            "checkpoint belongs to another sandbox"
+        );
+        let Some(source) = manifest.source_workspace.as_ref() else {
+            return Ok(false);
+        };
+        let Some(workspace) = manifest.layout.workspaces.first() else {
+            return Ok(false);
+        };
+        let guard = self.shared.lifecycle_locks.lock_sandbox(sandbox_id).await;
+        let path = workspace_disk(
+            &self.shared.config,
+            &workspace_id(sandbox_id, &workspace.name),
+        );
+        let config = self.shared.config.clone();
+        let source = source.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let _capture = open_capture(&config, payload)?;
+            remove_workspace_disk(&path, Some(&source))
+        })
+        .await?
+    }
+
+    /// Deletes the detached disk after destructive termination. The caller must
+    /// own the sandbox lifecycle and have fenced any replacement allocation.
+    pub async fn delete_detached_workspace(&self, sandbox_id: &str, name: &str) -> Result<()> {
+        let guard = self.shared.lifecycle_locks.lock_sandbox(sandbox_id).await;
+        let path = workspace_disk(&self.shared.config, &workspace_id(sandbox_id, name));
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            remove_workspace_disk(&path, None)?;
+            Ok(())
+        })
+        .await?
     }
 
     /// Imports verified, stable disk files, in capture order, onto this worker's XFS.
@@ -294,6 +397,7 @@ impl FirecrackerSandboxBackend {
                 return Err(anyhow::anyhow!("filesystem import disk set is incomplete").into());
             }
             manifest.key = new_capture_key();
+            manifest.source_workspace = None;
             let (temporary, _staging_lease) = manifest.staging_directory(&config)?;
             prepare_imported_base(
                 &config,
@@ -582,6 +686,7 @@ pub(super) async fn snapshot_filesystem(
                 )?,
                 layout,
                 disk_sizes: Vec::new(),
+                source_workspace: None,
             };
             capture_disks(
                 &capture_shared.config,
@@ -794,6 +899,70 @@ fn lock_restore_destinations(targets: &[(PathBuf, Option<PathBuf>)]) -> Result<V
     Ok(locks)
 }
 
+#[cfg(target_os = "linux")]
+fn run_workspace_tool(
+    disk: &File,
+    uid: u32,
+    program: &str,
+    args: &[&str],
+    allowed_status: &[i32],
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let fd = disk.as_raw_fd();
+    let mut command = Command::new(trusted_host_command(program)?);
+    command
+        .env_clear()
+        .uid(uid)
+        .gid(uid)
+        .args(args)
+        .arg(format!("/proc/self/fd/{fd}"));
+    // SAFETY: the child only makes syscalls and the disk descriptor stays open until it exits.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1
+                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command
+        .output()
+        .with_context(|| format!("running {program}"))?;
+    ensure!(
+        output
+            .status
+            .code()
+            .is_some_and(|code| allowed_status.contains(&code)),
+        "{program} failed for the staged Firecracker workspace ({}): {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn grow_workspace(path: &Path, size: u64, uid: u32) -> Result<()> {
+    let disk = OpenOptions::new().read(true).write(true).open(path)?;
+    if disk.metadata()?.len() >= size {
+        return Ok(());
+    }
+    // The parsers operate on guest-controlled data. Give the VM's unprivileged
+    // UID access to this copy via an open descriptor, leaving the parent private.
+    chown(path, Some(uid), Some(uid))?;
+    run_workspace_tool(&disk, uid, "e2fsck", &["-pf"], &[0, 1])?;
+    disk.set_len(size)?;
+    run_workspace_tool(&disk, uid, "resize2fs", &[], &[0])
+}
+
+#[cfg(not(target_os = "linux"))]
+fn grow_workspace(_path: &Path, _size: u64, _uid: u32) -> Result<()> {
+    bail!("Firecracker workspace growth requires Linux")
+}
+
 fn install_disks(
     config: &FirecrackerConfig,
     record: &MachineRecord,
@@ -808,12 +977,7 @@ fn install_disks(
         if let Some(workspace) = &record.workspace_id {
             targets.push((
                 root.join("workspace.ext4"),
-                Some(
-                    config
-                        .state_root
-                        .join("workspaces")
-                        .join(format!("{workspace}.ext4")),
-                ),
+                Some(workspace_disk(config, workspace)),
             ));
         }
         for (index, mount) in request.spec.mounts.iter().enumerate() {
@@ -838,6 +1002,13 @@ fn install_disks(
         }
         copy_sparse_reflink(source, &jailed)?;
         fs::set_permissions(&jailed, Permissions::from_mode(0o600))?;
+        if jailed
+            .file_name()
+            .is_some_and(|name| name == "workspace.ext4")
+            && let Some(size) = request.spec.durable_file_systems[0].size_bytes
+        {
+            grow_workspace(&jailed, size.get(), jailer_uid(config, record)?)?;
+        }
         File::open(&jailed)?.sync_all()?;
         if let Some(target) = target {
             installed.targets.push((jailed, target));
