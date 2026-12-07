@@ -20,6 +20,8 @@ pub enum SandboxFailure {
         required_bytes: u64,
         available_bytes: u64,
     },
+    #[error("sandbox guest agent is unresponsive")]
+    GuestUnresponsive,
     #[error("snapshot unavailable: {message}")]
     SnapshotUnavailable { message: String },
     #[error("invalid sandbox request: {message}")]

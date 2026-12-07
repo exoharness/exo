@@ -266,7 +266,7 @@ fn capture_disks(
     let (temporary, staging_lease) = manifest.staging_directory(config)?;
     let root = jail_root(config, &source.machine_id);
     fs::hard_link(root.join("rootfs.ext4"), temporary.path().join("base.ext4"))?;
-    let captured = with_paused_snapshot_source(&root, &source.machine_id, suspend, || {
+    let captured = with_paused_snapshot_source(config, &root, &source.machine_id, suspend, || {
         for name in manifest.layout.disk_names() {
             copy_sparse_reflink(&root.join(&name), &temporary.path().join(&name))
                 .with_context(|| format!("capturing required filesystem disk {name}"))?;

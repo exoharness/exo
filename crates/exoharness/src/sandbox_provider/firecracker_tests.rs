@@ -814,6 +814,121 @@ fn explicit_snapshots_are_unique_and_reusable() {
     validate_snapshot_key(&decoded.template_key).unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn guest_liveness_probe_fails_a_stalled_operation_when_the_guest_is_gone() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let delay_ms = 25;
+    let shared = test_shared(
+        FirecrackerConfig {
+            state_root: directory.path().into(),
+            timeouts: FirecrackerTimeouts {
+                guest_liveness_probe_delay_ms: delay_ms,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        HashMap::new(),
+    )?;
+    let guest = GuestClient::new(shared, directory.path().join("missing.vsock"));
+    let started = tokio::time::Instant::now();
+
+    let error = guest
+        .with_liveness_probe(std::future::pending::<Result<()>>())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.failure(),
+        Some(&crate::SandboxFailure::GuestUnresponsive)
+    );
+    assert_eq!(started.elapsed(), Duration::from_millis(delay_ms));
+    Ok(())
+}
+
+#[tokio::test]
+async fn guest_liveness_probe_preserves_a_slow_command_when_ping_succeeds() -> Result<()> {
+    async fn reply(stream: &mut tokio::net::UnixStream, response: GuestResponse) -> Result<()> {
+        let payload = serde_json::to_vec(&Message::new(response))?;
+        stream.write_u32(u32::try_from(payload.len())?).await?;
+        stream.write_all(&payload).await?;
+        Ok(())
+    }
+
+    let directory = tempfile::tempdir_in("/tmp")?;
+    let shared = test_shared(
+        FirecrackerConfig {
+            state_root: directory.path().into(),
+            ..Default::default()
+        },
+        HashMap::new(),
+    )?;
+    let socket = directory.path().join("vsock");
+    let listener = UnixListener::bind(&socket)?;
+    let guest = GuestClient::new(shared, socket);
+    let request = test_request("slow-readiness", 512);
+    let command = SandboxCommand {
+        argv: vec!["/bin/true".into()],
+        env: HashMap::new(),
+        display_argv: None,
+        cwd: None,
+        timeout: Some(Duration::from_secs(5)),
+    };
+
+    let receive = || async {
+        let (stream, _) = listener.accept().await?;
+        let mut reader = AsyncBufReader::new(stream);
+        let mut handshake = String::new();
+        reader.read_line(&mut handshake).await?;
+        assert_eq!(handshake, "CONNECT 10052\n");
+        reader.get_mut().write_all(b"OK 1073741824\n").await?;
+        let length = reader.read_u32().await? as usize;
+        let mut payload = vec![0; length];
+        reader.read_exact(&mut payload).await?;
+        let request: Message<ProtocolGuestRequest<()>> = serde_json::from_slice(&payload)?;
+        Ok::<_, anyhow::Error>((reader.into_inner(), request.payload))
+    };
+    let respond = async {
+        let (mut exec, request) = receive().await?;
+        assert!(matches!(request, ProtocolGuestRequest::Exec { .. }));
+        let (mut ping, request) = receive().await?;
+        assert!(matches!(request, ProtocolGuestRequest::Ping));
+        reply(
+            &mut ping,
+            GuestResponse {
+                identity: Some(exo_firecracker_protocol::GuestIdentity {
+                    implementation_version: "test".into(),
+                    build_id: "test".into(),
+                }),
+                ..GuestResponse::ok()
+            },
+        )
+        .await?;
+        assert_eq!(ping.read(&mut [0]).await?, 0);
+        reply(
+            &mut exec,
+            GuestResponse {
+                stdout: Some("ready".into()),
+                exit_code: Some(0),
+                ..GuestResponse::ok()
+            },
+        )
+        .await
+    };
+
+    let (output, response) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            guest.with_liveness_probe(guest.exec(&request.spec, &command)),
+            respond
+        )
+    })
+    .await?;
+    response?;
+    let output = output?;
+    assert!(output.ok);
+    assert_eq!(output.stdout, "ready");
+    Ok(())
+}
+
 #[tokio::test]
 async fn vsock_request_uses_firecracker_handshake_and_framing() {
     let directory = tempfile::tempdir().unwrap();
@@ -993,6 +1108,24 @@ fn firecracker_config_preserves_defaults_and_serializes_overrides() {
         "network_bytes_per_second": 104857600
     }"#;
     let mut config: FirecrackerConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        config.timeouts,
+        FirecrackerTimeouts {
+            guest_ready_timeout_ms: 30_000,
+            pid_file_startup_timeout_ms: 5_000,
+            process_stop_timeout_ms: 5_000,
+            guest_request_timeout_ms: 40_000,
+            guest_liveness_probe_delay_ms: 2_000,
+        }
+    );
+    config.timeouts = serde_json::from_str(r#"{"guest_liveness_probe_delay_ms":250}"#).unwrap();
+    assert_eq!(
+        config.timeouts,
+        FirecrackerTimeouts {
+            guest_liveness_probe_delay_ms: 250,
+            ..Default::default()
+        }
+    );
     assert_eq!(config.snapshot_budget_bytes, 64 * 1024 * 1024 * 1024);
     assert_eq!(
         config.snapshot_budget_bytes,
@@ -1765,6 +1898,14 @@ async fn terminate_cleans_up_after_a_failed_durable_sync() -> Result<()> {
 )]
 async fn terminate_cleans_up_when_the_guest_never_answers_sync() -> Result<()> {
     let fixture = DurableStopFixture::new().await?;
+    let timeout = Duration::from_millis(
+        fixture
+            .backend
+            .shared
+            .config
+            .timeouts
+            .guest_request_timeout_ms,
+    );
     let (finished, completion) = tokio::sync::oneshot::channel();
     let terminate = async {
         let result = fixture.backend.terminate(fixture.request.clone()).await;
@@ -1782,13 +1923,13 @@ async fn terminate_cleans_up_when_the_guest_never_answers_sync() -> Result<()> {
                 .pid_path(&fixture.machine.record.machine_id),
         )?;
         tokio::time::pause();
-        tokio::time::advance(GUEST_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::advance(timeout + Duration::from_secs(1)).await;
         tokio::time::resume();
         completion.await?;
         drop(stream);
         Ok::<_, anyhow::Error>(())
     };
-    tokio::time::timeout(GUEST_REQUEST_TIMEOUT * 2, async {
+    tokio::time::timeout(timeout * 2, async {
         tokio::try_join!(terminate, silent_guest)
     })
     .await??;
