@@ -52,6 +52,18 @@ async fn reloaded_tls_authority_preserves_trust() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn reloaded_tls_authority_exports_only_the_validated_certificate() -> Result<()> {
+    let original = TlsAuthority::new()?;
+    let extra = TlsAuthority::new()?;
+    let bundle = format!("{}{}", original.ca_pem(), extra.ca_pem());
+
+    let restored = TlsAuthority::from_parts(bundle, &original.private_key_der())?;
+
+    assert_eq!(restored.ca_pem(), original.ca_pem());
+    Ok(())
+}
+
 impl EgressProxy {
     async fn shutdown(mut self) -> Result<()> {
         self.close();

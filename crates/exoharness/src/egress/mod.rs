@@ -766,14 +766,24 @@ impl TlsAuthority {
         let key_der = PrivatePkcs8KeyDer::from(private_key_der);
         let key = KeyPair::from_pkcs8_der_and_sign_algo(&key_der, &rcgen::PKCS_ECDSA_P256_SHA256)?;
         let issuer = Issuer::from_ca_cert_der(&certificate, key)?;
-        rustls::sign::CertifiedKey::from_der(
+        let certified_key = rustls::sign::CertifiedKey::from_der(
             vec![certificate],
             key_der.clone_key().into(),
             &rustls::crypto::ring::default_provider(),
         )?;
+        let line_ending = if cfg!(windows) {
+            pem::LineEnding::CRLF
+        } else {
+            pem::LineEnding::LF
+        };
+        let ca_pem = pem::encode_config(
+            &pem::Pem::new("CERTIFICATE", certified_key.end_entity_cert()?.to_vec()),
+            pem::EncodeConfig::new().set_line_ending(line_ending),
+        );
         Ok(Self { ca_pem, issuer })
     }
 
+    /// Returns the public CA certificate as a single PEM block.
     pub fn ca_pem(&self) -> &str {
         &self.ca_pem
     }

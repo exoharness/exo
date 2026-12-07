@@ -2960,6 +2960,7 @@ dependencies = [
  "oauth2",
  "object_store",
  "oci-client",
+ "pem 4.0.0",
  "rcgen",
  "reqwest 0.12.28",
  "rustix 1.1.4",
