@@ -78,6 +78,7 @@ const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const PID_FILE_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const GUEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
+const GUEST_LIVENESS_PROBE_DELAY: Duration = Duration::from_secs(2);
 type GuestRequest = ProtocolGuestRequest<process_bridge::Request>;
 const MAX_MACHINE_ID: &str = "fc-0000000000000000-00000000";
 // sockaddr_un.sun_path is 108 bytes including the trailing NUL on Linux.
@@ -2066,6 +2067,15 @@ impl ManagedSandboxHandle for FirecrackerSandboxHandle {
             .await?;
         }
         output
+    }
+
+    async fn exec_with_guest_liveness(
+        &self,
+        command: &SandboxCommand,
+    ) -> crate::SandboxResult<SandboxCommandOutput> {
+        GuestClient::new(Arc::clone(&self.shared), self.machine.vsock_path.clone())
+            .with_liveness_probe(self.exec(command))
+            .await
     }
 
     async fn start_process(&self, command: &SandboxCommand) -> Result<SandboxProcessParts> {
@@ -6114,6 +6124,36 @@ impl GuestClient {
 
     async fn ping(&self) -> Result<()> {
         self.ping_with_timeout(Duration::from_secs(2)).await
+    }
+
+    async fn with_liveness_probe<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T>>,
+    ) -> crate::SandboxResult<T> {
+        let check_guest = || async {
+            self.ping()
+                .await
+                .map_err(|source| crate::SandboxError::Failure {
+                    failure: crate::SandboxFailure::GuestUnresponsive,
+                    source: source.context(crate::SandboxFailure::GuestUnresponsive),
+                })
+        };
+        tokio::pin!(operation);
+        let result = tokio::select! {
+            biased;
+            result = &mut operation => result,
+            probe = async {
+                tokio::time::sleep(GUEST_LIVENESS_PROBE_DELAY).await;
+                check_guest().await
+            } => {
+                probe?;
+                operation.await
+            }
+        };
+        if result.is_err() {
+            check_guest().await?;
+        }
+        Ok(result?)
     }
 
     async fn ensure_online_cpus(&self, vcpu_count: u8, deadline: Instant) -> Result<()> {

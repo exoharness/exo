@@ -814,6 +814,32 @@ fn explicit_snapshots_are_unique_and_reusable() {
     validate_snapshot_key(&decoded.template_key).unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn guest_liveness_probe_fails_a_stalled_operation_when_the_guest_is_gone() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let shared = test_shared(
+        FirecrackerConfig {
+            state_root: directory.path().into(),
+            ..Default::default()
+        },
+        HashMap::new(),
+    )?;
+    let guest = GuestClient::new(shared, directory.path().join("missing.vsock"));
+    let started = tokio::time::Instant::now();
+
+    let error = guest
+        .with_liveness_probe(std::future::pending::<Result<()>>())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.failure(),
+        Some(&crate::SandboxFailure::GuestUnresponsive)
+    );
+    assert_eq!(started.elapsed(), GUEST_LIVENESS_PROBE_DELAY);
+    Ok(())
+}
+
 #[tokio::test]
 async fn vsock_request_uses_firecracker_handshake_and_framing() {
     let directory = tempfile::tempdir().unwrap();
