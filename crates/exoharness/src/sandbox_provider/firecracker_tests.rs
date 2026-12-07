@@ -841,6 +841,90 @@ async fn guest_liveness_probe_fails_a_stalled_operation_when_the_guest_is_gone()
 }
 
 #[tokio::test]
+async fn guest_liveness_probe_preserves_a_slow_command_when_ping_succeeds() -> Result<()> {
+    async fn reply(stream: &mut tokio::net::UnixStream, response: GuestResponse) -> Result<()> {
+        let payload = serde_json::to_vec(&Message::new(response))?;
+        stream.write_u32(u32::try_from(payload.len())?).await?;
+        stream.write_all(&payload).await?;
+        Ok(())
+    }
+
+    let directory = tempfile::tempdir_in("/tmp")?;
+    let shared = test_shared(
+        FirecrackerConfig {
+            state_root: directory.path().into(),
+            ..Default::default()
+        },
+        HashMap::new(),
+    )?;
+    let socket = directory.path().join("vsock");
+    let listener = UnixListener::bind(&socket)?;
+    let guest = GuestClient::new(shared, socket);
+    let request = test_request("slow-readiness", 512);
+    let command = SandboxCommand {
+        argv: vec!["/bin/true".into()],
+        env: HashMap::new(),
+        display_argv: None,
+        cwd: None,
+        timeout: Some(Duration::from_secs(5)),
+    };
+
+    let receive = || async {
+        let (stream, _) = listener.accept().await?;
+        let mut reader = AsyncBufReader::new(stream);
+        let mut handshake = String::new();
+        reader.read_line(&mut handshake).await?;
+        assert_eq!(handshake, "CONNECT 10052\n");
+        reader.get_mut().write_all(b"OK 1073741824\n").await?;
+        let length = reader.read_u32().await? as usize;
+        let mut payload = vec![0; length];
+        reader.read_exact(&mut payload).await?;
+        let request: Message<ProtocolGuestRequest<()>> = serde_json::from_slice(&payload)?;
+        Ok::<_, anyhow::Error>((reader.into_inner(), request.payload))
+    };
+    let respond = async {
+        let (mut exec, request) = receive().await?;
+        assert!(matches!(request, ProtocolGuestRequest::Exec { .. }));
+        let (mut ping, request) = receive().await?;
+        assert!(matches!(request, ProtocolGuestRequest::Ping));
+        reply(
+            &mut ping,
+            GuestResponse {
+                identity: Some(exo_firecracker_protocol::GuestIdentity {
+                    implementation_version: "test".into(),
+                    build_id: "test".into(),
+                }),
+                ..GuestResponse::ok()
+            },
+        )
+        .await?;
+        assert_eq!(ping.read(&mut [0]).await?, 0);
+        reply(
+            &mut exec,
+            GuestResponse {
+                stdout: Some("ready".into()),
+                exit_code: Some(0),
+                ..GuestResponse::ok()
+            },
+        )
+        .await
+    };
+
+    let (output, response) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            guest.with_liveness_probe(guest.exec(&request.spec, &command)),
+            respond
+        )
+    })
+    .await?;
+    response?;
+    let output = output?;
+    assert!(output.ok);
+    assert_eq!(output.stdout, "ready");
+    Ok(())
+}
+
+#[tokio::test]
 async fn vsock_request_uses_firecracker_handshake_and_framing() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("exo.vsock");

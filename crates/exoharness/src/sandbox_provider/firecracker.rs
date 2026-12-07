@@ -2073,6 +2073,9 @@ impl ManagedSandboxHandle for FirecrackerSandboxHandle {
         &self,
         command: &SandboxCommand,
     ) -> crate::SandboxResult<SandboxCommandOutput> {
+        if self.one_shot {
+            return Ok(self.exec(command).await?);
+        }
         GuestClient::new(Arc::clone(&self.shared), self.machine.vsock_path.clone())
             .with_liveness_probe(self.exec(command))
             .await
