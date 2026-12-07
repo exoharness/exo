@@ -238,6 +238,41 @@ struct FirecrackerArgs {
         default_value_t = DEFAULT_NETWORK_BYTES_PER_SECOND
     )]
     network_bytes_per_second: u64,
+    /// Milliseconds to wait for the guest agent during boot or restore.
+    #[arg(
+        long = "firecracker-guest-ready-timeout-ms",
+        env = "EXO_FIRECRACKER_GUEST_READY_TIMEOUT_MS",
+        default_value_t = FirecrackerConfig::default().timeouts.guest_ready_timeout_ms
+    )]
+    guest_ready_timeout_ms: u64,
+    /// Milliseconds to wait for the Firecracker process or API socket.
+    #[arg(
+        long = "firecracker-pid-file-startup-timeout-ms",
+        env = "EXO_FIRECRACKER_PID_FILE_STARTUP_TIMEOUT_MS",
+        default_value_t = FirecrackerConfig::default().timeouts.pid_file_startup_timeout_ms
+    )]
+    pid_file_startup_timeout_ms: u64,
+    /// Milliseconds to wait for process exit or cgroup cleanup.
+    #[arg(
+        long = "firecracker-process-stop-timeout-ms",
+        env = "EXO_FIRECRACKER_PROCESS_STOP_TIMEOUT_MS",
+        default_value_t = FirecrackerConfig::default().timeouts.process_stop_timeout_ms
+    )]
+    process_stop_timeout_ms: u64,
+    /// Milliseconds to use as the default deadline for a guest agent request.
+    #[arg(
+        long = "firecracker-guest-request-timeout-ms",
+        env = "EXO_FIRECRACKER_GUEST_REQUEST_TIMEOUT_MS",
+        default_value_t = FirecrackerConfig::default().timeouts.guest_request_timeout_ms
+    )]
+    guest_request_timeout_ms: u64,
+    /// Milliseconds to wait before probing a stalled readiness command.
+    #[arg(
+        long = "firecracker-guest-liveness-probe-delay-ms",
+        env = "EXO_FIRECRACKER_GUEST_LIVENESS_PROBE_DELAY_MS",
+        default_value_t = FirecrackerConfig::default().timeouts.guest_liveness_probe_delay_ms
+    )]
+    guest_liveness_probe_delay_ms: u64,
     #[cfg(target_os = "macos")]
     /// Lima executable used to manage the outer Firecracker development VM.
     #[arg(
@@ -287,6 +322,13 @@ impl FirecrackerArgs {
                 .chain(self.allowed_local_images.iter().cloned())
                 .collect();
         let config = FirecrackerConfig {
+            timeouts: exoharness::FirecrackerTimeouts {
+                guest_ready_timeout_ms: self.guest_ready_timeout_ms,
+                pid_file_startup_timeout_ms: self.pid_file_startup_timeout_ms,
+                process_stop_timeout_ms: self.process_stop_timeout_ms,
+                guest_request_timeout_ms: self.guest_request_timeout_ms,
+                guest_liveness_probe_delay_ms: self.guest_liveness_probe_delay_ms,
+            },
             egress_listen: None,
             firecracker_bin: self.firecracker_bin.clone(),
             jailer_bin: self.jailer_bin.clone(),

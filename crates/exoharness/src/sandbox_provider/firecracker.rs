@@ -74,11 +74,6 @@ mod balloon;
 mod filesystem;
 pub use filesystem::FirecrackerFilesystemCapture;
 
-const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(30);
-const PID_FILE_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
-const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-const GUEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
-const GUEST_LIVENESS_PROBE_DELAY: Duration = Duration::from_secs(2);
 type GuestRequest = ProtocolGuestRequest<process_bridge::Request>;
 const MAX_MACHINE_ID: &str = "fc-0000000000000000-00000000";
 // sockaddr_un.sun_path is 108 bytes including the trailing NUL on Linux.
@@ -182,8 +177,37 @@ pub enum FirecrackerNetworkDevicePolicy {
     AllSandboxes,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FirecrackerTimeouts {
+    /// Wait for the guest agent during boot or restore.
+    pub guest_ready_timeout_ms: u64,
+    /// Wait for the Firecracker process or its API socket to become observable.
+    pub pid_file_startup_timeout_ms: u64,
+    /// Wait for the process to stop and for its cgroup to become removable.
+    pub process_stop_timeout_ms: u64,
+    /// Default deadline for a request to the guest agent.
+    pub guest_request_timeout_ms: u64,
+    /// Wait before pinging the guest agent while a readiness command is pending.
+    pub guest_liveness_probe_delay_ms: u64,
+}
+
+impl Default for FirecrackerTimeouts {
+    fn default() -> Self {
+        Self {
+            guest_ready_timeout_ms: 30_000,
+            pid_file_startup_timeout_ms: 5_000,
+            process_stop_timeout_ms: 5_000,
+            guest_request_timeout_ms: 40_000,
+            guest_liveness_probe_delay_ms: 2_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FirecrackerConfig {
+    #[serde(default)]
+    pub timeouts: FirecrackerTimeouts,
     #[serde(default)]
     pub egress_listen: Option<crate::EgressListenConfig>,
     pub firecracker_bin: PathBuf,
@@ -234,6 +258,7 @@ pub struct FirecrackerConfig {
 impl Default for FirecrackerConfig {
     fn default() -> Self {
         Self {
+            timeouts: FirecrackerTimeouts::default(),
             egress_listen: None,
             firecracker_bin: PathBuf::from(DEFAULT_FIRECRACKER_BINARY),
             jailer_bin: PathBuf::from(DEFAULT_FIRECRACKER_JAILER),
@@ -2858,9 +2883,12 @@ impl Shared {
     async fn stop_machine_process(&self, machine_id: &str) -> Result<()> {
         let pid_path = self.pid_path(machine_id);
         let machine_id = machine_id.to_string();
-        tokio::task::spawn_blocking(move || stop_machine_process_blocking(&machine_id, &pid_path))
-            .await
-            .context("joining Firecracker stop task")?
+        let timeout = Duration::from_millis(self.config.timeouts.process_stop_timeout_ms);
+        tokio::task::spawn_blocking(move || {
+            stop_machine_process_blocking(&machine_id, &pid_path, timeout)
+        })
+        .await
+        .context("joining Firecracker stop task")?
     }
 
     #[tracing::instrument(name = "firecracker.cleanup_network", skip_all)]
@@ -2915,7 +2943,8 @@ impl Shared {
             self.cleanup_network(&record.network()).await;
         }
         let cgroup_dir = firecracker_cgroup_dir(&self.config, machine_id);
-        tokio::task::spawn_blocking(move || remove_firecracker_cgroup(&cgroup_dir))
+        let timeout = Duration::from_millis(self.config.timeouts.process_stop_timeout_ms);
+        tokio::task::spawn_blocking(move || remove_firecracker_cgroup(&cgroup_dir, timeout))
             .await
             .context("joining Firecracker cgroup cleanup")??;
         if !delete_rootfs
@@ -4583,15 +4612,14 @@ fn firecracker_cgroup_dir(config: &FirecrackerConfig, machine_id: &str) -> PathB
         .join(machine_id)
 }
 
-fn remove_firecracker_cgroup(path: &Path) -> Result<()> {
+fn remove_firecracker_cgroup(path: &Path, timeout: Duration) -> Result<()> {
     let started = Instant::now();
     loop {
         match fs::remove_dir(path) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error)
-                if error.raw_os_error() == Some(libc::EBUSY)
-                    && started.elapsed() < PROCESS_STOP_TIMEOUT =>
+                if error.raw_os_error() == Some(libc::EBUSY) && started.elapsed() < timeout =>
             {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -5265,12 +5293,17 @@ fn prepare_api_run_dir(root: &Path, uid: u32) -> Result<()> {
         .context("setting Firecracker API run directory permissions")
 }
 
-fn wait_for_firecracker_api(root: &Path, machine_id: &str) -> Result<PathBuf> {
+fn wait_for_firecracker_api(
+    config: &FirecrackerConfig,
+    root: &Path,
+    machine_id: &str,
+) -> Result<PathBuf> {
     let socket = jailed_path_on_host(root, JAILED_API_SOCKET);
     let pid_path = root.join("firecracker.pid");
     let started = Instant::now();
     let mut observed_process = false;
-    while started.elapsed() < PID_FILE_STARTUP_TIMEOUT {
+    let timeout = Duration::from_millis(config.timeouts.pid_file_startup_timeout_ms);
+    while started.elapsed() < timeout {
         if socket.try_exists()? {
             match StdUnixStream::connect(&socket) {
                 Ok(_) => return Ok(socket),
@@ -5612,6 +5645,7 @@ fn enforce_snapshot_budget(config: &FirecrackerConfig) -> crate::SandboxResult<(
 }
 
 fn with_paused_snapshot_source<T>(
+    config: &FirecrackerConfig,
     root: &Path,
     machine_id: &str,
     suspend: bool,
@@ -5626,7 +5660,11 @@ fn with_paused_snapshot_source<T>(
     }
     let result = capture().and_then(|value| {
         if running && suspend {
-            stop_machine_process_blocking(machine_id, &pid)?;
+            stop_machine_process_blocking(
+                machine_id,
+                &pid,
+                Duration::from_millis(config.timeouts.process_stop_timeout_ms),
+            )?;
         }
         Ok(value)
     });
@@ -5758,10 +5796,10 @@ fn capture_snapshot_template(
     chown(&output, Some(uid), Some(uid))?;
     fs::set_permissions(&output, Permissions::from_mode(0o700))?;
 
-    let api = wait_for_firecracker_api(&root, &source.machine_id)?;
+    let api = wait_for_firecracker_api(config, &root, &source.machine_id)?;
     let snapshot_path = format!("/{output_name}/state");
     let memory_path = format!("/{output_name}/memory");
-    let result = with_paused_snapshot_source(&root, &source.machine_id, false, || {
+    let result = with_paused_snapshot_source(config, &root, &source.machine_id, false, || {
         let base = if memory_base.try_exists()? {
             Some(memory_base.clone())
         } else {
@@ -5929,7 +5967,7 @@ fn launch_snapshot_clone(
     }
     fs::set_permissions(&snapshot, Permissions::from_mode(0o555))?;
     spawn_jailed_firecracker(config, record, &root, &[])?;
-    let api = wait_for_firecracker_api(&root, &record.machine_id)?;
+    let api = wait_for_firecracker_api(config, &root, &record.machine_id)?;
     // Firecracker updates VMGenID before resuming vCPUs, so supported Linux
     // kernels reseed their CSPRNG before cloned workloads consume randomness.
     // No user process or secret is admitted before this restore completes.
@@ -6027,7 +6065,11 @@ fn observe_machine_process(_pid_path: &Path) -> Result<Option<bool>> {
 }
 
 #[cfg(target_os = "linux")]
-fn stop_machine_process_blocking(machine_id: &str, pid_path: &Path) -> Result<()> {
+fn stop_machine_process_blocking(
+    machine_id: &str,
+    pid_path: &Path,
+    timeout: Duration,
+) -> Result<()> {
     let Ok(pid) = fs::read_to_string(pid_path) else {
         return Ok(());
     };
@@ -6074,7 +6116,7 @@ fn stop_machine_process_blocking(machine_id: &str, pid_path: &Path) -> Result<()
     if !signal_pidfd(&pidfd, Signal::KILL)? {
         return Ok(());
     }
-    if wait_for_pidfd(&pidfd, PROCESS_STOP_TIMEOUT)? {
+    if wait_for_pidfd(&pidfd, timeout)? {
         return Ok(());
     }
     bail!("Firecracker process {pid} remained after SIGKILL")
@@ -6097,7 +6139,11 @@ fn wait_for_pidfd(pidfd: &std::os::fd::OwnedFd, timeout: Duration) -> Result<boo
 }
 
 #[cfg(not(target_os = "linux"))]
-fn stop_machine_process_blocking(_machine_id: &str, _pid_path: &Path) -> Result<()> {
+fn stop_machine_process_blocking(
+    _machine_id: &str,
+    _pid_path: &Path,
+    _timeout: Duration,
+) -> Result<()> {
     bail!("Firecracker sandbox execution is only supported on Linux")
 }
 
@@ -6146,7 +6192,10 @@ impl GuestClient {
             biased;
             result = &mut operation => result,
             probe = async {
-                tokio::time::sleep(GUEST_LIVENESS_PROBE_DELAY).await;
+                tokio::time::sleep(Duration::from_millis(
+                    self.shared.config.timeouts.guest_liveness_probe_delay_ms,
+                ))
+                .await;
                 check_guest().await
             } => {
                 probe?;
@@ -6216,8 +6265,11 @@ impl GuestClient {
     where
         Response: DeserializeOwned,
     {
-        self.invoke_with_timeout(request, GUEST_REQUEST_TIMEOUT)
-            .await
+        self.invoke_with_timeout(
+            request,
+            Duration::from_millis(self.shared.config.timeouts.guest_request_timeout_ms),
+        )
+        .await
     }
 
     async fn invoke_with_timeout<Response>(
@@ -6269,7 +6321,9 @@ impl GuestClient {
         let request_timeout = command
             .timeout
             .and_then(|timeout| timeout.checked_add(Duration::from_secs(5)))
-            .unwrap_or(GUEST_REQUEST_TIMEOUT);
+            .unwrap_or_else(|| {
+                Duration::from_millis(self.shared.config.timeouts.guest_request_timeout_ms)
+            });
         let response: GuestResponse = self
             .invoke_with_timeout(
                 &GuestRequest::Exec {
@@ -6427,12 +6481,9 @@ impl GuestClient {
 
     async fn sync_filesystem(&self, path: &str) -> Result<()> {
         let response: GuestResponse = self
-            .invoke_with_timeout(
-                &GuestRequest::SyncFilesystem {
-                    path: path.to_string(),
-                },
-                GUEST_REQUEST_TIMEOUT,
-            )
+            .invoke(&GuestRequest::SyncFilesystem {
+                path: path.to_string(),
+            })
             .await?;
         guest_response_result(&response, "Firecracker guest filesystem sync failed")
     }
@@ -6618,9 +6669,12 @@ async fn wait_for_guest(
 ) -> Result<()> {
     let pid_path = shared.pid_path(machine_id);
     let stderr_path = jail_root(&shared.config, machine_id).join("firecracker.stderr");
-    tokio::task::spawn_blocking(move || wait_for_guest_blocking(&pid_path, &stderr_path, listener))
-        .await
-        .context("joining Firecracker guest-ready wait")?
+    let timeouts = shared.config.timeouts;
+    tokio::task::spawn_blocking(move || {
+        wait_for_guest_blocking(&pid_path, &stderr_path, listener, timeouts)
+    })
+    .await
+    .context("joining Firecracker guest-ready wait")?
 }
 
 #[tracing::instrument(name = "firecracker.restored_guest_ready", skip_all)]
@@ -6631,7 +6685,9 @@ async fn wait_for_restored_guest(shared: &Arc<Shared>, machine: &Machine) -> Res
         jail_root(&shared.config, &machine.record.machine_id).join("firecracker.stderr");
     let guest = GuestClient::new(Arc::clone(shared), machine.vsock_path.clone());
     let mut observed_process = false;
-    while started.elapsed() < GUEST_READY_TIMEOUT {
+    let guest_timeout = Duration::from_millis(shared.config.timeouts.guest_ready_timeout_ms);
+    let pid_timeout = Duration::from_millis(shared.config.timeouts.pid_file_startup_timeout_ms);
+    while started.elapsed() < guest_timeout {
         if process_running(&pid_path) {
             observed_process = true;
         } else if observed_process {
@@ -6639,7 +6695,7 @@ async fn wait_for_restored_guest(shared: &Arc<Shared>, machine: &Machine) -> Res
                 "restored Firecracker process exited before the guest agent became ready: {}",
                 tail_file(&stderr_path)?
             );
-        } else if started.elapsed() >= PID_FILE_STARTUP_TIMEOUT {
+        } else if started.elapsed() >= pid_timeout {
             bail!(
                 "restored Firecracker process did not become observable: {}",
                 tail_file(&stderr_path)?
@@ -6664,6 +6720,7 @@ fn wait_for_guest_blocking(
     pid_path: &Path,
     stderr_path: &Path,
     listener: StdUnixListener,
+    timeouts: FirecrackerTimeouts,
 ) -> Result<()> {
     let started = Instant::now();
     // With --new-pid-ns the jailer clones Firecracker and only then writes the
@@ -6671,12 +6728,14 @@ fn wait_for_guest_blocking(
     // https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md#jailer-usage
     let mut observed_process = false;
     listener.set_nonblocking(true)?;
-    while started.elapsed() < GUEST_READY_TIMEOUT {
+    let guest_timeout = Duration::from_millis(timeouts.guest_ready_timeout_ms);
+    let pid_timeout = Duration::from_millis(timeouts.pid_file_startup_timeout_ms);
+    while started.elapsed() < guest_timeout {
         if process_running(pid_path) {
             observed_process = true;
         } else if observed_process {
             bail!("Firecracker process exited while waiting for the guest agent");
-        } else if started.elapsed() >= PID_FILE_STARTUP_TIMEOUT {
+        } else if started.elapsed() >= pid_timeout {
             bail!(
                 "Firecracker process did not become observable after launch; {}",
                 tail_file(stderr_path)?

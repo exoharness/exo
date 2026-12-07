@@ -817,9 +817,14 @@ fn explicit_snapshots_are_unique_and_reusable() {
 #[tokio::test(start_paused = true)]
 async fn guest_liveness_probe_fails_a_stalled_operation_when_the_guest_is_gone() -> Result<()> {
     let directory = tempfile::tempdir()?;
+    let delay_ms = 25;
     let shared = test_shared(
         FirecrackerConfig {
             state_root: directory.path().into(),
+            timeouts: FirecrackerTimeouts {
+                guest_liveness_probe_delay_ms: delay_ms,
+                ..Default::default()
+            },
             ..Default::default()
         },
         HashMap::new(),
@@ -836,7 +841,7 @@ async fn guest_liveness_probe_fails_a_stalled_operation_when_the_guest_is_gone()
         error.failure(),
         Some(&crate::SandboxFailure::GuestUnresponsive)
     );
-    assert_eq!(started.elapsed(), GUEST_LIVENESS_PROBE_DELAY);
+    assert_eq!(started.elapsed(), Duration::from_millis(delay_ms));
     Ok(())
 }
 
@@ -1103,6 +1108,24 @@ fn firecracker_config_preserves_defaults_and_serializes_overrides() {
         "network_bytes_per_second": 104857600
     }"#;
     let mut config: FirecrackerConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        config.timeouts,
+        FirecrackerTimeouts {
+            guest_ready_timeout_ms: 30_000,
+            pid_file_startup_timeout_ms: 5_000,
+            process_stop_timeout_ms: 5_000,
+            guest_request_timeout_ms: 40_000,
+            guest_liveness_probe_delay_ms: 2_000,
+        }
+    );
+    config.timeouts = serde_json::from_str(r#"{"guest_liveness_probe_delay_ms":250}"#).unwrap();
+    assert_eq!(
+        config.timeouts,
+        FirecrackerTimeouts {
+            guest_liveness_probe_delay_ms: 250,
+            ..Default::default()
+        }
+    );
     assert_eq!(config.snapshot_budget_bytes, 64 * 1024 * 1024 * 1024);
     assert_eq!(
         config.snapshot_budget_bytes,
@@ -1875,6 +1898,14 @@ async fn terminate_cleans_up_after_a_failed_durable_sync() -> Result<()> {
 )]
 async fn terminate_cleans_up_when_the_guest_never_answers_sync() -> Result<()> {
     let fixture = DurableStopFixture::new().await?;
+    let timeout = Duration::from_millis(
+        fixture
+            .backend
+            .shared
+            .config
+            .timeouts
+            .guest_request_timeout_ms,
+    );
     let (finished, completion) = tokio::sync::oneshot::channel();
     let terminate = async {
         let result = fixture.backend.terminate(fixture.request.clone()).await;
@@ -1892,13 +1923,13 @@ async fn terminate_cleans_up_when_the_guest_never_answers_sync() -> Result<()> {
                 .pid_path(&fixture.machine.record.machine_id),
         )?;
         tokio::time::pause();
-        tokio::time::advance(GUEST_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::advance(timeout + Duration::from_secs(1)).await;
         tokio::time::resume();
         completion.await?;
         drop(stream);
         Ok::<_, anyhow::Error>(())
     };
-    tokio::time::timeout(GUEST_REQUEST_TIMEOUT * 2, async {
+    tokio::time::timeout(timeout * 2, async {
         tokio::try_join!(terminate, silent_guest)
     })
     .await??;
