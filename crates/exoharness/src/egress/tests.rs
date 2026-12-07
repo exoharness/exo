@@ -22,6 +22,48 @@ const GIT_UPLOAD_PACK_PATH: &str = "/authorized-repo.git/git-upload-pack";
 const GIT_RECEIVE_PACK_PATH: &str = "/authorized-repo.git/git-receive-pack";
 const GIT_AUTHORIZATION: &str = "Basic eC1hY2Nlc3MtdG9rZW46Y2FuYXJ5LXYx";
 
+#[tokio::test]
+async fn reloaded_tls_authority_preserves_trust() -> Result<()> {
+    let original = TlsAuthority::new()?;
+    let ca_pem = original.ca_pem().to_owned();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(ca_pem.as_bytes())?)?;
+    let private_key = original.private_key_der();
+    drop(original);
+
+    let other = TlsAuthority::new()?;
+    assert!(TlsAuthority::from_parts(ca_pem.clone(), &other.private_key_der()).is_err());
+    let restored = TlsAuthority::from_parts(ca_pem.clone(), &private_key)?;
+    assert_eq!(restored.ca_pem(), ca_pem);
+    let acceptor = restored.acceptor(vec!["example.test".into()])?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    ));
+    let (client, server) = tokio::io::duplex(4096);
+    tokio::try_join!(
+        connector.connect("example.test".try_into()?, client),
+        acceptor.accept(server),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn reloaded_tls_authority_exports_only_the_validated_certificate() -> Result<()> {
+    let original = TlsAuthority::new()?;
+    let extra = TlsAuthority::new()?;
+    let bundle = format!("{}{}", original.ca_pem(), extra.ca_pem());
+
+    let restored = TlsAuthority::from_parts(bundle, &original.private_key_der())?;
+
+    assert_eq!(restored.ca_pem(), original.ca_pem());
+    Ok(())
+}
+
 impl EgressProxy {
     async fn shutdown(mut self) -> Result<()> {
         self.close();
