@@ -613,7 +613,6 @@ impl SmolvmSandboxBackend {
         request: SandboxRequest,
         payload: SnapshotPayload,
     ) -> Result<Arc<dyn ManagedSandboxHandle>> {
-        request.policy.validate_basic("smolvm")?;
         if !CONSUMABLE_SNAPSHOT_FORMATS.contains(&payload.format) {
             bail!(
                 "smolvm backend cannot restore snapshot format {}",
@@ -2760,9 +2759,12 @@ esac"#,
             &binary,
             r#"
 root=$(dirname "$0")
-case "$1 $2" in
-  '--version ') printf 'smolvm 1.20.0\n';;
-  'machine status') printf '{"state":"stopped"}\n';;
+case "$1 $2 $3" in
+  '--version  ') printf 'smolvm 1.20.0\n';;
+  'machine status --name') printf '{"state":"stopped"}\n';;
+  'machine create --help') printf '%s\n' '--label';;
+  'machine start --help') printf '%s\n' '--egress-interceptor';;
+  'machine exec --name') cat >/dev/null;;
   *) printf '%s\n' "$*" >> "$root/events";;
 esac"#,
         );
@@ -2778,7 +2780,11 @@ esac"#,
             format: SnapshotFormat::SmolvmMachinePack,
             bytes: serde_json::to_vec(&json!({ "machine": "old", "pack_path": pack }))?.into(),
         };
-        let request = test_request(Some(Duration::from_secs(60)));
+        let mut request = test_request(Some(Duration::from_secs(60)));
+        request.policy.networking = SandboxNetworkPolicy::Limited {
+            allowed_hosts: vec!["api.test".into()],
+        };
+        request.policy.allowed_tcp_ports = Some(vec![443]);
         let mut unsupported = request.clone();
         unsupported
             .spec
@@ -2799,12 +2805,14 @@ esac"#,
                 .to_string()
                 .contains("cannot provide durable file systems")
         );
-        assert!(!root.path().join("events").exists());
+        let events = std::fs::read_to_string(root.path().join("events")).unwrap_or_default();
+        assert!(!events.contains("machine delete"), "{events}");
         let handle = backend
             .acquire_from_snapshot(request.clone(), payload)
             .await?;
         let events = std::fs::read_to_string(root.path().join("events"))?;
         assert!(events.contains("machine delete"), "{events}");
+        assert!(events.contains("--egress-interceptor"), "{events}");
         assert!(
             events.contains(&format!("--from {}", pack.display())),
             "{events}"
