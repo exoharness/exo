@@ -42,6 +42,7 @@
     "website/docs-src",
     "exoharness/cloudflare",
     ".exo",
-    ".local"
+    ".local",
+    "eval/tau/state"
   ]
 }
