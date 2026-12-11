@@ -18,7 +18,7 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::BoxBody};
 use hyper::body::{Frame, Incoming};
-use hyper::header::{CONNECTION, HOST, HeaderMap, HeaderValue};
+use hyper::header::{CONNECTION, HOST, HeaderMap, HeaderValue, SET_COOKIE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -51,7 +51,7 @@ pub use transport::{EgressTransport, LocalEgressTransport};
 mod sandbox;
 pub(crate) use sandbox::{AcquisitionMode, EgressRuntime, SandboxEgress, SandboxProxy};
 
-use crate::egress_credentials::{Binding, strip_hop_headers};
+use crate::egress_credentials::{Binding, credential_host, strip_hop_headers};
 pub use crate::egress_credentials::{
     EgressCredentialResolver, EgressDestination, EgressError, EgressIdentity,
 };
@@ -564,6 +564,33 @@ impl State {
         self.follow_redirect(&destination, &url, response).await
     }
 
+    fn proxy_response(
+        &self,
+        host: &str,
+        response: reqwest::Response,
+    ) -> Result<Response<ProxyBody>> {
+        let status = response.status();
+        let mut headers = response.headers().clone();
+        strip_hop_headers(&mut headers)?;
+        if credential_host(&self.bindings, host) && headers.remove(SET_COOKIE).is_some() {
+            tracing::warn!(
+                signal = "sandbox.foreign_credential",
+                sandbox_id = %self.identity.sandbox_id,
+                host,
+                header = SET_COOKIE.as_str(),
+                "stripped an upstream response cookie"
+            );
+        }
+        let stream = response
+            .bytes_stream()
+            .map_ok(Frame::data)
+            .map_err(|_| -> ProxyError { "upstream response failed".into() });
+        let mut result = Response::new(BodyExt::boxed(StreamBody::new(stream)));
+        *result.status_mut() = status;
+        *result.headers_mut() = headers;
+        Ok(result)
+    }
+
     async fn read_request_body(&self, body: &mut Incoming) -> Result<Bytes> {
         Ok(tokio::time::timeout(
             IO_TIMEOUT,
@@ -684,20 +711,6 @@ async fn relay(
         .send()
         .await
         .map_err(|_| anyhow!("upstream request failed"))
-}
-
-fn proxy_response(response: reqwest::Response) -> Result<Response<ProxyBody>> {
-    let status = response.status();
-    let mut headers = response.headers().clone();
-    strip_hop_headers(&mut headers)?;
-    let stream = response
-        .bytes_stream()
-        .map_ok(Frame::data)
-        .map_err(|_| -> ProxyError { "upstream response failed".into() });
-    let mut result = Response::new(BodyExt::boxed(StreamBody::new(stream)));
-    *result.status_mut() = status;
-    *result.headers_mut() = headers;
-    Ok(result)
 }
 
 // Conservative IPv4 unicast filter based on the IANA special-purpose registry:
