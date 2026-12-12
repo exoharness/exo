@@ -193,6 +193,22 @@ async fn approved_redirect_streams_the_exact_url_without_original_headers_or_bod
 }
 
 #[tokio::test]
+async fn redirect_responses_filter_cookies_using_the_target_host() -> Result<()> {
+    let upstream = Upstream::start().await?;
+    let proxy = RedirectProxy::start(&upstream, true, true).await?;
+    for (host, has_cookies) in [("api.test", false), ("public.test", true)] {
+        let response = proxy
+            .download(&format!("https://{host}/credentials"))
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(response.headers().contains_key(SET_COOKIE), has_cookies);
+        assert_eq!(response.text().await?, "anonymous");
+    }
+    proxy.shutdown().await
+}
+
+#[tokio::test]
 async fn redirects_require_opt_in_and_original_resource_and_target_authorization() -> Result<()> {
     let upstream = Upstream::start().await?;
     for (enabled, path, method, target, calls) in [

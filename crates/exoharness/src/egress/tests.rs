@@ -6,6 +6,7 @@ use crate::{EgressCredentialBinding, SandboxNetworkPolicy};
 use anyhow::bail;
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RecordType;
+use hyper::header::{AUTHORIZATION, COOKIE};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
@@ -279,6 +280,13 @@ impl Upstream {
                                     Full::new(Bytes::from_static(message.as_bytes())).boxed()
                                 };
                                 let mut response = Response::new(body);
+                                if request.uri().path() == "/credentials" {
+                                    for cookie in request.headers().get_all(COOKIE) {
+                                        response.headers_mut().append("x-seen-cookie", cookie.clone());
+                                    }
+                                    response.headers_mut().append(SET_COOKIE, HeaderValue::from_static("session=new"));
+                                    response.headers_mut().append(SET_COOKIE, HeaderValue::from_static("other=new"));
+                                }
                                 if request.uri().path() == "/hop" {
                                     response.headers_mut().insert("connection", HeaderValue::from_static("x-hop, , invalid token,"));
                                     response.headers_mut().insert("x-hop", HeaderValue::from_static("remove-me"));
@@ -848,6 +856,65 @@ async fn proxy_supports_git_smart_http() -> Result<()> {
 
     proxy.shutdown().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn proxy_strips_foreign_credentials_on_credential_hosts() -> Result<()> {
+    let upstream = Upstream::start().await?;
+    let resolver = TestResolver::new();
+    let (proxy, client) = bound_proxy(&upstream, "one", resolver.clone()).await?;
+    let url = "https://api.test/credentials";
+
+    for request in [
+        client.get(url).bearer_auth("foreign"),
+        client
+            .get(url)
+            .basic_auth("x-access-token", Some("foreign")),
+        client
+            .get(url)
+            .bearer_auth("foreign")
+            .header(AUTHORIZATION, "Bearer another-foreign"),
+    ] {
+        let response = request
+            .header(COOKIE, "session=guest")
+            .header(COOKIE, "other=guest")
+            .send()
+            .await?
+            .error_for_status()?;
+        assert!(!response.headers().contains_key("x-seen-cookie"));
+        assert!(!response.headers().contains_key(SET_COOKIE));
+        assert_eq!(response.text().await?, "anonymous");
+    }
+    assert!(resolver.uses.read().await.is_empty());
+
+    let response = client
+        .get(url)
+        .bearer_auth(&proxy.environment()["TEST_API_KEY"])
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(response.text().await?, "authenticated-v1");
+    assert_eq!(resolver.uses.read().await.len(), 1);
+
+    let response = client
+        .get("https://public.test/credentials")
+        .bearer_auth("foreign")
+        .header(COOKIE, "session=guest")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(response.headers()["x-seen-cookie"], "session=guest");
+    assert_eq!(
+        response
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .collect::<Vec<_>>(),
+        ["session=new", "other=new"]
+    );
+    assert_eq!(response.text().await?, "bad-auth");
+    assert_eq!(resolver.uses.read().await.len(), 1);
+    proxy.shutdown().await
 }
 
 #[tokio::test]
