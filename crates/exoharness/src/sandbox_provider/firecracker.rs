@@ -877,8 +877,8 @@ struct Shared {
     capacity_gate: Mutex<()>,
     starting_machines: Arc<StdMutex<HashSet<String>>>,
     base_image_digests: StdMutex<HashMap<ImageIdentity, String>>,
-    filesystem_disks: StdMutex<HashMap<SandboxId, filesystem::AttachedDisks>>,
-    active_filesystem_disks: StdMutex<HashMap<String, filesystem::AttachedDisks>>,
+    filesystem_disks: StdMutex<HashMap<SandboxId, Arc<filesystem::AttachedDisks>>>,
+    active_filesystem_disks: StdMutex<HashMap<String, Arc<filesystem::AttachedDisks>>>,
 }
 
 impl Drop for Shared {
@@ -2996,7 +2996,7 @@ impl Shared {
                 .expect("filesystem disks poisoned")
                 .remove(machine_id);
             if let Some(disks) = detached {
-                tokio::task::spawn_blocking(move || disks.detach()).await?;
+                tokio::task::spawn_blocking(move || disks.flush_before_detach()).await?;
             }
         }
         if delete_rootfs && let Some(record) = record.as_ref() {

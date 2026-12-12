@@ -104,17 +104,16 @@ fn external_capture_and_detach_flush_buffered_host_writes() -> Result<()> {
     let device = OpenOptions::new().write(true).open(&disk.device)?;
     let attached = AttachedDisks {
         key: new_capture_key(),
-        identities: vec![DiskIdentity::open(disk.as_ref(), size, false)?],
-        disks: vec![disk.clone()],
+        disks: vec![AttachedDisk::open(disk.clone(), size, false)?],
     };
     device.write_all_at(b"last write", 4096)?;
     let destination = root.path().join("captured");
-    assert!(attached.capture(0, &destination)?);
+    assert!(attached.disks[0].capture(&destination)?);
     let mut bytes = [0; 10];
     File::open(destination)?.read_exact_at(&mut bytes, 4096)?;
     assert_eq!(&bytes, b"last write");
     device.write_all_at(b"after stop", 4096)?;
-    attached.detach();
+    attached.flush_before_detach();
     File::open(&disk.full)?.read_exact_at(&mut bytes, 4096)?;
     assert_eq!(&bytes, b"after stop");
     Ok(())
@@ -132,7 +131,7 @@ fn external_disk_rejects_a_device_larger_than_its_backing() -> Result<()> {
         .write(true)
         .open(&disk.backing)?
         .set_len(size)?;
-    assert!(DiskIdentity::open(disk.as_ref(), size, false).is_err());
+    assert!(AttachedDisk::open(disk.clone(), size, false).is_err());
     Ok(())
 }
 
@@ -155,8 +154,8 @@ fn external_workspace_growth_uses_the_device_and_preserves_sparse_backing() -> R
     copy_sparse_reflink(&source, &image)?;
     File::options().write(true).open(&image)?.set_len(size)?;
     let disk = LoopDisk::new(root.path(), 0, &image)?;
-    assert!(DiskIdentity::open(disk.as_ref(), size / 2, false).is_err());
-    let identity = DiskIdentity::open(disk.as_ref(), size / 2, true)?;
+    assert!(AttachedDisk::open(disk.clone(), size / 2, false).is_err());
+    let identity = AttachedDisk::open(disk.clone(), size / 2, true)?;
     let other = LoopDisk::new(root.path(), 1, &image)?;
     let node = disk.backing.with_extension("ublk");
     install_block_device(&other.device, &node, 65534)?;
