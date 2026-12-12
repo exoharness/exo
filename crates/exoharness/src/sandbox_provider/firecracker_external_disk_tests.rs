@@ -90,6 +90,37 @@ fn config(root: &Path, image: &str) -> FirecrackerConfig {
     }
 }
 
+#[test]
+#[ignore = "requires root, XFS TMPDIR, loop devices and ext4 utilities"]
+fn external_workspace_growth_uses_the_device_and_preserves_sparse_backing() -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source");
+    let image = root.path().join("image");
+    let size = 64 * 1024 * 1024;
+    File::create(&source)?.set_len(size / 2)?;
+    ensure!(
+        Command::new("mkfs.ext4")
+            .args(["-q", "-F", "-b", "4096"])
+            .arg(&source)
+            .status()?
+            .success()
+    );
+    copy_sparse_reflink(&source, &image)?;
+    File::options().write(true).open(&image)?.set_len(size)?;
+    let disk = LoopDisk::new(root.path(), 0, &image)?;
+    assert!(DiskIdentity::open(disk.as_ref(), size / 2, false).is_err());
+    let _identity = DiskIdentity::open(disk.as_ref(), size / 2, true)?;
+    install_block_device(&disk.device, &disk.backing.with_extension("ublk"), 65534)?;
+    grow_workspace(&disk.backing, size, 65534, Some(&source))?;
+    let mut count = [0; 4];
+    File::open(&disk.device)?.read_exact_at(&mut count, 1028)?;
+    assert_eq!(u64::from(u32::from_le_bytes(count)) * 4096, size);
+    File::open(&disk.backing)?.read_exact_at(&mut count, 1028)?;
+    assert_eq!(count, [0; 4]);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires Linux root, KVM, loop devices, Python guest image, and XFS TMPDIR"]
 async fn native_external_disks_capture_and_recover() -> Result<()> {

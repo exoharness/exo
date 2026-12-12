@@ -49,11 +49,11 @@ fn disk_sequence(_device: &File) -> Result<u64> {
 }
 
 impl DiskIdentity {
-    fn open(disk: &dyn FirecrackerFilesystemDisk, size: u64) -> Result<Self> {
+    fn open(disk: &dyn FirecrackerFilesystemDisk, size: u64, workspace: bool) -> Result<Self> {
         use std::os::unix::fs::FileTypeExt;
         let backing = fs::symlink_metadata(disk.backing_file())?;
         ensure!(
-            backing.is_file() && backing.len() == size,
+            backing.is_file() && (backing.len() == size || (workspace && backing.len() > size)),
             "external filesystem backing size mismatch"
         );
         let device = Arc::new(File::open(disk.device_path())?);
@@ -551,7 +551,14 @@ impl FirecrackerSandboxBackend {
         let identities = disks
             .iter()
             .zip(&manifest.disk_sizes)
-            .map(|(disk, size)| DiskIdentity::open(disk.as_ref(), *size))
+            .enumerate()
+            .map(|(index, (disk, size))| {
+                DiskIdentity::open(
+                    disk.as_ref(),
+                    *size,
+                    index == 1 && !manifest.layout.workspaces.is_empty(),
+                )
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut attached = self
             .shared
@@ -1295,21 +1302,51 @@ fn run_workspace_tool(
 }
 
 #[cfg(target_os = "linux")]
-fn grow_workspace(path: &Path, size: u64, uid: u32) -> Result<()> {
-    let disk = OpenOptions::new().read(true).write(true).open(path)?;
-    if disk.metadata()?.len() >= size {
-        return Ok(());
+fn grow_workspace(path: &Path, size: u64, uid: u32, external_source: Option<&Path>) -> Result<()> {
+    let device;
+    let path = if let Some(source) = external_source {
+        let original = fs::metadata(source)?.len();
+        let capacity = fs::metadata(path)?.len();
+        ensure!(
+            capacity == size.max(original),
+            "external workspace has the wrong capacity"
+        );
+        if capacity == original {
+            return Ok(());
+        }
+        device = path.with_extension("ublk");
+        device.as_path()
+    } else {
+        if fs::metadata(path)?.len() >= size {
+            return Ok(());
+        }
+        path
+    };
+    let mut disk = OpenOptions::new().read(true).write(true).open(path)?;
+    if external_source.is_some() {
+        use std::io::{Seek, SeekFrom};
+        ensure!(
+            disk.seek(SeekFrom::End(0))? == size,
+            "workspace device capacity mismatch"
+        );
     }
     // The parsers operate on guest-controlled data. Give the VM's unprivileged
     // UID access to this copy via an open descriptor, leaving the parent private.
     chown(path, Some(uid), Some(uid))?;
     run_workspace_tool(&disk, uid, "e2fsck", &["-pf"], &[0, 1])?;
-    disk.set_len(size)?;
+    if external_source.is_none() {
+        disk.set_len(size)?;
+    }
     run_workspace_tool(&disk, uid, "resize2fs", &[], &[0])
 }
 
 #[cfg(not(target_os = "linux"))]
-fn grow_workspace(_path: &Path, _size: u64, _uid: u32) -> Result<()> {
+fn grow_workspace(
+    _path: &Path,
+    _size: u64,
+    _uid: u32,
+    _external_source: Option<&Path>,
+) -> Result<()> {
     bail!("Firecracker workspace growth requires Linux")
 }
 
@@ -1368,14 +1405,12 @@ fn install_disks(
             .is_some_and(|name| name == "workspace.ext4")
             && let Some(size) = request.spec.durable_file_systems[0].size_bytes
         {
-            if attached.is_some() {
-                ensure!(
-                    fs::metadata(&jailed)?.len() >= size.get(),
-                    "external workspace must be grown before attachment"
-                );
-            } else {
-                grow_workspace(&jailed, size.get(), jailer_uid(config, record)?)?;
-            }
+            grow_workspace(
+                &jailed,
+                size.get(),
+                jailer_uid(config, record)?,
+                attached.map(|_| source.as_path()),
+            )?;
         }
         File::open(&jailed)?.sync_all()?;
         if attached.is_none()
