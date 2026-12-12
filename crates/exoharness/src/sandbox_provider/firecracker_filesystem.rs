@@ -26,6 +26,14 @@ impl AttachedDisks {
             .context("flushing external block device before filesystem capture")?;
         self.disks[index].capture(destination)
     }
+
+    pub(super) fn detach(self) {
+        for (index, identity) in self.identities.iter().enumerate() {
+            if let Err(error) = identity.device.sync_all() {
+                tracing::warn!(index, %error, "flushing external block device at VM teardown");
+            }
+        }
+    }
 }
 
 #[derive(Clone)]

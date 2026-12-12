@@ -2996,7 +2996,7 @@ impl Shared {
                 .expect("filesystem disks poisoned")
                 .remove(machine_id);
             if let Some(disks) = detached {
-                tokio::task::spawn_blocking(move || drop(disks)).await?;
+                tokio::task::spawn_blocking(move || disks.detach()).await?;
             }
         }
         if delete_rootfs && let Some(record) = record.as_ref() {

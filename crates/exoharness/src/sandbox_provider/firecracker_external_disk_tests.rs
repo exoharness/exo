@@ -92,7 +92,7 @@ fn config(root: &Path, image: &str) -> FirecrackerConfig {
 
 #[test]
 #[ignore = "requires root, XFS TMPDIR and loop devices"]
-fn external_capture_includes_buffered_host_writes() -> Result<()> {
+fn external_capture_and_detach_flush_buffered_host_writes() -> Result<()> {
     use std::os::unix::fs::FileExt;
 
     let root = tempfile::tempdir()?;
@@ -105,7 +105,7 @@ fn external_capture_includes_buffered_host_writes() -> Result<()> {
     let attached = AttachedDisks {
         key: new_capture_key(),
         identities: vec![DiskIdentity::open(disk.as_ref(), size, false)?],
-        disks: vec![disk],
+        disks: vec![disk.clone()],
     };
     device.write_all_at(b"last write", 4096)?;
     let destination = root.path().join("captured");
@@ -113,6 +113,10 @@ fn external_capture_includes_buffered_host_writes() -> Result<()> {
     let mut bytes = [0; 10];
     File::open(destination)?.read_exact_at(&mut bytes, 4096)?;
     assert_eq!(&bytes, b"last write");
+    device.write_all_at(b"after stop", 4096)?;
+    attached.detach();
+    File::open(&disk.full)?.read_exact_at(&mut bytes, 4096)?;
+    assert_eq!(&bytes, b"after stop");
     Ok(())
 }
 
