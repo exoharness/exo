@@ -2571,7 +2571,7 @@ impl Shared {
                 self.validate_replacement(machine_id).await?;
                 self.cleanup_machine(machine_id, true).await?;
             } else {
-                self.attached_disks(record)?;
+                self.attached_disks(record).await?;
                 let machine = machine_from_record(&self.config, record.clone());
                 if process_running(&self.pid_path(machine_id))
                     && GuestClient::new(Arc::clone(self), machine.vsock_path.clone())
@@ -2865,7 +2865,7 @@ impl Shared {
         record: &MachineRecord,
         pre_staged: bool,
     ) -> Result<GuestReadiness> {
-        self.attached_disks(record)?;
+        self.attached_disks(record).await?;
         let pre_staged = pre_staged || record.external_disks;
         let config = self.config.clone();
         let request = request.clone();
@@ -6176,7 +6176,7 @@ fn stop_machine_process_blocking(
         Err(error) => return Err(error).context("opening Firecracker pidfd"),
     };
     let proc_dir = PathBuf::from(format!("/proc/{pid}"));
-    if !proc_dir.exists() {
+    if wait_for_pidfd(&pidfd, Duration::ZERO)? {
         return Ok(());
     }
     let cmdline = fs::read(proc_dir.join("cmdline"))?;

@@ -61,11 +61,27 @@ impl DiskIdentity {
             device.metadata()?.file_type().is_block_device(),
             "external disk is not a block device"
         );
-        Ok(Self {
+        let identity = Self {
             sequence: disk_sequence(&device)?,
             device,
             backing: (backing.dev(), backing.ino(), backing.len()),
-        })
+        };
+        identity.validate_device(&identity.device)?;
+        Ok(identity)
+    }
+
+    fn validate_device(&self, mut device: &File) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        ensure!(
+            device.metadata()?.rdev() == self.device.metadata()?.rdev()
+                && disk_sequence(device)? == self.sequence,
+            "external block device generation changed"
+        );
+        ensure!(
+            device.seek(SeekFrom::End(0))? == self.backing.2,
+            "external block device capacity mismatch"
+        );
+        Ok(())
     }
 
     fn validate(&self, disk: &dyn FirecrackerFilesystemDisk, jailed: &Path) -> Result<()> {
@@ -78,21 +94,17 @@ impl DiskIdentity {
                 && (linked.dev(), linked.ino(), linked.len()) == self.backing,
             "external filesystem backing was replaced"
         );
-        for path in [disk.device_path().to_owned(), jailed.with_extension("ublk")] {
-            let device = File::open(path)?;
-            ensure!(
-                device.metadata()?.rdev() == self.device.metadata()?.rdev()
-                    && disk_sequence(&device)? == self.sequence
-                    && disk_sequence(&self.device)? == self.sequence,
-                "external block device generation changed"
-            );
-        }
-        Ok(())
+        self.validate_device(&self.device)?;
+        self.validate_device(&File::open(disk.device_path())?)?;
+        self.validate_device(&File::open(jailed.with_extension("ublk"))?)
     }
 }
 
 impl Shared {
-    pub(super) fn attached_disks(&self, record: &MachineRecord) -> Result<Option<AttachedDisks>> {
+    pub(super) async fn attached_disks(
+        &self,
+        record: &MachineRecord,
+    ) -> Result<Option<AttachedDisks>> {
         let attached = self
             .active_filesystem_disks
             .lock()
@@ -103,25 +115,27 @@ impl Shared {
             record.external_disks == attached.is_some(),
             "external filesystem disk ownership is unavailable; restore with registered disks"
         );
-        if let Some(attached) = &attached {
-            let root = jail_root(&self.config, &record.machine_id);
+        let Some(attached) = attached else {
+            return Ok(None);
+        };
+        let root = jail_root(&self.config, &record.machine_id);
+        let workspace = record.workspace_id.is_some();
+        tokio::task::spawn_blocking(move || {
             for (index, (disk, identity)) in
                 attached.disks.iter().zip(&attached.identities).enumerate()
             {
                 let path = if index == 0 {
                     "overlay.ext4".into()
-                } else if record.workspace_id.is_some() && index == 1 {
+                } else if workspace && index == 1 {
                     "workspace.ext4".into()
                 } else {
-                    format!(
-                        "resource-{}.ext4",
-                        index - 1 - usize::from(record.workspace_id.is_some())
-                    )
+                    format!("resource-{}.ext4", index - 1 - usize::from(workspace))
                 };
                 identity.validate(disk.as_ref(), &root.join(path))?;
             }
-        }
-        Ok(attached)
+            Ok(Some(attached))
+        })
+        .await?
     }
 }
 
@@ -533,7 +547,7 @@ impl FirecrackerSandboxBackend {
         .await?
     }
 
-    pub fn register_filesystem_disks(
+    pub async fn register_filesystem_disks(
         &self,
         sandbox_id: SandboxId,
         payload: SnapshotPayload,
@@ -548,18 +562,23 @@ impl FirecrackerSandboxBackend {
             disks.len() == manifest.disk_sizes.len(),
             "external filesystem disk set is incomplete"
         );
-        let identities = disks
-            .iter()
-            .zip(&manifest.disk_sizes)
-            .enumerate()
-            .map(|(index, (disk, size))| {
-                DiskIdentity::open(
-                    disk.as_ref(),
-                    *size,
-                    index == 1 && !manifest.layout.workspaces.is_empty(),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // Opening a block device may wait on a partition scan served by this runtime.
+        let (disks, identities) = tokio::task::spawn_blocking(move || {
+            let identities = disks
+                .iter()
+                .zip(&manifest.disk_sizes)
+                .enumerate()
+                .map(|(index, (disk, size))| {
+                    DiskIdentity::open(
+                        disk.as_ref(),
+                        *size,
+                        index == 1 && !manifest.layout.workspaces.is_empty(),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>((disks, identities))
+        })
+        .await??;
         let mut attached = self
             .shared
             .filesystem_disks
@@ -1016,7 +1035,7 @@ pub(super) async fn snapshot_filesystem(
             .await
             .context("syncing filesystem capture source")?;
         }
-        let attached = shared.attached_disks(&source)?;
+        let attached = shared.attached_disks(&source).await?;
         let capture_shared = Arc::clone(&shared);
         let source_for_capture = source.clone();
         let payload = tokio::task::spawn_blocking(move || {
@@ -1302,9 +1321,14 @@ fn run_workspace_tool(
 }
 
 #[cfg(target_os = "linux")]
-fn grow_workspace(path: &Path, size: u64, uid: u32, external_source: Option<&Path>) -> Result<()> {
+fn grow_workspace(
+    path: &Path,
+    size: u64,
+    uid: u32,
+    external: Option<(&Path, &DiskIdentity)>,
+) -> Result<()> {
     let device;
-    let path = if let Some(source) = external_source {
+    let path = if let Some((source, _)) = external {
         let original = fs::metadata(source)?.len();
         let capacity = fs::metadata(path)?.len();
         ensure!(
@@ -1322,19 +1346,15 @@ fn grow_workspace(path: &Path, size: u64, uid: u32, external_source: Option<&Pat
         }
         path
     };
-    let mut disk = OpenOptions::new().read(true).write(true).open(path)?;
-    if external_source.is_some() {
-        use std::io::{Seek, SeekFrom};
-        ensure!(
-            disk.seek(SeekFrom::End(0))? == size,
-            "workspace device capacity mismatch"
-        );
+    let disk = OpenOptions::new().read(true).write(true).open(path)?;
+    if let Some((_, identity)) = external {
+        identity.validate_device(&disk)?;
     }
     // The parsers operate on guest-controlled data. Give the VM's unprivileged
     // UID access to this copy via an open descriptor, leaving the parent private.
     chown(path, Some(uid), Some(uid))?;
     run_workspace_tool(&disk, uid, "e2fsck", &["-pf"], &[0, 1])?;
-    if external_source.is_none() {
+    if external.is_none() {
         disk.set_len(size)?;
     }
     run_workspace_tool(&disk, uid, "resize2fs", &[], &[0])
@@ -1345,7 +1365,7 @@ fn grow_workspace(
     _path: &Path,
     _size: u64,
     _uid: u32,
-    _external_source: Option<&Path>,
+    _external: Option<(&Path, &DiskIdentity)>,
 ) -> Result<()> {
     bail!("Firecracker workspace growth requires Linux")
 }
@@ -1409,7 +1429,7 @@ fn install_disks(
                 &jailed,
                 size.get(),
                 jailer_uid(config, record)?,
-                attached.map(|_| source.as_path()),
+                attached.map(|disks| (source.as_path(), &disks.identities[index])),
             )?;
         }
         File::open(&jailed)?.sync_all()?;

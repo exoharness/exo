@@ -91,6 +91,22 @@ fn config(root: &Path, image: &str) -> FirecrackerConfig {
 }
 
 #[test]
+#[ignore = "requires root, XFS TMPDIR and loop devices"]
+fn external_disk_rejects_a_device_larger_than_its_backing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source");
+    let size = 32 * 1024 * 1024;
+    File::create(&source)?.set_len(size * 2)?;
+    let disk = LoopDisk::new(root.path(), 0, &source)?;
+    File::options()
+        .write(true)
+        .open(&disk.backing)?
+        .set_len(size)?;
+    assert!(DiskIdentity::open(disk.as_ref(), size, false).is_err());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires root, XFS TMPDIR, loop devices and ext4 utilities"]
 fn external_workspace_growth_uses_the_device_and_preserves_sparse_backing() -> Result<()> {
     use std::os::unix::fs::FileExt;
@@ -110,9 +126,14 @@ fn external_workspace_growth_uses_the_device_and_preserves_sparse_backing() -> R
     File::options().write(true).open(&image)?.set_len(size)?;
     let disk = LoopDisk::new(root.path(), 0, &image)?;
     assert!(DiskIdentity::open(disk.as_ref(), size / 2, false).is_err());
-    let _identity = DiskIdentity::open(disk.as_ref(), size / 2, true)?;
+    let identity = DiskIdentity::open(disk.as_ref(), size / 2, true)?;
+    let other = LoopDisk::new(root.path(), 1, &image)?;
+    let node = disk.backing.with_extension("ublk");
+    install_block_device(&other.device, &node, 65534)?;
+    assert!(grow_workspace(&disk.backing, size, 65534, Some((&source, &identity))).is_err());
+    fs::remove_file(&node)?;
     install_block_device(&disk.device, &disk.backing.with_extension("ublk"), 65534)?;
-    grow_workspace(&disk.backing, size, 65534, Some(&source))?;
+    grow_workspace(&disk.backing, size, 65534, Some((&source, &identity)))?;
     let mut count = [0; 4];
     File::open(&disk.device)?.read_exact_at(&mut count, 1028)?;
     assert_eq!(u64::from(u32::from_le_bytes(count)) * 4096, size);
@@ -154,7 +175,7 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
         let partial = backend.import_lazy_filesystem_snapshot(snapshot, files.base_image.clone(),
             disks.iter().map(|disk| disk.backing.clone()).collect()).await?;
         let registration = backend.register_filesystem_disks(request.sandbox_id.clone(), partial.clone(),
-            disks.iter().cloned().map(|disk| disk as Arc<dyn FirecrackerFilesystemDisk>).collect())?;
+            disks.iter().cloned().map(|disk| disk as Arc<dyn FirecrackerFilesystemDisk>).collect()).await?;
         let mut mismatched = FilesystemManifest::from_payload(&partial)?;
         mismatched.key = new_capture_key();
         let error = backend.acquire_from_snapshot(request.clone(), mismatched.payload()?).await
@@ -253,11 +274,13 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
                 vec![disk.backing.clone()],
             )
             .await?;
-        let registration = backend.register_filesystem_disks(
-            request.sandbox_id.clone(),
-            partial.clone(),
-            vec![disk.clone()],
-        )?;
+        let registration = backend
+            .register_filesystem_disks(
+                request.sandbox_id.clone(),
+                partial.clone(),
+                vec![disk.clone()],
+            )
+            .await?;
         let handle = backend
             .acquire_from_snapshot(request.clone(), partial)
             .await?;
@@ -369,11 +392,13 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
             vec![disk.backing.clone()],
         )
         .await?;
-    let registration = backend.register_filesystem_disks(
-        request.sandbox_id.clone(),
-        partial.clone(),
-        vec![disk.clone()],
-    )?;
+    let registration = backend
+        .register_filesystem_disks(
+            request.sandbox_id.clone(),
+            partial.clone(),
+            vec![disk.clone()],
+        )
+        .await?;
     let handle = backend
         .acquire_from_snapshot(request.clone(), partial)
         .await?;
@@ -423,4 +448,19 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
     );
     backend.terminate_all().await?;
     Ok(())
+}
+
+#[test]
+fn cleanup_recognizes_an_exited_process_before_its_parent_reaps_it() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let pid_path = root.path().join("firecracker.pid");
+    let mut child = Command::new("/bin/true").spawn()?;
+    fs::write(&pid_path, child.id().to_string())?;
+    let pid = Pid::from_raw(child.id().try_into()?).context("missing child PID")?;
+    let descriptor = pidfd_open(pid, PidfdFlags::empty())?;
+    let exited = wait_for_pidfd(&descriptor, Duration::from_secs(2))?;
+    let result = stop_machine_process_blocking("already-stopped", &pid_path, Duration::ZERO);
+    child.wait()?;
+    assert!(exited);
+    result
 }
