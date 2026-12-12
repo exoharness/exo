@@ -345,7 +345,7 @@ impl<H: ManagedSandboxHandle + 'static, P: SandboxProxy> EgressRuntime<H, P> {
             );
         }
         let mut built = false;
-        let result = async {
+        let result: crate::SandboxResult<_> = async {
             let handle = Arc::new(build(Some(egress.clone())).await?);
             built = true;
             let mut sandboxes = self.sandboxes();
@@ -357,13 +357,17 @@ impl<H: ManagedSandboxHandle + 'static, P: SandboxProxy> EgressRuntime<H, P> {
             Ok(handle)
         }
         .await;
-        if result.is_err() {
+        if let Err(error) = &result {
             self.sandboxes().remove(&request.sandbox_id);
             egress.close();
             if let Err(cleanup) = egress.proxy.shutdown().await {
                 tracing::warn!(sandbox_id = %request.sandbox_id, %cleanup, "egress cleanup after failed acquisition");
             }
-            if (mode == AcquisitionMode::Acquire || built)
+            let invalid_request = matches!(
+                error.failure(),
+                Some(crate::SandboxFailure::InvalidRequest { .. })
+            );
+            if (built || (mode == AcquisitionMode::Acquire && !invalid_request))
                 && let Err(cleanup) = terminate.await
             {
                 tracing::warn!(sandbox_id = %request.sandbox_id, %cleanup, "sandbox cleanup after failed acquisition");
@@ -778,6 +782,29 @@ mod tests {
             }
         ));
         assert!(terminated.load(Ordering::SeqCst));
+        assert!(runtime.sandboxes().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_acquisition_closes_proxy_and_preserves_existing_vm() -> Result<()> {
+        let runtime = EgressRuntime::<Handle>::new(None, Arc::new(PublicUpstreamResolver));
+        let transport = Arc::new(Transport::default());
+        let failure = crate::SandboxFailure::InvalidRequest {
+            message: "workspace growth requires a checkpoint restore".into(),
+        };
+        let result = runtime
+            .acquire(
+                AcquisitionMode::Acquire,
+                request("one"),
+                None,
+                |_| async { Ok(transport.clone() as Arc<dyn EgressTransport>) },
+                |_| async { Err(failure.clone().into()) },
+                async { panic!("a rejected request must leave the existing VM alone") },
+            )
+            .await;
+        assert_eq!(result.err().unwrap().failure(), Some(&failure));
+        assert!(transport.shutdown_completed.load(Ordering::SeqCst));
         assert!(runtime.sandboxes().is_empty());
         Ok(())
     }

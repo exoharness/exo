@@ -27,7 +27,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::{self, ServerConfig, pki_types::PrivatePkcs8KeyDer};
+use tokio_rustls::rustls::{
+    self, ServerConfig,
+    pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::types::canonical_egress_host;
@@ -57,6 +60,17 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
 const HTTP_BUFFER_SIZE: usize = 32 * 1024;
 const MAX_CONNECTIONS: usize = 128;
+
+/// Validates a forwarded HTTP request before the proxy resolves credentials or contacts the upstream.
+/// The body is subject to the proxy's normal size and time limits.
+pub trait EgressRequestValidator: Send + Sync {
+    fn validate_request(
+        &self,
+        destination: &EgressDestination,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<(), EgressError>;
+}
 
 pub(crate) struct ResolvedUpstream {
     pub(crate) addresses: Vec<SocketAddr>,
@@ -215,6 +229,7 @@ pub(crate) struct State {
     identity: EgressIdentity,
     resolver: Option<Arc<dyn EgressCredentialResolver>>,
     redirect_policy: Option<Arc<dyn EgressRedirectPolicy>>,
+    request_validator: Option<Arc<dyn EgressRequestValidator>>,
     upstream: Arc<dyn UpstreamResolver>,
 }
 
@@ -438,6 +453,7 @@ impl State {
             identity,
             resolver,
             redirect_policy: None,
+            request_validator: None,
             upstream,
         })
     }
@@ -489,6 +505,13 @@ impl State {
         sni: Option<&str>,
     ) -> Result<Response<ProxyBody>, EgressError> {
         let (destination, url) = self.destination(&request, sni)?;
+        let validated_body = if let Some(validator) = &self.request_validator {
+            let body = self.read_request_body(request.body_mut()).await?;
+            validator.validate_request(&destination, request.headers(), &body)?;
+            Some(body)
+        } else {
+            None
+        };
         let mut headers = request.headers().clone();
 
         let client = self.client(&destination.host, destination.port).await?;
@@ -502,14 +525,10 @@ impl State {
             &TimedResolver(self.resolver.as_deref().unwrap_or(&NoCredentials)),
         )
         .await?;
-        let body = tokio::time::timeout(
-            IO_TIMEOUT,
-            Limited::new(request.body_mut(), self.max_request_body_bytes).collect(),
-        )
-        .await
-        .context("reading egress request body timed out")?
-        .map_err(|_| anyhow!("invalid or oversized request body"))?
-        .to_bytes();
+        let body = match validated_body {
+            Some(body) => body,
+            None => self.read_request_body(request.body_mut()).await?,
+        };
         let method = request.method().clone();
         let mut response =
             relay(method.clone(), headers, url.clone(), body.clone(), &client).await?;
@@ -543,6 +562,17 @@ impl State {
             }
         }
         self.follow_redirect(&destination, &url, response).await
+    }
+
+    async fn read_request_body(&self, body: &mut Incoming) -> Result<Bytes> {
+        Ok(tokio::time::timeout(
+            IO_TIMEOUT,
+            Limited::new(body, self.max_request_body_bytes).collect(),
+        )
+        .await
+        .context("reading egress request body timed out")?
+        .map_err(|_| anyhow!("invalid or oversized request body"))?
+        .to_bytes())
     }
 
     fn destination(
@@ -704,13 +734,14 @@ fn tls_configuration(hosts: Vec<String>) -> Result<(String, TlsAcceptor)> {
     Ok((authority.ca_pem, tls))
 }
 
-struct TlsAuthority {
+/// A sandbox-scoped certificate authority for intercepted HTTPS connections.
+pub struct TlsAuthority {
     ca_pem: String,
     issuer: Issuer<'static, KeyPair>,
 }
 
 impl TlsAuthority {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let mut ca = CertificateParams::new(Vec::<String>::new())?;
         ca.distinguished_name
             .push(DnType::CommonName, "Exo sandbox egress CA");
@@ -729,20 +760,74 @@ impl TlsAuthority {
         })
     }
 
-    fn acceptor(&self, hosts: Vec<String>) -> Result<TlsAcceptor> {
+    /// Reloads an authority created by [`Self::new`] from its CA certificate and PKCS#8 key.
+    pub fn from_parts(ca_pem: String, private_key_der: &[u8]) -> Result<Self> {
+        let certificate = CertificateDer::from_pem_slice(ca_pem.as_bytes())?;
+        let key_der = PrivatePkcs8KeyDer::from(private_key_der);
+        let key = KeyPair::from_pkcs8_der_and_sign_algo(&key_der, &rcgen::PKCS_ECDSA_P256_SHA256)?;
+        let issuer = Issuer::from_ca_cert_der(&certificate, key)?;
+        let certified_key = rustls::sign::CertifiedKey::from_der(
+            vec![certificate],
+            key_der.clone_key().into(),
+            &rustls::crypto::ring::default_provider(),
+        )?;
+        let line_ending = if cfg!(windows) {
+            pem::LineEnding::CRLF
+        } else {
+            pem::LineEnding::LF
+        };
+        let ca_pem = pem::encode_config(
+            &pem::Pem::new("CERTIFICATE", certified_key.end_entity_cert()?.to_vec()),
+            pem::EncodeConfig::new().set_line_ending(line_ending),
+        );
+        Ok(Self { ca_pem, issuer })
+    }
+
+    /// Returns the public CA certificate as a single PEM block.
+    pub fn ca_pem(&self) -> &str {
+        &self.ca_pem
+    }
+
+    /// Exports the CA signing key. Keep it on the trusted proxy host.
+    pub fn private_key_der(&self) -> Vec<u8> {
+        self.issuer.key().serialize_der()
+    }
+
+    /// Signs a TLS certificate for the given hosts so it can be used without the CA key.
+    pub fn issue(&self, hosts: Vec<String>) -> Result<TlsLeaf> {
         let leaf_key = KeyPair::generate()?;
         let mut leaf = CertificateParams::new(hosts)?;
         leaf.distinguished_name
             .push(DnType::CommonName, "Exo sandbox egress");
         leaf.use_authority_key_identifier_extension = true;
         let leaf = leaf.signed_by(&leaf_key, &self.issuer)?;
+        Ok(TlsLeaf {
+            leaf_certificate_der: leaf.der().to_vec(),
+            leaf_private_key_der: leaf_key.serialize_der(),
+        })
+    }
+
+    fn acceptor(&self, hosts: Vec<String>) -> Result<TlsAcceptor> {
+        self.issue(hosts)?.into_acceptor()
+    }
+}
+
+/// DER-encoded leaf certificate and PKCS#8 key for a proxy TLS endpoint.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TlsLeaf {
+    pub leaf_certificate_der: Vec<u8>,
+    pub leaf_private_key_der: Vec<u8>,
+}
+
+impl TlsLeaf {
+    pub fn into_acceptor(self) -> Result<TlsAcceptor> {
         let mut tls =
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()?
                 .with_no_client_auth()
                 .with_single_cert(
-                    vec![leaf.der().clone()],
-                    PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+                    vec![self.leaf_certificate_der.into()],
+                    PrivatePkcs8KeyDer::from(self.leaf_private_key_der).into(),
                 )?;
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(TlsAcceptor::from(Arc::new(tls)))

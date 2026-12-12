@@ -102,8 +102,22 @@ pub(super) fn resolve_image(
     }
     let configuration: ImageConfiguration =
         serde_json::from_reader(File::open(prepared.join("config.json"))?.take(65_536))?;
+    // SmolVM packs a local directory verbatim. Give it the flattened
+    // rootfs so capture does not put the filesystem below a layer directory.
+    let image = if fs::read_to_string(prepared.join("layer-order"))
+        .is_ok_and(|order| order == "0000_rootfs\n")
+    {
+        let rootfs = prepared.join("0000_rootfs");
+        ensure!(
+            rootfs.is_dir(),
+            "prepared SmolVM root filesystem is missing"
+        );
+        rootfs
+    } else {
+        prepared
+    };
     Ok(crate::ResolvedSandboxImage {
-        image: prepared.to_string_lossy().into_owned(),
+        image: image.to_string_lossy().into_owned(),
         configuration: configuration.config,
     })
 }
@@ -413,6 +427,31 @@ fn hash(file: &mut File) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_the_flat_rootfs_and_preserves_image_configuration() -> Result<()> {
+        let image = tempfile::tempdir()?;
+        let rootfs = image.path().join("0000_rootfs");
+        fs::create_dir(&rootfs)?;
+        fs::write(image.path().join("layer-order"), "0000_rootfs\n")?;
+        fs::write(
+            image.path().join("config.json"),
+            r#"{"config":{"Entrypoint":["/bin/sh"]}}"#,
+        )?;
+
+        let resolved = resolve_image(
+            Path::new("unused"),
+            None,
+            image.path(),
+            image.path().to_str().unwrap(),
+        )?;
+        assert_eq!(Path::new(&resolved.image), rootfs);
+        assert_eq!(
+            resolved.configuration.entrypoint,
+            Some(vec!["/bin/sh".into()])
+        );
+        Ok(())
+    }
 
     #[test]
     fn cache_identity_tracks_contents_instead_of_file_name() {

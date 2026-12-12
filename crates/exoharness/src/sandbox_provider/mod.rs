@@ -97,7 +97,7 @@ pub use firecracker::{
     DEFAULT_SNAPSHOT_BUDGET_BYTES, DEFAULT_VCPU_COUNT, DEFAULT_WORKSPACE_SIZE_GIB,
     FirecrackerConfig, FirecrackerFilesystemCapture, FirecrackerFilesystemDisk,
     FirecrackerFilesystemDisks, FirecrackerNetworkDevicePolicy, FirecrackerRequest,
-    FirecrackerSandboxBackend, SnapshotBudgetExhausted,
+    FirecrackerSandboxBackend, FirecrackerTimeouts, SnapshotBudgetExhausted,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
 pub use firecracker_bridge::run_firecracker_bridge;
