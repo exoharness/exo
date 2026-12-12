@@ -14,8 +14,18 @@ pub trait FirecrackerFilesystemDisk: Send + Sync {
 #[derive(Clone)]
 pub(super) struct AttachedDisks {
     key: String,
-    disks: Vec<Arc<dyn FirecrackerFilesystemDisk>>,
     identities: Vec<DiskIdentity>,
+    disks: Vec<Arc<dyn FirecrackerFilesystemDisk>>,
+}
+
+impl AttachedDisks {
+    fn capture(&self, index: usize, destination: &Path) -> Result<bool> {
+        self.identities[index]
+            .device
+            .sync_all()
+            .context("flushing external block device before filesystem capture")?;
+        self.disks[index].capture(destination)
+    }
 }
 
 #[derive(Clone)]
@@ -451,7 +461,7 @@ fn capture_disks(
         for (index, name) in manifest.layout.disk_names().iter().enumerate() {
             let destination = temporary.path().join(name);
             if let Some(attached) = attached {
-                manifest.partial |= !attached.disks[index].capture(&destination)?;
+                manifest.partial |= !attached.capture(index, &destination)?;
             } else {
                 copy_sparse_reflink(&root.join(name), &destination)
                     .with_context(|| format!("capturing required filesystem disk {name}"))?;

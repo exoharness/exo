@@ -2995,7 +2995,9 @@ impl Shared {
                 .lock()
                 .expect("filesystem disks poisoned")
                 .remove(machine_id);
-            drop(detached);
+            if let Some(disks) = detached {
+                tokio::task::spawn_blocking(move || drop(disks)).await?;
+            }
         }
         if delete_rootfs && let Some(record) = record.as_ref() {
             let cow = snapshot_cow_path(&self.config, &record.machine_id);

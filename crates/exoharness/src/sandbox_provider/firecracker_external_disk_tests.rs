@@ -92,6 +92,32 @@ fn config(root: &Path, image: &str) -> FirecrackerConfig {
 
 #[test]
 #[ignore = "requires root, XFS TMPDIR and loop devices"]
+fn external_capture_includes_buffered_host_writes() -> Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source");
+    let size = 32 * 1024 * 1024;
+    File::create(&source)?.set_len(size)?;
+    let disk = LoopDisk::new(root.path(), 0, &source)?;
+    disk.complete.store(true, Ordering::SeqCst);
+    let device = OpenOptions::new().write(true).open(&disk.device)?;
+    let attached = AttachedDisks {
+        key: new_capture_key(),
+        identities: vec![DiskIdentity::open(disk.as_ref(), size, false)?],
+        disks: vec![disk],
+    };
+    device.write_all_at(b"last write", 4096)?;
+    let destination = root.path().join("captured");
+    assert!(attached.capture(0, &destination)?);
+    let mut bytes = [0; 10];
+    File::open(destination)?.read_exact_at(&mut bytes, 4096)?;
+    assert_eq!(&bytes, b"last write");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires root, XFS TMPDIR and loop devices"]
 fn external_disk_rejects_a_device_larger_than_its_backing() -> Result<()> {
     let root = tempfile::tempdir()?;
     let source = root.path().join("source");
