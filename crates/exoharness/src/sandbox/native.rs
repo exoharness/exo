@@ -3154,26 +3154,20 @@ mod tests {
     #[tokio::test]
     async fn docker_prepare_request_reaps_orphaned_warm_sandboxes_with_real_cli_commands() {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
 
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let script_path = temp_dir.path().join("docker");
         let args_path = temp_dir.path().join("args");
-        fs::write(
+        crate::test_support::write_test_executable(
             &script_path,
-            format!(
+            &format!(
                 "#!/bin/sh\nfor arg in \"$@\"; do\n  printf '%s\\n' \"$arg\" >> '{}'\ndone\nprintf '%s\\n' '---' >> '{}'\ncase \"$1\" in\n  ps)\n    printf 'docker-container-id\\n'\n    ;;\n  inspect)\n    printf '%s\\n' '[{{\"Id\":\"docker-container-id\",\"Config\":{{\"Labels\":{{\"{}\":\"conversation:conversation:sandbox\"}}}},\"State\":{{\"Status\":\"running\",\"StartedAt\":\"2024-01-01T00:00:00Z\"}}}}]'\n    ;;\n  rm)\n    ;;\nesac\n",
                 args_path.display(),
                 args_path.display(),
                 WARM_SANDBOX_KEY_LABEL,
             ),
         )
-        .expect("write fake docker script");
-        let mut permissions = fs::metadata(&script_path)
-            .expect("fake docker metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).expect("chmod fake docker");
+        .expect("write fake Docker executable");
 
         let backend = CliContainerSandboxBackend {
             cli: ContainerCliFlavor::Docker,
