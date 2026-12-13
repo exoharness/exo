@@ -46,6 +46,24 @@ impl UpstreamResolver for PinnedHttpsUpstream {
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn pinned_https_upstream_is_limited_to_one_host_and_port() -> Result<()> {
+    let endpoint = SocketAddr::from(([10, 4, 3, 2], 443));
+    let resolver = PinnedHttpsUpstream {
+        host: "private.example".into(),
+        addresses: vec![endpoint],
+        root_certificate: None,
+    };
+    assert_eq!(
+        resolver.resolve("PRIVATE.EXAMPLE", 443).await?.addresses,
+        vec![endpoint]
+    );
+    assert!(resolver.resolve("private.example", 80).await.is_err());
+    assert!(resolver.resolve("127.0.0.1", 443).await.is_err());
+    Ok(())
+}
+
 impl ProxySession {
     /// Pins a single policy-authorized hostname to private HTTPS addresses chosen
     /// by the trusted proxy authorizer. TLS still verifies the requested hostname.
