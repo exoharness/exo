@@ -1,5 +1,6 @@
 use super::*;
 use base64::Engine;
+use std::net::Ipv4Addr;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
@@ -25,7 +26,77 @@ pub struct ProxySession {
     pub(super) tls: TlsAcceptor,
 }
 
+struct PinnedHttpsUpstream {
+    host: String,
+    addresses: Vec<SocketAddr>,
+    root_certificate: Option<reqwest::Certificate>,
+}
+
+#[async_trait]
+impl UpstreamResolver for PinnedHttpsUpstream {
+    async fn resolve(&self, host: &str, port: u16) -> Result<ResolvedUpstream> {
+        if !self.host.eq_ignore_ascii_case(host) {
+            return PublicUpstreamResolver.resolve(host, port).await;
+        }
+        ensure!(port == 443, "pinned HTTPS upstream requires port 443");
+        Ok(ResolvedUpstream {
+            addresses: self.addresses.clone(),
+            root_certificate: self.root_certificate.clone(),
+        })
+    }
+}
+
 impl ProxySession {
+    /// Pins a single policy-authorized hostname to private HTTPS addresses chosen
+    /// by the trusted proxy authorizer. TLS still verifies the requested hostname.
+    pub fn with_pinned_https_upstream(
+        mut self,
+        host: &str,
+        addresses: Vec<Ipv4Addr>,
+        root_certificate: Option<reqwest::Certificate>,
+    ) -> Result<Self> {
+        ensure!(
+            !host.is_empty()
+                && host.parse::<std::net::IpAddr>().is_err()
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && label
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_alphanumeric)
+                        && label
+                            .as_bytes()
+                            .last()
+                            .is_some_and(u8::is_ascii_alphanumeric)
+                        && label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                }),
+            "pinned HTTPS upstream requires a DNS hostname"
+        );
+        ensure!(
+            !addresses.is_empty() && addresses.iter().all(Ipv4Addr::is_private),
+            "pinned HTTPS upstream requires private IPv4 addresses"
+        );
+        let state = Arc::get_mut(&mut self.state)
+            .context("pinned HTTPS upstream must be set before sharing the proxy session")?;
+        let host = host.to_ascii_lowercase();
+        ensure!(
+            state.hosts.contains(&host),
+            "pinned HTTPS upstream must be intercepted by the proxy policy"
+        );
+        state.upstream = Arc::new(PinnedHttpsUpstream {
+            host,
+            addresses: addresses
+                .into_iter()
+                .map(|address| (address, 443).into())
+                .collect(),
+            root_certificate,
+        });
+        Ok(self)
+    }
+
     pub fn new(
         identity: EgressIdentity,
         policy: EgressPolicy,
