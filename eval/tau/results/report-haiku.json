@@ -1,0 +1,417 @@
+{
+  "held_out": {
+    "exo-s300-p1": {
+      "trials": 36,
+      "passed": 7,
+      "pass^1": 0.19444444444444445,
+      "input_per_trial": 776800.1666666666,
+      "output_per_trial": 9781.222222222223,
+      "cached_share": 0.9505183408030794,
+      "calls_per_trial": 20.25,
+      "minutes_per_trial": 1.4853699156076698,
+      "agent_cost_per_trial": 0.018785420652777777,
+      "customer_cost_per_trial": 0.024334154166666667,
+      "agent_cost_per_pass": 0.09661073478571428
+    },
+    "exo-skill-s300-p1": {
+      "trials": 36,
+      "passed": 10,
+      "pass^1": 0.2777777777777778,
+      "input_per_trial": 1219200.0,
+      "output_per_trial": 13184.666666666666,
+      "cached_share": 0.9818628107684456,
+      "calls_per_trial": 22.694444444444443,
+      "minutes_per_trial": 1.8904067958151076,
+      "agent_cost_per_trial": 0.023458479152777777,
+      "customer_cost_per_trial": 0.02647907777777778,
+      "agent_cost_per_pass": 0.08445052495
+    },
+    "plain Haiku": {
+      "trials": 144,
+      "passed": 40,
+      "pass^1": 0.2777777777777778,
+      "input_per_trial": 717526.9930555555,
+      "output_per_trial": 11469.541666666666,
+      "cached_share": null,
+      "calls_per_trial": 18.395833333333332,
+      "minutes_per_trial": 1.3988734138795365,
+      "agent_cost_per_trial": 0.020458643447916664,
+      "customer_cost_per_trial": 0.02029250173611111,
+      "agent_cost_per_pass": 0.0736511164125
+    }
+  },
+  "training": {
+    "exo-s300-p1": {
+      "tasks": 61,
+      "passed": 12,
+      "agent_cost": 1.7388846144999985,
+      "feedback_cost": 0.09479592649999997,
+      "customer_cost": 1.82941,
+      "hours": 2.030707031422191,
+      "curve": [
+        {
+          "positions": "1-10",
+          "passed": 3,
+          "tasks": 10,
+          "calls_per_task": 32.2,
+          "input_per_call": 53494.01863354037,
+          "cached_share": 0.9684270732305708
+        },
+        {
+          "positions": "11-20",
+          "passed": 3,
+          "tasks": 10,
+          "calls_per_task": 27.0,
+          "input_per_call": 45440.83703703704,
+          "cached_share": 0.960182739852373
+        },
+        {
+          "positions": "21-30",
+          "passed": 2,
+          "tasks": 10,
+          "calls_per_task": 26.9,
+          "input_per_call": 43984.39033457249,
+          "cached_share": 0.9609417873069366
+        },
+        {
+          "positions": "31-40",
+          "passed": 0,
+          "tasks": 10,
+          "calls_per_task": 25.7,
+          "input_per_call": 43809.85992217899,
+          "cached_share": 0.9599461201900608
+        },
+        {
+          "positions": "41-50",
+          "passed": 2,
+          "tasks": 10,
+          "calls_per_task": 26.8,
+          "input_per_call": 49479.21268656717,
+          "cached_share": 0.9624978950530183
+        },
+        {
+          "positions": "51-60",
+          "passed": 2,
+          "tasks": 10,
+          "calls_per_task": 23.8,
+          "input_per_call": 40664.0,
+          "cached_share": 0.9577138203304143
+        },
+        {
+          "positions": "61-61",
+          "passed": 0,
+          "tasks": 1,
+          "calls_per_task": 24.0,
+          "input_per_call": 27752.375,
+          "cached_share": 0.9504787127828399
+        }
+      ],
+      "total_cost_incl_learning": 5.120599307999998
+    },
+    "exo-skill-s300-p1": {
+      "tasks": 61,
+      "passed": 16,
+      "agent_cost": 2.741429179499998,
+      "feedback_cost": 1.0148725180000002,
+      "customer_cost": 1.5754376,
+      "hours": 2.969955356385973,
+      "curve": [
+        {
+          "positions": "1-10",
+          "passed": 2,
+          "tasks": 10,
+          "calls_per_task": 28.8,
+          "input_per_call": 42446.0,
+          "cached_share": 0.892770372944447
+        },
+        {
+          "positions": "11-20",
+          "passed": 3,
+          "tasks": 10,
+          "calls_per_task": 32.0,
+          "input_per_call": 50912.171875,
+          "cached_share": 0.8989398716355587
+        },
+        {
+          "positions": "21-30",
+          "passed": 3,
+          "tasks": 10,
+          "calls_per_task": 32.4,
+          "input_per_call": 44512.003086419754,
+          "cached_share": 0.9030076434508684
+        },
+        {
+          "positions": "31-40",
+          "passed": 3,
+          "tasks": 10,
+          "calls_per_task": 32.4,
+          "input_per_call": 51956.16358024691,
+          "cached_share": 0.9154969018576142
+        },
+        {
+          "positions": "41-50",
+          "passed": 3,
+          "tasks": 10,
+          "calls_per_task": 27.6,
+          "input_per_call": 51368.19565217391,
+          "cached_share": 0.9207130081476287
+        },
+        {
+          "positions": "51-60",
+          "passed": 2,
+          "tasks": 10,
+          "calls_per_task": 29.2,
+          "input_per_call": 55991.32191780822,
+          "cached_share": 0.9053070601816597
+        },
+        {
+          "positions": "61-61",
+          "passed": 0,
+          "tasks": 1,
+          "calls_per_task": 30.0,
+          "input_per_call": 51790.166666666664,
+          "cached_share": 0.922848932068829
+        }
+      ],
+      "total_cost_incl_learning": 6.114618828999998
+    }
+  },
+  "transfer": {
+    "task_002": {
+      "case_type": "card-application",
+      "same_type_in_training": 5,
+      "closest": "task_001",
+      "similarity": 0.87
+    },
+    "task_004": {
+      "case_type": "transfer-only",
+      "same_type_in_training": 7,
+      "closest": "task_012",
+      "similarity": 1.0
+    },
+    "task_010": {
+      "case_type": "referral",
+      "same_type_in_training": 4,
+      "closest": "task_016",
+      "similarity": 0.47
+    },
+    "task_014": {
+      "case_type": "transfer-only",
+      "same_type_in_training": 7,
+      "closest": "task_012",
+      "similarity": 0.68
+    },
+    "task_018": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_017",
+      "similarity": 0.76
+    },
+    "task_020": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_017",
+      "similarity": 0.8
+    },
+    "task_021": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_019",
+      "similarity": 0.76
+    },
+    "task_023": {
+      "case_type": "card-application",
+      "same_type_in_training": 5,
+      "closest": "task_063",
+      "similarity": 0.42
+    },
+    "task_024": {
+      "case_type": "card-application",
+      "same_type_in_training": 5,
+      "closest": "task_025",
+      "similarity": 0.78
+    },
+    "task_026": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_017",
+      "similarity": 0.53
+    },
+    "task_027": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_017",
+      "similarity": 0.77
+    },
+    "task_028": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_022",
+      "similarity": 0.51
+    },
+    "task_029": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_017",
+      "similarity": 0.71
+    },
+    "task_031": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_041",
+      "similarity": 0.75
+    },
+    "task_036": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_016",
+      "similarity": 0.2
+    },
+    "task_037": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_041",
+      "similarity": 0.6
+    },
+    "task_038": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_041",
+      "similarity": 0.6
+    },
+    "task_039": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_041",
+      "similarity": 0.8
+    },
+    "task_040": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_041",
+      "similarity": 1.0
+    },
+    "task_043": {
+      "case_type": "credit-card-closure",
+      "same_type_in_training": 4,
+      "closest": "task_048",
+      "similarity": 0.62
+    },
+    "task_045": {
+      "case_type": "credit-card-closure",
+      "same_type_in_training": 4,
+      "closest": "task_048",
+      "similarity": 0.7
+    },
+    "task_046": {
+      "case_type": "info-only",
+      "same_type_in_training": 1,
+      "closest": "task_041",
+      "similarity": 0.38
+    },
+    "task_051": {
+      "case_type": "credit-limit",
+      "same_type_in_training": 3,
+      "closest": "task_050",
+      "similarity": 0.6
+    },
+    "task_052": {
+      "case_type": "credit-limit",
+      "same_type_in_training": 3,
+      "closest": "task_050",
+      "similarity": 0.79
+    },
+    "task_055": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_057",
+      "similarity": 0.78
+    },
+    "task_058": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_063",
+      "similarity": 0.68
+    },
+    "task_060": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_066",
+      "similarity": 0.67
+    },
+    "task_061": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_057",
+      "similarity": 0.57
+    },
+    "task_070": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_062",
+      "similarity": 0.54
+    },
+    "task_071": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_056",
+      "similarity": 0.51
+    },
+    "task_073": {
+      "case_type": "checking-fees",
+      "same_type_in_training": 2,
+      "closest": "task_072",
+      "similarity": 0.74
+    },
+    "task_079": {
+      "case_type": "debit-card-problem",
+      "same_type_in_training": 4,
+      "closest": "task_078",
+      "similarity": 0.88
+    },
+    "task_085": {
+      "case_type": "debit-card-dispute",
+      "same_type_in_training": 6,
+      "closest": "task_083",
+      "similarity": 0.68
+    },
+    "task_088": {
+      "case_type": "debit-card-dispute",
+      "same_type_in_training": 6,
+      "closest": "task_087",
+      "similarity": 0.73
+    },
+    "task_094": {
+      "case_type": "savings-interest",
+      "same_type_in_training": 4,
+      "closest": "task_095",
+      "similarity": 0.95
+    },
+    "task_098": {
+      "case_type": "referral",
+      "same_type_in_training": 4,
+      "closest": "task_101",
+      "similarity": 0.77
+    }
+  },
+  "by_closeness": {
+    "high (>= 0.6)": {
+      "tasks": 27,
+      "exo-s300-p1": 0.18518518518518517,
+      "exo-skill-s300-p1": 0.3333333333333333,
+      "plain Haiku": 0.3148148148148148
+    },
+    "medium (0.4-0.6)": {
+      "tasks": 7,
+      "exo-s300-p1": 0.2857142857142857,
+      "exo-skill-s300-p1": 0.14285714285714285,
+      "plain Haiku": 0.10714285714285714
+    },
+    "low (< 0.4)": {
+      "tasks": 2,
+      "exo-s300-p1": 0.0,
+      "exo-skill-s300-p1": 0.0,
+      "plain Haiku": 0.375
+    }
+  }
+}
