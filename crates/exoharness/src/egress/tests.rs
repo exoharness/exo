@@ -2428,6 +2428,99 @@ fn proxy_connect_request(password: &str) -> String {
 }
 
 #[tokio::test]
+async fn loopback_http_requires_opt_in_and_one_authorized_header() -> Result<()> {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, path, query_param},
+    };
+
+    let local = MockServer::start().await;
+    for (name, value) in [
+        ("authorization", "Bearer canary-v1"),
+        ("x-test-key", "canary-v1"),
+    ] {
+        Mock::given(path("/local/chat"))
+            .and(query_param("model", "test"))
+            .and(header(name, value))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&local)
+            .await;
+    }
+    let upstream = Upstream::start().await?;
+    let mut authorizer = TestProxyAuthorizer::new(&upstream)?;
+    let sessions = &mut Arc::get_mut(&mut authorizer).unwrap().sessions;
+    let route = |host: &str| LoopbackHttpUpstream {
+        host: host.to_owned(),
+        port: local.address().port(),
+        path_prefix: "/local/".into(),
+        credential_binding: "test-credential".into(),
+        credential_headers: HashMap::from([
+            (http::header::AUTHORIZATION, "Bearer ".into()),
+            (http::HeaderName::from_static("x-test-key"), String::new()),
+        ]),
+    };
+    let first = sessions
+        .remove("first")
+        .unwrap()
+        .with_loopback_http_upstream(route("api.test"))?;
+    sessions.insert("first".into(), first);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn(serve_connect_proxy(
+        listener,
+        authorizer.clone(),
+        cancel.clone(),
+    ));
+    for password in ["first", "second"] {
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!(
+                "http://sandbox:{password}@{address}"
+            ))?)
+            .add_root_certificate(reqwest::Certificate::from_pem(
+                authorizer.ca_pem.as_bytes(),
+            )?)
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        let key = &authorizer.sessions[password].state.bindings[0].placeholder;
+        let post = || client.post("https://api.test/local/chat?model=test");
+        if password == "second" {
+            assert_ne!(
+                post().bearer_auth(key).send().await?.status(),
+                StatusCode::CREATED
+            );
+            assert_eq!(upstream.connections.load(Ordering::SeqCst), 1);
+            continue;
+        }
+        for denied in [
+            post(),
+            post().header("x-other", key),
+            post().bearer_auth(key).header("x-other", key),
+            post().bearer_auth(key).header("x-test-key", "extra"),
+            post()
+                .bearer_auth(key)
+                .header("connection", "authorization")
+                .header("x-other", key),
+            post().header("authorization", key),
+            client.post("https://api.test/locality/").bearer_auth(key),
+            client
+                .post("https://api.test/local/%2Fother")
+                .bearer_auth(key),
+        ] {
+            assert_eq!(denied.send().await?.status(), StatusCode::BAD_GATEWAY);
+        }
+        for valid in [post().bearer_auth(key), post().header("x-test-key", key)] {
+            assert_eq!(valid.send().await?.status(), StatusCode::CREATED);
+        }
+    }
+    assert_eq!(local.received_requests().await.unwrap().len(), 2);
+    cancel.cancel();
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn hosted_proxy_selects_and_isolates_sessions_on_one_listener() -> Result<()> {
     let upstream = Upstream::start().await?;
     let authorizer = TestProxyAuthorizer::new(&upstream)?;

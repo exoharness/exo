@@ -217,6 +217,73 @@ struct PooledClient {
     client: reqwest::Client,
 }
 
+/// One intercepted HTTPS origin forwarded to HTTP on 127.0.0.1 by the proxy.
+pub struct LoopbackHttpUpstream {
+    pub host: String,
+    pub port: u16,
+    pub path_prefix: String,
+    pub credential_binding: String,
+    /// Allowed authentication header names and their exact prefix before the credential.
+    pub credential_headers: HashMap<http::HeaderName, String>,
+}
+
+struct LoopbackRoute {
+    upstream: LoopbackHttpUpstream,
+    client: reqwest::Client,
+}
+
+impl LoopbackHttpUpstream {
+    fn accepts(&self, headers: &HeaderMap, bindings: &[Binding]) -> bool {
+        let mut auth = headers.iter().filter_map(|(name, value)| {
+            self.credential_headers
+                .get(name)
+                .map(|prefix| (value, prefix))
+        });
+        let (Some((value, prefix)), None) = (auth.next(), auth.next()) else {
+            return false;
+        };
+        let placeholder = value.as_bytes().strip_prefix(prefix.as_bytes());
+        bindings.iter().any(|binding| {
+            binding.config.name == self.credential_binding
+                && placeholder == Some(binding.placeholder.as_bytes())
+        })
+    }
+}
+
+impl ProxySession {
+    /// Opt in before sharing the session. Only requests with one authorized substitution
+    /// can reach the local service. The guest cannot choose its address or port.
+    pub fn with_loopback_http_upstream(mut self, upstream: LoopbackHttpUpstream) -> Result<Self> {
+        let state = Arc::get_mut(&mut self.state).context("proxy session already shared")?;
+        ensure!(
+            state.loopback.is_none()
+                && upstream.port != 0
+                && upstream.path_prefix.starts_with('/')
+                && upstream.path_prefix.ends_with('/')
+                && !upstream.credential_headers.is_empty(),
+            "invalid loopback route"
+        );
+        ensure!(
+            state.hosts.contains(&upstream.host)
+                && state
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.config.name == upstream.credential_binding
+                        && binding.permits_host(&upstream.host)),
+            "loopback upstream requires an intercepted host with a credential binding"
+        );
+        state.loopback = Some(LoopbackRoute {
+            upstream,
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT)
+                .build()?,
+        });
+        Ok(self)
+    }
+}
+
 // Request handling shared by all connections to one sandbox's proxy. Clients
 // are pooled by destination and replaced whenever its resolved addresses change.
 pub(crate) struct State {
@@ -231,6 +298,7 @@ pub(crate) struct State {
     redirect_policy: Option<Arc<dyn EgressRedirectPolicy>>,
     request_validator: Option<Arc<dyn EgressRequestValidator>>,
     upstream: Arc<dyn UpstreamResolver>,
+    loopback: Option<LoopbackRoute>,
 }
 
 impl EgressProxy {
@@ -455,6 +523,7 @@ impl State {
             redirect_policy: None,
             request_validator: None,
             upstream,
+            loopback: None,
         })
     }
 
@@ -514,7 +583,22 @@ impl State {
         };
         let mut headers = request.headers().clone();
 
-        let client = self.client(&destination.host, destination.port).await?;
+        let local = self
+            .loopback
+            .as_ref()
+            .filter(|route| route.upstream.host == destination.host);
+        let client = if let Some(route) = local {
+            if sni.is_none()
+                || !url.path().starts_with(&route.upstream.path_prefix)
+                || url.path().contains('%')
+                || !route.upstream.accepts(&headers, &self.bindings)
+            {
+                return Err(EgressError::Denied(anyhow!("invalid loopback request")));
+            }
+            route.client.clone()
+        } else {
+            self.client(&destination.host, destination.port).await?
+        };
         let original_headers = headers.clone();
         let credentials = crate::egress_credentials::rewrite_headers(
             &self.bindings,
@@ -530,6 +614,23 @@ impl State {
             None => self.read_request_body(request.body_mut()).await?,
         };
         let method = request.method().clone();
+        let url = if let Some(route) = local {
+            let upstream = &route.upstream;
+            if !matches!(credentials.as_slice(), [(binding, _)] if binding == &upstream.credential_binding)
+                || !headers
+                    .keys()
+                    .any(|name| upstream.credential_headers.contains_key(name))
+            {
+                return Err(EgressError::Denied(anyhow!("invalid loopback credential")));
+            }
+            let mut target = reqwest::Url::parse(&format!("http://127.0.0.1:{}", upstream.port))
+                .context("invalid loopback upstream")?;
+            target.set_path(url.path());
+            target.set_query(url.query());
+            target
+        } else {
+            url
+        };
         let mut response =
             relay(method.clone(), headers, url.clone(), body.clone(), &client).await?;
         if response.status() == StatusCode::UNAUTHORIZED && !credentials.is_empty() {
