@@ -2450,8 +2450,8 @@ async fn loopback_http_requires_opt_in_and_one_authorized_header() -> Result<()>
     let upstream = Upstream::start().await?;
     let mut authorizer = TestProxyAuthorizer::new(&upstream)?;
     let sessions = &mut Arc::get_mut(&mut authorizer).unwrap().sessions;
-    let route = |host: &str| LoopbackHttpUpstream {
-        host: host.to_owned(),
+    let route = LoopbackHttpUpstream {
+        host: "api.test".into(),
         port: local.address().port(),
         path_prefix: "/local/".into(),
         credential_binding: "test-credential".into(),
@@ -2463,7 +2463,8 @@ async fn loopback_http_requires_opt_in_and_one_authorized_header() -> Result<()>
     let first = sessions
         .remove("first")
         .unwrap()
-        .with_loopback_http_upstream(route("api.test"))?;
+        .with_loopback_http_upstream(route)?;
+    assert!(first.state.client("api.test", 443).await.is_err());
     sessions.insert("first".into(), first);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;

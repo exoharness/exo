@@ -32,6 +32,95 @@ struct PinnedHttpsUpstream {
     root_certificate: Option<reqwest::Certificate>,
 }
 
+/// One intercepted HTTPS origin forwarded to HTTP on 127.0.0.1 by the proxy.
+pub struct LoopbackHttpUpstream {
+    pub host: String,
+    pub port: u16,
+    pub path_prefix: String,
+    pub credential_binding: String,
+    /// Allowed authentication header names and their exact prefix before the credential.
+    pub credential_headers: HashMap<http::HeaderName, String>,
+}
+
+struct LoopbackHttp {
+    route: LoopbackHttpUpstream,
+    placeholders: HashSet<String>,
+    validator: Option<Arc<dyn EgressRequestValidator>>,
+    upstream: Arc<dyn UpstreamResolver>,
+}
+
+#[async_trait]
+impl UpstreamResolver for LoopbackHttp {
+    async fn resolve(&self, host: &str, port: u16) -> Result<ResolvedUpstream> {
+        ensure!(
+            !host.eq_ignore_ascii_case(&self.route.host),
+            "loopback requires an intercepted request"
+        );
+        self.upstream.resolve(host, port).await
+    }
+
+    async fn resolve_http(
+        &self,
+        destination: &EgressDestination,
+        url: &mut reqwest::Url,
+    ) -> Result<ResolvedUpstream> {
+        if destination.host != self.route.host {
+            return self.upstream.resolve_http(destination, url).await;
+        }
+        ensure!(
+            url.scheme() == "https",
+            "loopback requires TLS interception"
+        );
+        let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, self.route.port));
+        let mut target = reqwest::Url::parse(&format!("http://{endpoint}"))?;
+        target.set_path(url.path());
+        target.set_query(url.query());
+        *url = target;
+        Ok(ResolvedUpstream {
+            addresses: vec![endpoint],
+            root_certificate: None,
+        })
+    }
+}
+
+impl EgressRequestValidator for LoopbackHttp {
+    fn validate_request(
+        &self,
+        destination: &EgressDestination,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<(), EgressError> {
+        if let Some(validator) = &self.validator {
+            validator.validate_request(destination, headers, body)?;
+        }
+        if destination.host != self.route.host {
+            return Ok(());
+        }
+        let path = destination.path.split('?').next().unwrap_or_default();
+        let mut forwarded = headers.clone();
+        strip_hop_headers(&mut forwarded)?;
+        let mut authenticated = false;
+        for (name, value) in &forwarded {
+            if let Some(prefix) = self.route.credential_headers.get(name) {
+                let placeholder = value.to_str().ok().and_then(|v| v.strip_prefix(prefix));
+                if authenticated || !placeholder.is_some_and(|key| self.placeholders.contains(key))
+                {
+                    return Err(EgressError::Denied(anyhow!("invalid credential header")));
+                }
+                authenticated = true;
+            } else if crate::egress_credentials::has_placeholder(name, value)? {
+                return Err(EgressError::Denied(anyhow!("unexpected credential header")));
+            }
+        }
+        if !authenticated || !path.starts_with(&self.route.path_prefix) || path.contains('%') {
+            return Err(EgressError::Denied(anyhow!(
+                "unauthorized loopback request"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl UpstreamResolver for PinnedHttpsUpstream {
     async fn resolve(&self, host: &str, port: u16) -> Result<ResolvedUpstream> {
@@ -65,6 +154,38 @@ async fn pinned_https_upstream_is_limited_to_one_host_and_port() -> Result<()> {
 }
 
 impl ProxySession {
+    /// Opt in before sharing the session. The caller selects the local service and
+    /// credential policy. Raw connections and redirect downloads cannot use this route.
+    pub fn with_loopback_http_upstream(mut self, route: LoopbackHttpUpstream) -> Result<Self> {
+        let state = Arc::get_mut(&mut self.state).context("proxy session already shared")?;
+        ensure!(
+            route.port != 0
+                && route.path_prefix.starts_with('/')
+                && route.path_prefix.ends_with('/')
+                && !route.credential_headers.is_empty(),
+            "invalid loopback route"
+        );
+        let placeholders: HashSet<_> = state
+            .bindings
+            .iter()
+            .filter(|b| b.config.name == route.credential_binding && b.permits_host(&route.host))
+            .map(|b| b.placeholder.clone())
+            .collect();
+        ensure!(
+            state.hosts.contains(&route.host) && !placeholders.is_empty(),
+            "loopback upstream requires an intercepted host with a credential binding"
+        );
+        let upstream = Arc::new(LoopbackHttp {
+            route,
+            placeholders,
+            validator: state.request_validator.take(),
+            upstream: state.upstream.clone(),
+        });
+        state.request_validator = Some(upstream.clone());
+        state.upstream = upstream;
+        Ok(self)
+    }
+
     /// Pins a single policy-authorized hostname to private HTTPS addresses chosen
     /// by the trusted proxy authorizer. TLS still verifies the requested hostname.
     pub fn with_pinned_https_upstream(

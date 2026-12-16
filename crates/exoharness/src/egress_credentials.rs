@@ -228,6 +228,11 @@ fn basic_credential_placeholder(
     Ok(None)
 }
 
+pub(crate) fn has_placeholder(header: &HeaderName, value: &HeaderValue) -> Result<bool> {
+    Ok(contains_placeholder(value.as_bytes())
+        || basic_credential_placeholder(header, value)?.is_some())
+}
+
 fn contains_placeholder(value: &[u8]) -> bool {
     value
         .windows(PLACEHOLDER_PREFIX.len())
