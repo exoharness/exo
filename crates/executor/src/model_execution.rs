@@ -46,7 +46,7 @@ pub(crate) async fn complete_model_round<M: ModelClient + ?Sized>(
                         );
                     }
                     if matches!(output, ModelStreamOutput::Visible) {
-                        try_send_stream_event(sender, ExecutionStreamEvent::Chunk(chunk));
+                        try_send_stream_event(sender, ExecutionStreamEvent::Chunk(Box::new(chunk)));
                     }
                 }
                 stream.finish().await?
