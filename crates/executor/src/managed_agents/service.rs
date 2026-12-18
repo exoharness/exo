@@ -858,13 +858,13 @@ mod tests {
             turn_id: None,
             created_at: chrono::Utc::now(),
             data: EventData::LinguaStreamChunk {
-                chunk: lingua::UniversalStreamChunk::new(
+                chunk: Box::new(lingua::UniversalStreamChunk::new(
                     Some("chunk".into()),
                     None,
                     vec![],
                     None,
                     None,
-                ),
+                )),
             },
         };
         let (sender, receiver) = broadcast::channel(2);
