@@ -28,10 +28,10 @@ initramfs checksum after building it.
 
 Filesystem capture requires Firecracker 1.16.2 or newer because
 [upstream #6100](https://github.com/firecracker-microvm/firecracker/pull/6100)
-fixes vsock connections hanging after bare pause/resume. Firecracker 1.16.2
-and 1.17.0 each change the RAM snapshot format, so existing full snapshots
-must be recreated after either upgrade. Filesystem captures cold-boot and do
-not depend on the RAM snapshot format.
+fixes vsock connections hanging after bare pause/resume. Recreate full snapshots
+after upgrading Firecracker. Exo requires the same runtime fingerprint, and
+Firecracker 1.19.0 also changes the RAM snapshot format. Filesystem captures
+cold-boot independently of the RAM snapshot format.
 
 The host verifies that Firecracker and jailer report the same version, and the
 versioned guest handshake rejects an incompatible host/guest protocol. It also
@@ -180,7 +180,7 @@ Only the requested CPUs are online at boot (`maxcpus=<grant>`), while the VM
 reserves its CPU topology for growth; `CONFIG_HOTPLUG_CPU=y` is required.
 CPU growth raises the host quota before the guest agent onlines additional CPUs,
 and completes only after the guest confirms the requested online count.
-Capacity is bounded by the jailer allocation, KVM, and Firecracker's 32-vCPU maximum.
+Capacity is bounded by the jailer allocation, KVM, and Exo's 32-vCPU maximum.
 Existing VMs and RAM snapshots retain their boot geometry when detected capacity changes.
 
 Call `host_resource_reservation(resources, None)` before acquisition or growth.
