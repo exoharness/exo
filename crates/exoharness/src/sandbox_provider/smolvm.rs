@@ -122,6 +122,9 @@ pub struct SmolvmBackendConfig {
     /// Retained captures, resolved to an absolute path when the backend is constructed.
     /// Defaults beside image_cache, or under .exo in the initial working directory.
     pub snapshot_root: Option<PathBuf>,
+    #[cfg(unix)]
+    /// Allocated bytes across retained captures. Defaults to 64 GiB.
+    pub snapshot_budget_bytes: Option<u64>,
     /// Storage disk capacity for OCI layers and container data, in GiB.
     pub storage_gib: Option<NonZeroU32>,
     /// Disk capacity for persistent root filesystem changes, in GiB.
@@ -150,6 +153,8 @@ pub struct SmolvmSandboxBackend {
     mode: SmolvmExecutionMode,
     #[cfg(unix)]
     snapshot_root: PathBuf,
+    #[cfg(unix)]
+    snapshot_budget_bytes: u64,
     storage_gib: Option<NonZeroU32>,
     overlay_gib: Option<NonZeroU32>,
     #[cfg(target_os = "macos")]
@@ -258,6 +263,10 @@ impl SmolvmSandboxBackend {
                 })
                 .map(|root| std::path::absolute(root).expect("resolve smolvm capture root"))
                 .unwrap_or_else(snapshot_dir),
+            #[cfg(unix)]
+            snapshot_budget_bytes: config
+                .snapshot_budget_bytes
+                .unwrap_or(super::DEFAULT_SNAPSHOT_BUDGET_BYTES),
             storage_gib: config.storage_gib,
             overlay_gib: config.overlay_gib,
             #[cfg(target_os = "macos")]
@@ -566,6 +575,8 @@ impl SmolvmSandboxBackend {
             let mut handle = SmolvmWarmHandle {
                 #[cfg(unix)]
                 snapshot_root: self.snapshot_root.clone(),
+                #[cfg(unix)]
+                snapshot_budget_bytes: self.snapshot_budget_bytes,
                 #[cfg(unix)]
                 filesystem_snapshots: self.capabilities().await?.filesystem_snapshots,
                 id: format!("smolvm:{name}"),
@@ -1209,6 +1220,8 @@ struct SmolvmWarmHandle {
     #[cfg(unix)]
     snapshot_root: PathBuf,
     #[cfg(unix)]
+    snapshot_budget_bytes: u64,
+    #[cfg(unix)]
     filesystem_snapshots: bool,
     id: String,
     binary: PathBuf,
@@ -1379,8 +1392,9 @@ impl ManagedSandboxHandle for SmolvmWarmHandle {
             let snapshot_guard =
                 Arc::new(filesystem::lock_machine(&handle.snapshot_root, &handle.machine).await?);
             let root = handle.snapshot_root.clone();
+            let budget = handle.snapshot_budget_bytes;
             let (staging, staging_lease) =
-                tokio::task::spawn_blocking(move || filesystem::staging_directory(&root))
+                tokio::task::spawn_blocking(move || filesystem::staging_directory(&root, budget))
                     .await
                     .map_err(anyhow::Error::from)??;
             let mut stop = Command::new(&handle.binary);
@@ -1405,7 +1419,7 @@ impl ManagedSandboxHandle for SmolvmWarmHandle {
                 tokio::task::spawn_blocking(move || {
                     let _guard = guard;
                     let _lease = staging_lease;
-                    filesystem::publish(&root, staging, &request)
+                    filesystem::publish(&root, staging, &request, budget)
                 })
                 .await
                 .map_err(anyhow::Error::from)?
@@ -1977,6 +1991,8 @@ esac"#,
         let handle = SmolvmWarmHandle {
             #[cfg(unix)]
             snapshot_root: snapshot_dir(),
+            #[cfg(unix)]
+            snapshot_budget_bytes: crate::DEFAULT_SNAPSHOT_BUDGET_BYTES,
             #[cfg(unix)]
             filesystem_snapshots: false,
             id: "smolvm:test".into(),
@@ -2617,8 +2633,10 @@ case "$1 $2" in
   *) exit 26;;
 esac"#,
         );
+        let budget = 1024 * 1024u64;
         let handle = || {
             Arc::new(SmolvmWarmHandle {
+                snapshot_budget_bytes: budget,
                 snapshot_root: root.path().join("captures"),
                 filesystem_snapshots: true,
                 id: "smolvm:test".into(),
@@ -2632,7 +2650,7 @@ esac"#,
         };
         let full = root.path().join("captures/full");
         std::fs::create_dir_all(&full)?;
-        std::fs::write(full.join("allocated.bin"), u64::MAX.to_le_bytes())?;
+        std::fs::write(full.join("allocated.bin"), budget.to_le_bytes())?;
         let error = handle()
             .snapshot(crate::SnapshotKind::Filesystem)
             .await

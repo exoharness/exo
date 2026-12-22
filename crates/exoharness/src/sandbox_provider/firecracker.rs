@@ -58,6 +58,7 @@ use crate::{
     SandboxResult, SandboxTerminalParts, SandboxTerminalSize,
 };
 
+use super::DEFAULT_SNAPSHOT_BUDGET_BYTES;
 use super::capture_store::{self, allocated_files as snapshot_directory_bytes};
 use super::firecracker_image::resolve_image;
 #[cfg(test)]
@@ -104,7 +105,6 @@ pub const DEFAULT_FIRECRACKER_STATE_ROOT: &str = "/var/lib/exo/firecracker/state
 pub const DEFAULT_WORKSPACE_SIZE_GIB: u64 = 20;
 pub const DEFAULT_IMAGE_SIZE_GIB: u64 = 8;
 pub const DEFAULT_NETWORK_BYTES_PER_SECOND: u64 = 100 * 1024 * 1024;
-pub const DEFAULT_SNAPSHOT_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const DEFAULT_JAILER_UID_BASE: u32 = 100_000;
 pub const DEFAULT_VCPU_COUNT: u8 = crate::DEFAULT_SANDBOX_VCPU_COUNT;
 pub const DEFAULT_MEMORY_MIB: u32 = crate::DEFAULT_SANDBOX_MEMORY_MIB;

@@ -4,7 +4,6 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 
-const MAX_ALLOCATED: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_CAPTURE_MOUNTS: usize = 21;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,8 +63,11 @@ pub(super) async fn lock_machine(root: &Path, machine: &str) -> Result<SnapshotL
     .await?
 }
 
-pub(super) fn staging_directory(root: &Path) -> SandboxResult<(tempfile::TempDir, SnapshotLease)> {
-    enforce_budget(root, 1)?;
+pub(super) fn staging_directory(
+    root: &Path,
+    limit_bytes: u64,
+) -> SandboxResult<(tempfile::TempDir, SnapshotLease)> {
+    enforce_budget(root, 1, limit_bytes)?;
     Ok(capture_store::staging_directory(
         root,
         &root.join("budget.lock"),
@@ -101,11 +103,11 @@ fn volume_root(path: &Path) -> Option<&Path> {
     (path.ends_with("mount/workspace") && root.join("volume.sparseimage").is_file()).then_some(root)
 }
 
-fn enforce_budget(root: &Path, pending: u64) -> SandboxResult<()> {
+fn enforce_budget(root: &Path, pending: u64, limit_bytes: u64) -> SandboxResult<()> {
     let accounted_bytes = capture_store::retained_allocation(root)?.saturating_add(pending);
-    if accounted_bytes > MAX_ALLOCATED {
+    if accounted_bytes > limit_bytes {
         return Err(crate::SandboxFailure::SnapshotBudgetExhausted {
-            limit_bytes: MAX_ALLOCATED,
+            limit_bytes,
             accounted_bytes,
         }
         .into());
@@ -117,6 +119,7 @@ pub(super) fn publish(
     root: &Path,
     staging: tempfile::TempDir,
     request: &SandboxRequest,
+    limit_bytes: u64,
 ) -> SandboxResult<SnapshotPayload> {
     let mut volumes = Vec::new();
     if request.spec.mounts.len() > MAX_CAPTURE_MOUNTS {
@@ -157,7 +160,7 @@ pub(super) fn publish(
         staging.path(),
         &root.join(&manifest.key),
         &root.join("budget.lock"),
-        || enforce_budget(root, allocation),
+        || enforce_budget(root, allocation, limit_bytes),
     )?;
     Ok(SnapshotPayload {
         format: SnapshotFormat::SmolvmFilesystemRef,
@@ -325,6 +328,8 @@ pub(super) fn collect(root: &Path, keep: &[SnapshotPayload]) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_BUDGET: u64 = 128 * 1024 * 1024 * 1024;
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -513,7 +518,7 @@ esac"#
     }
 
     fn staged_pack(root: &Path) -> Result<(tempfile::TempDir, SnapshotLease)> {
-        let (staging, lease) = staging_directory(root)?;
+        let (staging, lease) = staging_directory(root, TEST_BUDGET)?;
         fs::write(
             staging.path().join("machine.smolmachine"),
             b"unit-test pack",
@@ -527,7 +532,7 @@ esac"#
     ) -> Result<(crate::SandboxRequest, SnapshotPayload)> {
         let request = capture_request(mounts)?;
         let (staging, _lease) = staged_pack(root)?;
-        let payload = publish(root, staging, &request)?;
+        let payload = publish(root, staging, &request, TEST_BUDGET)?;
         Ok((request, payload))
     }
 
@@ -566,15 +571,15 @@ esac"#
         );
         fs::write(
             directory.join("allocated.bin"),
-            (MAX_ALLOCATED - 1).to_le_bytes(),
+            (TEST_BUDGET - 1).to_le_bytes(),
         )?;
         let error = capture_fixture(root.path(), vec![]).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<crate::SandboxError>().and_then(crate::SandboxError::failure),
             Some(crate::SandboxFailure::SnapshotBudgetExhausted {
-                limit_bytes: MAX_ALLOCATED,
+                limit_bytes: TEST_BUDGET,
                 accounted_bytes,
-            }) if *accounted_bytes > MAX_ALLOCATED
+            }) if *accounted_bytes > TEST_BUDGET
         ));
         delete(root.path(), &payload)?;
         assert_eq!(capture_store::retained_allocation(root.path())?, 0);
@@ -595,7 +600,7 @@ esac"#
             .write(true)
             .open(staging.path().join("machine.smolmachine"))?
             .set_len(1024 * 1024 * 1024)?;
-        let payload = publish(root.path(), staging, &capture_request(vec![])?)?;
+        let payload = publish(root.path(), staging, &capture_request(vec![])?, TEST_BUDGET)?;
         drop(staging_lease);
         let lease = open(root.path(), &Manifest::parse(&payload)?)?;
         let expected = capture_store::allocated(&lease.directory)?;
@@ -654,7 +659,7 @@ esac"#
         let root_for_publish = captures.clone();
         let publisher = std::thread::spawn(move || {
             let _lease = staging_lease;
-            publish(&root_for_publish, staging, &request)
+            publish(&root_for_publish, staging, &request, TEST_BUDGET)
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !directory.join("manifest.json").is_file() && std::time::Instant::now() < deadline {
