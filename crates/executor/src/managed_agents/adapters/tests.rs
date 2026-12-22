@@ -1401,9 +1401,9 @@ async fn live_completion_closes_the_reply_without_waiting_for_saved_events() -> 
         if title == "Preparing sandbox and tools" && hide_title != &Some(true) && *status == slack_morphism::prelude::SlackTaskCardStatus::InProgress)
     );
     assert!(!f.inbox(&message).await?.complete);
-    sender.send(Ok(ExecutionStreamEvent::Chunk(
+    sender.send(Ok(ExecutionStreamEvent::Chunk(Box::new(
         lingua::UniversalStreamChunk::text_delta(0, "2"),
-    )))?;
+    ))))?;
     sender.send(Ok(ExecutionStreamEvent::Completed(crate::SendResult {
         session_id: turn.record().session_id,
         turn_id: turn.record().id,
@@ -1463,10 +1463,10 @@ async fn live_text_and_recovered_tools_share_one_reply_across_delivery_retry() -
     f.service.streams.lock().unwrap().insert(
         stream_key(&f.deployment, &inbox),
         crate::ExecutionStreamHandle::new(futures::stream::iter(vec![Ok(
-            crate::ExecutionStreamEvent::Chunk(lingua::UniversalStreamChunk::text_delta(
+            crate::ExecutionStreamEvent::Chunk(Box::new(lingua::UniversalStreamChunk::text_delta(
                 0,
                 "I’ll check ",
-            )),
+            ))),
         )])),
     );
     assert!(!f.service.drain_stream(&f.deployment, &mut inbox).await?);

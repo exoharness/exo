@@ -13,6 +13,7 @@ fn fixture(config: &FirecrackerConfig) -> Result<SnapshotPayload> {
             mounts: vec![],
         },
         disk_sizes: vec![4],
+        source_workspace: None,
     };
     let directory = manifest.directory(config);
     fs::create_dir_all(&directory)?;
@@ -336,6 +337,7 @@ pub(in super::super) fn native_request(
                 name: "workspace".into(),
                 mount_path: "/workspace".into(),
                 mode: FileSystemMountMode::ReadWrite,
+                size_bytes: None,
             }],
             tcp_ports: vec![],
         },
@@ -370,15 +372,10 @@ pub(in super::super) async fn shell(
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires root, KVM, FIRECRACKER_IMAGE, and TMPDIR on XFS"]
-async fn filesystem_snapshot_suspend_restart_and_import_round_trip() -> Result<()> {
-    let temp = tempfile::Builder::new().prefix("exo-fs-").tempdir()?.keep();
-    eprintln!("native test state: {}", temp.display());
-    let image = std::env::var("FIRECRACKER_IMAGE")?;
+fn native_config(state_root: PathBuf, image: &str) -> FirecrackerConfig {
     let mut config = FirecrackerConfig {
-        state_root: temp.join("a"),
-        allowed_local_images: vec![PathBuf::from(&image)],
+        state_root,
+        allowed_local_images: vec![PathBuf::from(image)],
         image_size_gib: 1,
         workspace_size_gib: 1,
         max_machines: NonZeroUsize::new(1),
@@ -393,6 +390,168 @@ async fn filesystem_snapshot_suspend_restart_and_import_round_trip() -> Result<(
     if let Some(binary) = std::env::var_os("EXO_FIRECRACKER_JAILER") {
         config.jailer_bin = binary.into();
     }
+    config
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires root, KVM, FIRECRACKER_IMAGE, and TMPDIR on XFS"]
+async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
+    use std::num::NonZeroU64;
+
+    const MIB: u64 = 1024 * 1024;
+    let temp = tempfile::Builder::new().prefix("exo-fs-").tempdir()?;
+    let image = std::env::var("FIRECRACKER_IMAGE")?;
+    let config = FirecrackerConfig {
+        allow_guest_root: false,
+        ..native_config(temp.path().join("a"), &image)
+    };
+    let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
+    let mut request = native_request(&config, "retained", &image)?;
+    request.spec.default_workdir = "/tmp/home/workspace".into();
+    request.spec.durable_file_systems[0].mount_path = "/tmp".into();
+    request.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(4096);
+    assert!(backend.acquire(request.clone()).await.is_err());
+
+    request.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(128 * MIB);
+    let original = backend.acquire(request.clone()).await?;
+    let workspace_name = &request.spec.durable_file_systems[0].name;
+    assert!(
+        backend
+            .delete_detached_workspace(&request.sandbox_id, workspace_name)
+            .await
+            .is_err()
+    );
+    shell(
+        &original,
+        "printf repo > /repo/repo-marker; \
+         printf workspace > /tmp/home/workspace/workspace-marker; \
+         printf cache > /tmp/home/cache; printf scratch > /tmp/scratch; \
+         dd if=/dev/zero of=/tmp/home/workspace/initial bs=1M count=32",
+    )
+    .await?;
+    let free_kib = "df -Pk /tmp | awk 'NR == 2 {print $4}'";
+    let before: u64 = shell(&original, free_kib).await?.trim().parse()?;
+    assert!(
+        before < 80 * 1024,
+        "the new write must exceed old free space"
+    );
+    request.provider_state = original.provider_state();
+    let mut target = request.clone();
+    target.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(256 * MIB);
+    let rejected = backend
+        .acquire(target.clone())
+        .await
+        .err()
+        .context("ordinary acquire must reject workspace growth")?;
+    assert!(format!("{rejected:#}").contains("requires a filesystem checkpoint restore"));
+    assert_eq!(shell(&original, "cat /tmp/home/cache").await?, "cache");
+
+    let snapshot = backend
+        .suspend(request.clone(), crate::SnapshotKind::Filesystem)
+        .await?;
+    drop(original);
+
+    let workspace = workspace_disk(
+        &config,
+        &workspace_id(
+            &request.sandbox_id,
+            &request.spec.durable_file_systems[0].name,
+        ),
+    );
+    assert!(workspace.is_file());
+    let capture = backend.filesystem_snapshot_files(snapshot.clone()).await?;
+    let missing = capture.disks[1].with_extension("missing");
+    fs::rename(&capture.disks[1], &missing)?;
+    let rejected = backend
+        .reclaim_suspended_workspace(&request.sandbox_id, snapshot.clone())
+        .await;
+    fs::rename(missing, &capture.disks[1])?;
+    assert!(rejected.is_err());
+    assert!(workspace.is_file());
+    drop(capture);
+    assert!(
+        backend
+            .reclaim_suspended_workspace(&request.sandbox_id, snapshot.clone())
+            .await?
+    );
+    assert!(!workspace.exists());
+
+    let grown = backend
+        .acquire_from_snapshot(target.clone(), snapshot.clone())
+        .await?;
+    let after: u64 = shell(&grown, free_kib).await?.trim().parse()?;
+    assert!(
+        after > before + 100 * 1024,
+        "workspace free space did not grow"
+    );
+    eprintln!("workspace free KiB before restore: {before}, after restore: {after}");
+    assert_eq!(
+        shell(
+            &grown,
+            "cat /repo/repo-marker /tmp/home/workspace/workspace-marker /tmp/home/cache /tmp/scratch"
+        )
+        .await?,
+        "repoworkspacecachescratch"
+    );
+    shell(
+        &grown,
+        "test \"$(wc -c </tmp/home/workspace/initial)\" -eq 33554432; \
+         dd if=/dev/zero of=/tmp/home/workspace/additional bs=1M count=80; \
+         printf after-grow >>/tmp/home/workspace/additional",
+    )
+    .await?;
+
+    let saved = backend.filesystem_snapshot_files(snapshot.clone()).await?;
+    assert_eq!(fs::metadata(&saved.disks[1])?.len(), 128 * MIB);
+    drop(saved);
+    target.provider_state = grown.provider_state();
+    let grown_snapshot = backend
+        .suspend(target.clone(), crate::SnapshotKind::Filesystem)
+        .await?;
+    drop(grown);
+    assert!(
+        !backend
+            .reclaim_suspended_workspace(&request.sandbox_id, snapshot.clone())
+            .await?
+    );
+    assert!(workspace.is_file());
+    // A smaller grant is a minimum and must leave the grown filesystem intact.
+    target.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(128 * MIB);
+    let restored = backend
+        .acquire_from_snapshot(target.clone(), grown_snapshot.clone())
+        .await?;
+    assert_eq!(
+        shell(&restored, "tail -c 10 /tmp/home/workspace/additional").await?,
+        "after-grow"
+    );
+    let final_free: u64 = shell(&restored, free_kib).await?.trim().parse()?;
+    assert!(
+        final_free > before,
+        "the second restore must retain the grown filesystem"
+    );
+    backend.terminate(target).await?;
+    drop(restored);
+    assert!(workspace.is_file());
+    for _ in 0..2 {
+        backend
+            .delete_detached_workspace(&request.sandbox_id, workspace_name)
+            .await?;
+        assert!(!workspace.exists());
+    }
+    backend.delete_snapshot(grown_snapshot).await?;
+    backend.delete_snapshot(snapshot).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires root, KVM, FIRECRACKER_IMAGE, and TMPDIR on XFS"]
+async fn filesystem_snapshot_suspend_restart_and_import_round_trip() -> Result<()> {
+    let temp = tempfile::Builder::new().prefix("exo-fs-").tempdir()?.keep();
+    eprintln!("native test state: {}", temp.display());
+    let image = std::env::var("FIRECRACKER_IMAGE")?;
+    let config = native_config(temp.join("a"), &image);
     let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
     let mut request = native_request(&config, "retained", &image)?;
     let handle = backend.acquire(request.clone()).await?;

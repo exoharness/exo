@@ -134,10 +134,10 @@ async fn live_memory_capacity_changes_preserve_reattach_and_ram_restore() -> Res
         );
         let snapshot = handle.snapshot_template(crate::SnapshotKind::Full).await?;
         drop(handle);
-        stop_machine_process_blocking(
-            &original.machine_id,
-            &backend.shared.pid_path(&original.machine_id),
-        )?;
+        backend
+            .shared
+            .stop_machine_process(&original.machine_id)
+            .await?;
         assert!(backend.acquire(request.clone()).await.is_err());
         assert!(!process_running(
             &backend.shared.pid_path(&original.machine_id)

@@ -258,6 +258,16 @@ pub trait ManagedSandboxHandle: Send + Sync {
 
     async fn exec(&self, command: &SandboxCommand) -> Result<SandboxCommandOutput>;
 
+    /// Execute a readiness command and report `GuestUnresponsive` when the
+    /// backend can confirm that the guest agent is unavailable. The command
+    /// keeps its normal timeout while the guest is responsive.
+    async fn exec_with_guest_liveness(
+        &self,
+        command: &SandboxCommand,
+    ) -> crate::SandboxResult<SandboxCommandOutput> {
+        Ok(self.exec(command).await?)
+    }
+
     async fn start_process(&self, command: &SandboxCommand) -> Result<crate::SandboxProcessParts>;
 
     async fn start_terminal(
