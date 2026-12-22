@@ -64,8 +64,12 @@ pub(super) async fn lock_machine(root: &Path, machine: &str) -> Result<SnapshotL
     .await?
 }
 
-pub(super) fn staging_directory(root: &Path) -> Result<(tempfile::TempDir, SnapshotLease)> {
-    capture_store::staging_directory(root, &root.join("budget.lock"))
+pub(super) fn staging_directory(root: &Path) -> SandboxResult<(tempfile::TempDir, SnapshotLease)> {
+    enforce_budget(root, 1)?;
+    Ok(capture_store::staging_directory(
+        root,
+        &root.join("budget.lock"),
+    )?)
 }
 
 pub(super) fn open(root: &Path, manifest: &Manifest) -> Result<Lease> {
@@ -97,14 +101,15 @@ fn volume_root(path: &Path) -> Option<&Path> {
     (path.ends_with("mount/workspace") && root.join("volume.sparseimage").is_file()).then_some(root)
 }
 
-fn enforce_budget(root: &Path, pending: u64) -> Result<()> {
-    ensure!(
-        capture_store::retained_allocation(root)?
-            .checked_add(pending)
-            .context("snapshot size overflow")?
-            <= MAX_ALLOCATED,
-        "retained filesystem capture budget exhausted"
-    );
+fn enforce_budget(root: &Path, pending: u64) -> SandboxResult<()> {
+    let accounted_bytes = capture_store::retained_allocation(root)?.saturating_add(pending);
+    if accounted_bytes > MAX_ALLOCATED {
+        return Err(crate::SandboxFailure::SnapshotBudgetExhausted {
+            limit_bytes: MAX_ALLOCATED,
+            accounted_bytes,
+        }
+        .into());
+    }
     Ok(())
 }
 
@@ -112,12 +117,14 @@ pub(super) fn publish(
     root: &Path,
     staging: tempfile::TempDir,
     request: &SandboxRequest,
-) -> Result<SnapshotPayload> {
+) -> SandboxResult<SnapshotPayload> {
     let mut volumes = Vec::new();
-    ensure!(
-        request.spec.mounts.len() <= MAX_CAPTURE_MOUNTS,
-        "too many mounted volumes"
-    );
+    if request.spec.mounts.len() > MAX_CAPTURE_MOUNTS {
+        return Err(crate::SandboxFailure::InvalidRequest {
+            message: "too many mounted volumes".into(),
+        }
+        .into());
+    }
     for (index, mount) in request.spec.mounts.iter().enumerate() {
         let target = staging.path().join(format!("volume-{index}"));
         let apfs = volume_root(&mount.host_path);
@@ -557,9 +564,18 @@ esac"#
             capture_store::retained_allocation(root.path())?,
             capture_store::allocated(&directory)?
         );
-        fs::write(directory.join("allocated.bin"), MAX_ALLOCATED.to_le_bytes())?;
+        fs::write(
+            directory.join("allocated.bin"),
+            (MAX_ALLOCATED - 1).to_le_bytes(),
+        )?;
         let error = capture_fixture(root.path(), vec![]).unwrap_err();
-        assert!(error.to_string().contains("budget exhausted"));
+        assert!(matches!(
+            error.downcast_ref::<crate::SandboxError>().and_then(crate::SandboxError::failure),
+            Some(crate::SandboxFailure::SnapshotBudgetExhausted {
+                limit_bytes: MAX_ALLOCATED,
+                accounted_bytes,
+            }) if *accounted_bytes > MAX_ALLOCATED
+        ));
         delete(root.path(), &payload)?;
         assert_eq!(capture_store::retained_allocation(root.path())?, 0);
         capture_fixture(root.path(), vec![])?;

@@ -1373,42 +1373,20 @@ impl ManagedSandboxHandle for SmolvmWarmHandle {
 
     #[cfg(unix)]
     async fn snapshot(&self, kind: crate::SnapshotKind) -> SandboxResult<SnapshotPayload> {
-        self.capture_filesystem_snapshot(kind)
-            .await
-            .map_err(crate::SandboxError::from)
-    }
-}
-
-#[cfg(unix)]
-impl SmolvmWarmHandle {
-    async fn capture_filesystem_snapshot(
-        &self,
-        kind: crate::SnapshotKind,
-    ) -> Result<SnapshotPayload> {
-        ensure!(
-            kind == crate::SnapshotKind::Filesystem,
-            "smolvm does not support full execution snapshots"
-        );
-        ensure!(
-            self.request.lifecycle.idle_ttl.is_some(),
-            "filesystem capture requires a managed lifecycle"
-        );
-        ensure!(
-            self.filesystem_snapshots,
-            "complete filesystem capture requires smolvm {MIN_FILESYSTEM_SNAPSHOT_VERSION} or newer with --include-workspace"
-        );
+        self.validate_filesystem_snapshot(kind)?;
         let handle = self.clone();
         tokio::spawn(async move {
             let snapshot_guard =
                 Arc::new(filesystem::lock_machine(&handle.snapshot_root, &handle.machine).await?);
+            let root = handle.snapshot_root.clone();
+            let (staging, staging_lease) =
+                tokio::task::spawn_blocking(move || filesystem::staging_directory(&root))
+                    .await
+                    .map_err(anyhow::Error::from)??;
             let mut stop = Command::new(&handle.binary);
             stop.args(["machine", "stop", "--name", &handle.machine]);
             run_checked(stop, "smolvm machine stop").await?;
             let result = async {
-                let root = handle.snapshot_root.clone();
-                let (staging, staging_lease) =
-                    tokio::task::spawn_blocking(move || filesystem::staging_directory(&root))
-                        .await??;
                 let stub = staging.path().join("machine");
                 let mut pack = Command::new(&handle.binary);
                 pack.args([
@@ -1429,7 +1407,8 @@ impl SmolvmWarmHandle {
                     let _lease = staging_lease;
                     filesystem::publish(&root, staging, &request)
                 })
-                .await?
+                .await
+                .map_err(anyhow::Error::from)?
             }
             .await;
             let mut start = Command::new(&handle.binary);
@@ -1440,7 +1419,27 @@ impl SmolvmWarmHandle {
             run_checked(start, "smolvm machine start after capture").await?;
             result
         })
-        .await?
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+}
+
+#[cfg(unix)]
+impl SmolvmWarmHandle {
+    fn validate_filesystem_snapshot(&self, kind: crate::SnapshotKind) -> Result<()> {
+        ensure!(
+            kind == crate::SnapshotKind::Filesystem,
+            "smolvm does not support full execution snapshots"
+        );
+        ensure!(
+            self.request.lifecycle.idle_ttl.is_some(),
+            "filesystem capture requires a managed lifecycle"
+        );
+        ensure!(
+            self.filesystem_snapshots,
+            "complete filesystem capture requires smolvm {MIN_FILESYSTEM_SNAPSHOT_VERSION} or newer with --include-workspace"
+        );
+        Ok(())
     }
 }
 
@@ -2631,6 +2630,19 @@ esac"#,
                 last_used: Arc::new(Mutex::new(Instant::now())),
             })
         };
+        let full = root.path().join("captures/full");
+        std::fs::create_dir_all(&full)?;
+        std::fs::write(full.join("allocated.bin"), u64::MAX.to_le_bytes())?;
+        let error = handle()
+            .snapshot(crate::SnapshotKind::Filesystem)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.failure(),
+            Some(crate::SandboxFailure::SnapshotBudgetExhausted { .. })
+        ));
+        assert!(!root.path().join("events").exists());
+        std::fs::remove_file(full.join("allocated.bin"))?;
         let first_handle = handle();
         let first =
             tokio::spawn(
