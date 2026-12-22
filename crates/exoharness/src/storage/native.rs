@@ -2,7 +2,7 @@ use super::*;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::{
-    ObjectStore, local::LocalFileSystem, memory::InMemory, path::Path as ObjectPath,
+    ObjectStore, ObjectStoreExt, local::LocalFileSystem, memory::InMemory, path::Path as ObjectPath,
 };
 use tokio::fs;
 

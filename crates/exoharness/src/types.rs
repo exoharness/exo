@@ -636,7 +636,7 @@ pub enum EventData {
         result: ToolResult,
     },
     LinguaStreamChunk {
-        chunk: UniversalStreamChunk,
+        chunk: Box<UniversalStreamChunk>,
     },
     Error {
         message: String,

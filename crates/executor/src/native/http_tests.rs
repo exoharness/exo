@@ -76,7 +76,7 @@ impl HarnessExecutor for ControlledExecutor {
             return Err(anyhow::anyhow!("test execution failure").context("dispatching test turn"));
         }
         if let ExecutorStreamMode::Enabled(stream) = stream {
-            stream.send(Ok(crate::ExecutionStreamEvent::Chunk(
+            stream.send(Ok(crate::ExecutionStreamEvent::Chunk(Box::new(
                 lingua::UniversalStreamChunk::new(
                     Some("test-chunk".into()),
                     None,
@@ -84,7 +84,7 @@ impl HarnessExecutor for ControlledExecutor {
                     None,
                     None,
                 ),
-            )))?;
+            ))))?;
         }
         turn.add_events(vec![EventData::Messages {
             messages: request.input.clone(),
