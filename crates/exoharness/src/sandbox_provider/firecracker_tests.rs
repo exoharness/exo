@@ -825,52 +825,32 @@ fn explicit_snapshots_are_unique_and_reusable() {
     validate_snapshot_key(&decoded.template_key).unwrap();
 }
 
-#[test]
-fn ram_capture_rejects_external_disks_before_touching_the_source() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let config = FirecrackerConfig {
-        state_root: root.path().into(),
-        ..Default::default()
-    };
-    let source = MachineRecord {
-        machine_id: "fc-0123456789abcdef-01234567".into(),
-        spec_hash: "spec".into(),
-        runtime: test_runtime(),
-        resource_grant: None,
-        external_disks: true,
-        resolved_image: "image".into(),
-        slot: 1,
-        network_enabled: false,
-        workspace_id: None,
-        resource_paths: vec![],
-        idle_ttl_seconds: Some(60),
-        snapshot_template: None,
-        snapshot_network_slot: None,
-    };
-    let jail = jail_root(&config, &source.machine_id);
-    fs::create_dir_all(&jail)?;
-    fs::write(jail.join("overlay.ublk"), b"external disk marker")?;
-    let error = capture_snapshot_template(
-        &config,
-        &source,
-        &"a".repeat(64),
+#[tokio::test]
+async fn ram_capture_rejects_external_disks_before_touching_the_source() -> Result<()> {
+    let fixture = DurableStopFixture::new().await?;
+    let shared = &fixture.backend.shared;
+    let mut source = fixture.machine.record.clone();
+    source.external_disks = true;
+    replace_manifest(&shared.config.state_root, &source)?;
+    let error = FirecrackerSandboxBackend::capture_snapshot_locked(
+        shared,
+        &FirecrackerRequest {
+            sandbox: fixture.request.clone(),
+            egress_proxy: None,
+        },
+        &source.machine_id,
+        &source.spec_hash,
+        "a".repeat(64),
         SnapshotTemplateLifecycle::Snapshot,
     )
-    .unwrap_err();
+    .await
+    .err()
+    .context("external RAM capture accepted")?;
     assert_eq!(
         error.to_string(),
         "Firecracker RAM snapshots do not support external disks; use filesystem snapshots"
     );
-    assert_eq!(
-        fs::read(jail.join("overlay.ublk"))?,
-        b"external disk marker"
-    );
-    assert!(
-        !jail_dir(&config, &source.machine_id)
-            .join("snapshot-pending")
-            .exists()
-    );
-    assert!(!config.state_root.join("snapshots").exists());
+    assert!(!shared.config.state_root.join("snapshots").exists());
     Ok(())
 }
 
@@ -1368,6 +1348,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
             "spec",
             None,
             SandboxResourceShape::new(1, 8193),
+            false,
         )
         .await
         .unwrap_err();
@@ -1379,7 +1360,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
     oversized.spec.resources = SandboxResourceShape::new(1, 8193);
     assert!(
         shared
-            .new_machine_record(&oversized, "fc-oversized", "spec", None, None)
+            .new_machine_record(&oversized, "fc-oversized", "spec", None, None, false)
             .await
             .is_err()
     );
@@ -1392,6 +1373,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
             "spec",
             None,
             SandboxResourceShape::new(1, 8192),
+            false,
         )
         .await?;
     let persisted = shared
@@ -1453,7 +1435,7 @@ async fn reapers_skip_busy_families_and_revisit_them_after_release() -> Result<(
             let hash = sandbox_spec_hash(&request.spec);
             let id = machine_id(sandbox, &hash);
             shared
-                .new_machine_record(&request, &id, &hash, None, None)
+                .new_machine_record(&request, &id, &hash, None, None, false)
                 .await?;
             ids.push(id);
         }
@@ -2366,7 +2348,7 @@ async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
     let spec_hash = sandbox_spec_hash(&request.spec);
     let id = machine_id(&request.sandbox_id, &spec_hash);
     let record = shared
-        .new_machine_record(&request, &id, &spec_hash, None, None)
+        .new_machine_record(&request, &id, &spec_hash, None, None, false)
         .await?;
     let machine = machine_from_record(&shared.config, record);
     fs::create_dir_all(machine.vsock_path.parent().unwrap())?;

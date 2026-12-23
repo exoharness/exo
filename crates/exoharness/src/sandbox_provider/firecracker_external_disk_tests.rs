@@ -90,6 +90,43 @@ fn config(root: &Path, image: &str) -> FirecrackerConfig {
     }
 }
 
+async fn register_loop_disks(
+    backend: &FirecrackerSandboxBackend,
+    sandbox_id: &SandboxId,
+    snapshot: SnapshotPayload,
+    base_image: PathBuf,
+    disks: &[Arc<LoopDisk>],
+) -> Result<(SnapshotPayload, FirecrackerFilesystemDisks)> {
+    let partial = backend
+        .import_lazy_filesystem_snapshot(
+            snapshot,
+            base_image,
+            disks.iter().map(|disk| disk.backing.clone()).collect(),
+        )
+        .await?;
+    let owners = disks
+        .iter()
+        .cloned()
+        .map(|disk| disk as Arc<dyn FirecrackerFilesystemDisk>)
+        .collect();
+    let registration = backend
+        .register_filesystem_disks(sandbox_id.clone(), partial.clone(), owners)
+        .await?;
+    Ok((partial, registration))
+}
+
+async fn restored_machine(
+    backend: &FirecrackerSandboxBackend,
+    handle: &dyn ManagedSandboxHandle,
+) -> Result<MachineRecord> {
+    let state = parse_provider_state(&handle.provider_state().context("provider state")?)?;
+    backend
+        .shared
+        .load_machine_record(&state.machine_id)
+        .await?
+        .context("machine record")
+}
+
 #[test]
 #[ignore = "requires root, XFS TMPDIR and loop devices"]
 fn external_capture_and_detach_flush_buffered_host_writes() -> Result<()> {
@@ -104,7 +141,11 @@ fn external_capture_and_detach_flush_buffered_host_writes() -> Result<()> {
     let device = OpenOptions::new().write(true).open(&disk.device)?;
     let attached = AttachedDisks {
         key: new_capture_key(),
-        disks: vec![AttachedDisk::open(disk.clone(), size, false)?],
+        disks: vec![AttachedDisk::open(
+            disk.clone(),
+            "overlay.ext4".into(),
+            size,
+        )?],
     };
     device.write_all_at(b"last write", 4096)?;
     let destination = root.path().join("captured");
@@ -131,7 +172,7 @@ fn external_disk_rejects_a_device_larger_than_its_backing() -> Result<()> {
         .write(true)
         .open(&disk.backing)?
         .set_len(size)?;
-    assert!(AttachedDisk::open(disk.clone(), size, false).is_err());
+    assert!(AttachedDisk::open(disk.clone(), "overlay.ext4".into(), size).is_err());
     Ok(())
 }
 
@@ -154,8 +195,8 @@ fn external_workspace_growth_uses_the_device_and_preserves_sparse_backing() -> R
     copy_sparse_reflink(&source, &image)?;
     File::options().write(true).open(&image)?.set_len(size)?;
     let disk = LoopDisk::new(root.path(), 0, &image)?;
-    assert!(AttachedDisk::open(disk.clone(), size / 2, false).is_err());
-    let identity = AttachedDisk::open(disk.clone(), size / 2, true)?;
+    assert!(AttachedDisk::open(disk.clone(), "overlay.ext4".into(), size / 2).is_err());
+    let identity = AttachedDisk::open(disk.clone(), "workspace.ext4".into(), size / 2)?;
     let other = LoopDisk::new(root.path(), 1, &image)?;
     let node = disk.backing.with_extension("ublk");
     install_block_device(&other.device, &node, 65534)?;
@@ -181,7 +222,7 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
     let mut request = native_request(&config, "external", &image)?;
     let result: Result<()> = async {
         let source = backend.acquire(request.clone()).await?;
-        shell(&source, "sudo sh -c 'printf root > /proof'; printf workspace > /workspace/proof; printf repository > /repo/proof").await?;
+        shell(&source, "printf root > /tmp/overlay-proof; printf workspace > /workspace/proof; printf repository > /repo/proof").await?;
         request.provider_state = source.provider_state();
         let snapshot = backend.suspend(request.clone(), SnapshotKind::Filesystem).await?;
         drop(source);
@@ -201,49 +242,47 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
         }
         let disks = files.disks.iter().enumerate()
             .map(|(i, source)| LoopDisk::new(temp.path(), i, source)).collect::<Result<Vec<_>>>()?;
-        let partial = backend.import_lazy_filesystem_snapshot(snapshot, files.base_image.clone(),
-            disks.iter().map(|disk| disk.backing.clone()).collect()).await?;
-        let registration = backend.register_filesystem_disks(request.sandbox_id.clone(), partial.clone(),
-            disks.iter().cloned().map(|disk| disk as Arc<dyn FirecrackerFilesystemDisk>).collect()).await?;
+        let (partial, registration) = register_loop_disks(&backend, &request.sandbox_id, snapshot, files.base_image.clone(), &disks).await?;
         let mut mismatched = FilesystemManifest::from_payload(&partial)?;
         mismatched.key = new_capture_key();
         let error = backend.acquire_from_snapshot(request.clone(), mismatched.payload()?).await
             .err().context("mismatched external disks accepted")?;
         assert!(error.to_string().contains("another filesystem snapshot"));
         let handle = backend.acquire_from_snapshot(request.clone(), partial).await?;
-        let record = backend.shared.warm_machines.lock().await[&request.sandbox_id].machine_id.clone();
+        let record = restored_machine(&backend, handle.as_ref()).await?;
         let names = FilesystemLayout::from_spec(&request.spec).disk_names();
         for (name, disk) in names.iter().zip(&disks) {
-            let jailed = jail_root(&config, &record).join(name);
-            assert_eq!((fs::metadata(&jailed)?.dev(), fs::metadata(&jailed)?.ino()),
-                (fs::metadata(&disk.backing)?.dev(), fs::metadata(&disk.backing)?.ino()));
+            let jailed = jail_root(&config, &record.machine_id).join(name);
+            let linked = fs::metadata(&jailed)?;
+            let backing = fs::metadata(&disk.backing)?;
+            assert_eq!((linked.dev(), linked.ino()), (backing.dev(), backing.ino()));
             let node = fs::metadata(jailed.with_extension("ublk"))?;
             assert!(node.file_type().is_block_device());
             assert_eq!(node.rdev(), fs::metadata(&disk.device)?.rdev());
-            assert_eq!(fs::metadata(&disk.backing)?.blocks(), 0);
+            assert_eq!(backing.blocks(), 0);
         }
-        assert_eq!(shell(&handle, "cat /proof /workspace/proof /repo/proof").await?, "rootworkspacerepository");
-        let record = backend.shared.load_machine_record(&record).await?.context("external record")?;
+        assert_eq!(shell(&handle, "cat /tmp/overlay-proof /workspace/proof /repo/proof").await?, "rootworkspacerepository");
         let mut resumed = request.clone();
         resumed.spec.image = record.resolved_image.clone();
         resumed.provider_state = handle.provider_state();
         backend.shared.stop_machine_process(&record.machine_id).await?;
         let handle: Arc<dyn ManagedSandboxHandle> = Arc::new(backend.acquire_resolved(
             FirecrackerRequest { sandbox: resumed, egress_proxy: None }).await?);
-        assert_eq!(shell(&handle, "cat /proof /workspace/proof /repo/proof").await?, "rootworkspacerepository");
+        assert_eq!(shell(&handle, "cat /tmp/overlay-proof /workspace/proof /repo/proof").await?, "rootworkspacerepository");
 
-        shell(&handle, "sudo sh -c 'printf grown > /proof'; printf updated > /workspace/proof; printf latest > /repo/proof").await?;
+        shell(&handle, "printf grown > /tmp/overlay-proof; printf updated > /workspace/proof; printf latest > /repo/proof").await?;
         // A resource/spec change must not silently switch to sparse local files.
         let mut changed = request.clone();
         changed.provider_state = handle.provider_state();
         changed.spec.resources = SandboxResourceShape::new(1, 1536);
-        assert!(backend.acquire(changed).await.err().context("replacement accepted")?
-            .to_string().contains("external disks require filesystem suspend"));
+        let rejected = backend.acquire(changed).await.err().context("replacement accepted")?;
+        assert!(matches!(rejected.failure(), Some(crate::SandboxFailure::InvalidRequest { .. })));
+        assert!(rejected.to_string().contains("external disks require filesystem suspend"));
         assert_eq!(shell(&handle, "printf alive").await?, "alive");
         assert!(handle.snapshot(SnapshotKind::Full).await.is_err());
         disks[0].fail.store(true, Ordering::SeqCst);
         assert!(handle.snapshot(SnapshotKind::Filesystem).await.is_err());
-        assert_eq!(shell(&handle, "cat /proof").await?, "grown");
+        assert_eq!(shell(&handle, "cat /tmp/overlay-proof").await?, "grown");
         drop(registration);
         let weak: Vec<_> = disks.iter().map(Arc::downgrade).collect();
         drop(disks);
@@ -260,7 +299,7 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
         drop(handle);
         assert!(weak.iter().all(|disk| disk.upgrade().is_none()));
         let restored = backend.acquire_from_snapshot(request.clone(), full).await?;
-        assert_eq!(shell(&restored, "cat /proof /workspace/proof /repo/proof").await?, "grownupdatedlatest");
+        assert_eq!(shell(&restored, "cat /tmp/overlay-proof /workspace/proof /repo/proof").await?, "grownupdatedlatest");
         Ok(())
     }.await;
     let cleanup = backend.terminate_all().await;
@@ -282,45 +321,29 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
     request.spec.default_workdir = "/".into();
     let result: Result<SnapshotPayload> = async {
         let source = backend.acquire(request.clone()).await?;
-        let state = parse_provider_state(&source.provider_state().context("provider state")?)?;
-        let local_image = backend
-            .shared
-            .load_machine_record(&state.machine_id)
+        let local_image = restored_machine(&backend, source.as_ref())
             .await?
-            .context("source record")?
             .resolved_image;
-        shell(&source, "sudo sh -c 'printf external > /proof'").await?;
+        shell(&source, "printf external > /tmp/overlay-proof").await?;
         let snapshot = backend
             .suspend(request.clone(), SnapshotKind::Filesystem)
             .await?;
         drop(source);
         let files = backend.filesystem_snapshot_files(snapshot.clone()).await?;
         let disk = LoopDisk::new(temp.path(), 0, &files.disks[0])?;
-        let partial = backend
-            .import_lazy_filesystem_snapshot(
-                snapshot,
-                files.base_image.clone(),
-                vec![disk.backing.clone()],
-            )
-            .await?;
-        let registration = backend
-            .register_filesystem_disks(
-                request.sandbox_id.clone(),
-                partial.clone(),
-                vec![disk.clone()],
-            )
-            .await?;
+        let (partial, registration) = register_loop_disks(
+            &backend,
+            &request.sandbox_id,
+            snapshot,
+            files.base_image.clone(),
+            std::slice::from_ref(&disk),
+        )
+        .await?;
         let handle = backend
             .acquire_from_snapshot(request.clone(), partial)
             .await?;
-        let id = backend.shared.warm_machines.lock().await[&request.sandbox_id]
-            .machine_id
-            .clone();
-        let record = backend
-            .shared
-            .load_machine_record(&id)
-            .await?
-            .context("external record")?;
+        let record = restored_machine(&backend, handle.as_ref()).await?;
+        let id = record.machine_id.clone();
         let mut resolved = request.clone();
         resolved.spec.image = record.resolved_image.clone();
         resolved.provider_state = handle.provider_state();
@@ -354,7 +377,10 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
             .insert(id.clone(), ownership);
         let restarted: Arc<dyn ManagedSandboxHandle> =
             Arc::new(backend.acquire_resolved(resolved.clone()).await?);
-        assert_eq!(shell(&restarted, "cat /proof").await?, "external");
+        assert_eq!(
+            shell(&restarted, "cat /tmp/overlay-proof").await?,
+            "external"
+        );
         backend.shared.stop_machine_process(&id).await?;
         // A node pointing to another live block device cannot be reused on restart.
         let other = LoopDisk::new(temp.path(), 1, &files.disks[0])?;
@@ -375,7 +401,10 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
         install_block_device(&disk.device, &node, jailer_uid(&config, &record)?)?;
         let restarted: Arc<dyn ManagedSandboxHandle> =
             Arc::new(backend.acquire_resolved(resolved).await?);
-        assert_eq!(shell(&restarted, "cat /proof").await?, "external");
+        assert_eq!(
+            shell(&restarted, "cat /tmp/overlay-proof").await?,
+            "external"
+        );
         restarted.stop().await?;
         drop(restarted);
         drop(handle);
@@ -397,7 +426,7 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
                 .await?,
         );
         assert_eq!(
-            shell(&local, "test ! -e /proof; printf local").await?,
+            shell(&local, "test ! -e /tmp/overlay-proof && printf local").await?,
             "local"
         );
         let captured = local.snapshot(SnapshotKind::Filesystem).await?;
@@ -414,31 +443,19 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
     // The last controller owner must stop its VMM before releasing device owners.
     let files = backend.filesystem_snapshot_files(snapshot.clone()).await?;
     let disk = LoopDisk::new(temp.path(), 2, &files.disks[0])?;
-    let partial = backend
-        .import_lazy_filesystem_snapshot(
-            snapshot,
-            files.base_image.clone(),
-            vec![disk.backing.clone()],
-        )
-        .await?;
-    let registration = backend
-        .register_filesystem_disks(
-            request.sandbox_id.clone(),
-            partial.clone(),
-            vec![disk.clone()],
-        )
-        .await?;
+    let (partial, registration) = register_loop_disks(
+        &backend,
+        &request.sandbox_id,
+        snapshot,
+        files.base_image.clone(),
+        std::slice::from_ref(&disk),
+    )
+    .await?;
     let handle = backend
         .acquire_from_snapshot(request.clone(), partial)
         .await?;
-    let id = backend.shared.warm_machines.lock().await[&request.sandbox_id]
-        .machine_id
-        .clone();
-    let record = backend
-        .shared
-        .load_machine_record(&id)
-        .await?
-        .context("external record")?;
+    let record = restored_machine(&backend, handle.as_ref()).await?;
+    let id = record.machine_id;
     let pid = backend.shared.pid_path(&id);
     let weak = Arc::downgrade(&disk);
     request.spec.image = record.resolved_image.clone();

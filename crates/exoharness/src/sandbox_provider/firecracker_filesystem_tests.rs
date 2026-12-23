@@ -826,16 +826,20 @@ fn partial_capture_format_and_completeness_round_trip() -> Result<()> {
         state_root: root.path().into(),
         ..Default::default()
     };
-    let payload = fixture(&config)?;
+    let mut payload = fixture(&config)?;
     let mut manifest = FilesystemManifest::from_payload(&payload)?;
-    assert!(open_capture(&config, payload)?.complete);
+    assert!(open_capture(&config, payload.clone())?.complete);
+    payload.format = SnapshotFormat::FirecrackerLazyFilesystemRef;
+    assert!(FilesystemManifest::from_payload(&payload).is_err());
     manifest.partial = true;
     fs::write(
         manifest.directory(&config).join("manifest.json"),
         serde_json::to_vec(&manifest)?,
     )?;
-    let partial = manifest.payload()?;
+    let mut partial = manifest.payload()?;
     assert_eq!(partial.format, SnapshotFormat::FirecrackerLazyFilesystemRef);
-    assert!(!open_capture(&config, partial)?.complete);
+    assert!(!open_capture(&config, partial.clone())?.complete);
+    partial.format = SnapshotFormat::FirecrackerFilesystemRef;
+    assert!(FilesystemManifest::from_payload(&partial).is_err());
     Ok(())
 }

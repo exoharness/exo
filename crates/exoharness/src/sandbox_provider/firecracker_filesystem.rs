@@ -17,6 +17,13 @@ pub(super) struct AttachedDisks {
 }
 
 impl AttachedDisks {
+    pub(super) fn validate(&self, root: &Path) -> Result<()> {
+        for disk in &self.disks {
+            disk.validate(&root.join(&disk.name))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn flush_before_detach(&self) {
         for (index, disk) in self.disks.iter().enumerate() {
             if let Err(error) = disk.device.sync_all() {
@@ -27,7 +34,9 @@ impl AttachedDisks {
 }
 
 struct AttachedDisk {
+    name: String,
     device: File,
+    device_number: u64,
     sequence: u64,
     backing: (u64, u64, u64),
     owner: Arc<dyn FirecrackerFilesystemDisk>,
@@ -36,16 +45,10 @@ struct AttachedDisk {
 #[cfg(target_os = "linux")]
 fn disk_sequence(device: &File) -> Result<u64> {
     use std::os::fd::AsRawFd;
+    const BLKGETDISKSEQ: libc::c_ulong = 0x8008_1280;
     let mut sequence = 0_u64;
     // Linux BLKGETDISKSEQ identifies a device generation, unlike reusable rdev.
-    if unsafe {
-        libc::ioctl(
-            device.as_raw_fd(),
-            0x80081280_u64 as libc::c_ulong,
-            &mut sequence,
-        )
-    } < 0
-    {
+    if unsafe { libc::ioctl(device.as_raw_fd(), BLKGETDISKSEQ, &mut sequence) } < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(sequence)
@@ -57,32 +60,39 @@ fn disk_sequence(_device: &File) -> Result<u64> {
 }
 
 impl AttachedDisk {
-    fn open(owner: Arc<dyn FirecrackerFilesystemDisk>, size: u64, workspace: bool) -> Result<Self> {
+    fn open(owner: Arc<dyn FirecrackerFilesystemDisk>, name: String, size: u64) -> Result<Self> {
         use std::os::unix::fs::FileTypeExt;
+        let workspace = name == "workspace.ext4";
         let backing = fs::symlink_metadata(owner.backing_file())?;
         ensure!(
             backing.is_file() && (backing.len() == size || (workspace && backing.len() > size)),
             "external filesystem backing size mismatch"
         );
-        let device = File::open(owner.device_path())?;
+        let mut device = File::open(owner.device_path())?;
+        let metadata = device.metadata()?;
         ensure!(
-            device.metadata()?.file_type().is_block_device(),
+            metadata.file_type().is_block_device(),
             "external disk is not a block device"
         );
-        let disk = Self {
+        use std::io::{Seek, SeekFrom};
+        ensure!(
+            device.seek(SeekFrom::End(0))? == backing.len(),
+            "external block device capacity mismatch"
+        );
+        Ok(Self {
+            name,
             owner,
+            device_number: metadata.rdev(),
             sequence: disk_sequence(&device)?,
             device,
             backing: (backing.dev(), backing.ino(), backing.len()),
-        };
-        disk.validate_device(&disk.device)?;
-        Ok(disk)
+        })
     }
 
     fn validate_device(&self, mut device: &File) -> Result<()> {
         use std::io::{Seek, SeekFrom};
         ensure!(
-            device.metadata()?.rdev() == self.device.metadata()?.rdev()
+            device.metadata()?.rdev() == self.device_number
                 && disk_sequence(device)? == self.sequence,
             "external block device generation changed"
         );
@@ -97,7 +107,14 @@ impl AttachedDisk {
         self.device
             .sync_all()
             .context("flushing external block device before filesystem capture")?;
-        self.owner.capture(destination)
+        let complete = self.owner.capture(destination)?;
+        let captured = fs::symlink_metadata(destination)?;
+        ensure!(
+            captured.is_file() && captured.len() == self.backing.2,
+            "external filesystem capture disk size mismatch: {}",
+            destination.display()
+        );
+        Ok(complete)
     }
 
     fn validate(&self, jailed: &Path) -> Result<()> {
@@ -110,43 +127,41 @@ impl AttachedDisk {
                 && (linked.dev(), linked.ino(), linked.len()) == self.backing,
             "external filesystem backing was replaced"
         );
-        self.validate_device(&self.device)?;
-        self.validate_device(&File::open(self.owner.device_path())?)?;
+        ensure!(
+            fs::metadata(self.owner.device_path())?.rdev() == self.device_number,
+            "external block device generation changed"
+        );
         self.validate_device(&File::open(jailed.with_extension("ublk"))?)
     }
 }
 
 impl Shared {
-    pub(super) async fn attached_disks(
-        &self,
-        record: &MachineRecord,
-    ) -> Result<Option<Arc<AttachedDisks>>> {
+    pub(super) fn disk_owners(&self, record: &MachineRecord) -> Result<Option<Arc<AttachedDisks>>> {
+        if !record.external_disks {
+            return Ok(None);
+        }
         let attached = self
             .active_filesystem_disks
             .lock()
             .expect("filesystem disks poisoned")
             .get(&record.machine_id)
-            .cloned();
-        ensure!(
-            record.external_disks == attached.is_some(),
-            "external filesystem disk ownership is unavailable; restore with registered disks"
-        );
-        let Some(attached) = attached else {
+            .cloned()
+            .context(
+                "external filesystem disk ownership is unavailable; restore with registered disks",
+            )?;
+        Ok(Some(attached))
+    }
+
+    pub(super) async fn attached_disks(
+        &self,
+        record: &MachineRecord,
+    ) -> Result<Option<Arc<AttachedDisks>>> {
+        let Some(attached) = self.disk_owners(record)? else {
             return Ok(None);
         };
         let root = jail_root(&self.config, &record.machine_id);
-        let workspace = record.workspace_id.is_some();
         tokio::task::spawn_blocking(move || {
-            for (index, disk) in attached.disks.iter().enumerate() {
-                let path = if index == 0 {
-                    "overlay.ext4".into()
-                } else if workspace && index == 1 {
-                    "workspace.ext4".into()
-                } else {
-                    format!("resource-{}.ext4", index - 1 - usize::from(workspace))
-                };
-                disk.validate(&root.join(path))?;
-            }
+            attached.validate(&root)?;
             Ok(Some(attached))
         })
         .await?
@@ -159,26 +174,16 @@ impl Shared {
 pub struct FirecrackerFilesystemDisks {
     shared: Arc<Shared>,
     sandbox_id: SandboxId,
-    key: String,
 }
 
 impl Drop for FirecrackerFilesystemDisks {
     fn drop(&mut self) {
-        let detached = {
-            let mut disks = self
-                .shared
-                .filesystem_disks
-                .lock()
-                .expect("filesystem disks poisoned");
-            if disks
-                .get(&self.sandbox_id)
-                .is_some_and(|entry| entry.key == self.key)
-            {
-                disks.remove(&self.sandbox_id)
-            } else {
-                None
-            }
-        };
+        let detached = self
+            .shared
+            .filesystem_disks
+            .lock()
+            .expect("filesystem disks poisoned")
+            .remove(&self.sandbox_id);
         // Device owners may stop servers when dropped; never do that under the map lock.
         drop(detached);
     }
@@ -321,14 +326,23 @@ pub(super) fn resource_grant(payload: &SnapshotPayload) -> Result<Option<Sandbox
     Ok(FilesystemManifest::from_payload(payload)?.resource_grant)
 }
 
+pub(super) fn is_format(format: &SnapshotFormat) -> bool {
+    *format == SnapshotFormat::FirecrackerFilesystemRef
+        || *format == SnapshotFormat::FirecrackerLazyFilesystemRef
+}
+
 impl FilesystemManifest {
     fn from_payload(payload: &SnapshotPayload) -> Result<Self> {
         ensure!(
-            payload.format == SnapshotFormat::FirecrackerFilesystemRef
-                || payload.format == SnapshotFormat::FirecrackerLazyFilesystemRef,
+            is_format(&payload.format),
             "not a Firecracker filesystem snapshot"
         );
-        serde_json::from_slice::<Self>(&payload.bytes)?.validate()
+        let manifest: Self = serde_json::from_slice(&payload.bytes)?;
+        ensure!(
+            manifest.format() == payload.format,
+            "filesystem snapshot format does not match its manifest"
+        );
+        manifest.validate()
     }
 
     fn validate(self) -> Result<Self> {
@@ -338,7 +352,7 @@ impl FilesystemManifest {
         validate_snapshot_key(&self.key)?;
         validate_snapshot_key(&self.base_image_sha256)?;
         ensure!(
-            self.disk_sizes.len() == self.layout.disk_names().len(),
+            self.disk_sizes.len() == 1 + self.layout.workspaces.len() + self.layout.mounts.len(),
             "filesystem snapshot disk set is incomplete"
         );
         ensure!(
@@ -348,13 +362,17 @@ impl FilesystemManifest {
         Ok(self)
     }
 
+    fn format(&self) -> SnapshotFormat {
+        if self.partial {
+            SnapshotFormat::FirecrackerLazyFilesystemRef
+        } else {
+            SnapshotFormat::FirecrackerFilesystemRef
+        }
+    }
+
     fn payload(&self) -> Result<SnapshotPayload> {
         Ok(SnapshotPayload {
-            format: if self.partial {
-                SnapshotFormat::FirecrackerLazyFilesystemRef
-            } else {
-                SnapshotFormat::FirecrackerFilesystemRef
-            },
+            format: self.format(),
             bytes: Bytes::from(serde_json::to_vec(self)?),
         })
     }
@@ -393,12 +411,18 @@ fn open_capture(
     config: &FirecrackerConfig,
     payload: SnapshotPayload,
 ) -> Result<FirecrackerFilesystemCapture> {
-    let manifest = FilesystemManifest::from_payload(&payload)?;
+    open_capture_manifest(config, &FilesystemManifest::from_payload(&payload)?)
+}
+
+fn open_capture_manifest(
+    config: &FirecrackerConfig,
+    manifest: &FilesystemManifest,
+) -> Result<FirecrackerFilesystemCapture> {
     let directory = manifest.directory(config);
     let lease = capture_store::read_lease(&directory)?;
     let stored: FilesystemManifest = capture_store::read_manifest(&directory)?;
     ensure!(
-        stored == manifest,
+        stored == *manifest,
         "filesystem snapshot manifest does not match its reference"
     );
     let disks: Vec<_> = manifest
@@ -464,19 +488,16 @@ fn capture_disks(
     let captured = with_paused_snapshot_source(config, &root, &source.machine_id, suspend, || {
         for (index, name) in manifest.layout.disk_names().iter().enumerate() {
             let destination = temporary.path().join(name);
-            if let Some(attached) = attached {
-                manifest.partial |= !attached.disks[index].capture(&destination)?;
+            let size = if let Some(attached) = attached {
+                let disk = &attached.disks[index];
+                manifest.partial |= !disk.capture(&destination)?;
+                disk.backing.2
             } else {
                 copy_sparse_reflink(&root.join(name), &destination)
                     .with_context(|| format!("capturing required filesystem disk {name}"))?;
-            }
-            let captured = fs::symlink_metadata(&destination)?;
-            if !captured.is_file() || captured.len() != fs::metadata(root.join(name))?.len() {
-                return Err(
-                    anyhow::anyhow!("filesystem capture disk size mismatch: {name}").into(),
-                );
-            }
-            manifest.disk_sizes.push(captured.len());
+                fs::metadata(&destination)?.len()
+            };
+            manifest.disk_sizes.push(size);
         }
         if suspend {
             if attached.is_none() && !manifest.layout.workspaces.is_empty() {
@@ -539,7 +560,6 @@ impl FirecrackerSandboxBackend {
         let manifest = FilesystemManifest::from_payload(&payload)?;
         let config = self.shared.config.clone();
         tokio::task::spawn_blocking(move || {
-            let _budget = snapshot_budget_lock(&config)?;
             let cached = base_image_cache_path(&config, &manifest.base_image_sha256);
             match fs::symlink_metadata(&cached) {
                 Ok(metadata) => ensure!(
@@ -578,14 +598,11 @@ impl FirecrackerSandboxBackend {
         );
         // Opening a block device may wait on a partition scan served by this runtime.
         let disks = tokio::task::spawn_blocking(move || {
-            let workspace = !manifest.layout.workspaces.is_empty();
             disks
                 .into_iter()
+                .zip(manifest.layout.disk_names())
                 .zip(manifest.disk_sizes)
-                .enumerate()
-                .map(|(index, (disk, size))| {
-                    AttachedDisk::open(disk, size, workspace && index == 1)
-                })
+                .map(|((disk, name), size)| AttachedDisk::open(disk, name, size))
                 .collect::<Result<Vec<_>>>()
         })
         .await??;
@@ -601,14 +618,13 @@ impl FirecrackerSandboxBackend {
         attached.insert(
             sandbox_id.clone(),
             Arc::new(AttachedDisks {
-                key: manifest.key.clone(),
+                key: manifest.key,
                 disks,
             }),
         );
         Ok(FirecrackerFilesystemDisks {
             shared: Arc::clone(&self.shared),
             sandbox_id,
-            key: manifest.key,
         })
     }
 
@@ -661,7 +677,7 @@ impl FirecrackerSandboxBackend {
         let source = source.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let _capture = open_capture(&config, payload)?;
+            let _capture = open_capture_manifest(&config, &manifest)?;
             remove_workspace_disk(&path, Some(&source))
         })
         .await?
@@ -846,21 +862,21 @@ impl FirecrackerSandboxBackend {
         {
             return Err(anyhow::anyhow!("filesystem restore mount layout does not match").into());
         }
-        let capture = Arc::new(self.filesystem_snapshot_files(payload).await?);
         let mut resolved = prepare_request(request)?;
         validate_resource_shape(resolved.spec.resources.unwrap_or_default())?;
-        let config = self.shared.config.clone();
-        let capture_for_image = Arc::clone(&capture);
-        let digest = manifest.base_image_sha256.clone();
+        let resource_grant = manifest.resource_grant;
         let shared = Arc::clone(&self.shared);
-        let image = tokio::task::spawn_blocking(move || {
-            let image = cache_base_image(&config, &capture_for_image.base_image, &digest)?;
+        let (capture, image) = tokio::task::spawn_blocking(move || {
+            let capture = open_capture_manifest(&shared.config, &manifest)?;
+            let digest = manifest.base_image_sha256;
+            let image = cache_base_image(&shared.config, &capture.base_image, &digest)?;
+            let identity = base_image_identity(&image)?;
             shared
                 .base_image_digests
                 .lock()
                 .expect("image digest cache poisoned")
-                .insert(base_image_identity(&image)?, digest);
-            Ok::<_, anyhow::Error>(image)
+                .insert(identity, digest);
+            Ok::<_, anyhow::Error>((Arc::new(capture), image))
         })
         .await
         .map_err(anyhow::Error::from)??;
@@ -891,13 +907,18 @@ impl FirecrackerSandboxBackend {
         .await
         .map_err(anyhow::Error::from)??;
         let reservation = self.shared.reserve_machine_capacity(&id).await?;
-        let mut record = self
+        let record = self
             .shared
-            .new_machine_record(&resolved, &id, &spec_hash, None, manifest.resource_grant)
+            .new_machine_record(
+                &resolved,
+                &id,
+                &spec_hash,
+                None,
+                resource_grant,
+                attached.is_some(),
+            )
             .await?;
         if let Some(attached) = &attached {
-            record.external_disks = true;
-            replace_manifest(&self.shared.config.state_root, &record)?;
             self.shared
                 .active_filesystem_disks
                 .lock()
@@ -938,9 +959,11 @@ impl FirecrackerSandboxBackend {
                     .await?;
                 handle.egress = Some(egress);
             }
-            tokio::task::spawn_blocking(move || disks.commit())
-                .await
-                .map_err(anyhow::Error::from)??;
+            if !disks.targets.is_empty() {
+                tokio::task::spawn_blocking(move || disks.commit())
+                    .await
+                    .map_err(anyhow::Error::from)??;
+            }
             Ok(handle)
         }
         .await;
@@ -1027,6 +1050,7 @@ pub(super) async fn snapshot_filesystem(
         if sandbox_spec_hash(&request.spec) != source.spec_hash {
             return Err(anyhow::anyhow!("filesystem capture specification changed").into());
         }
+        let attached = shared.attached_disks(&source).await?;
         let layout = FilesystemLayout::from_spec(&request.spec);
         if process_running(&shared.pid_path(&machine_id)) {
             let guest = GuestClient::new(
@@ -1044,7 +1068,6 @@ pub(super) async fn snapshot_filesystem(
             .await
             .context("syncing filesystem capture source")?;
         }
-        let attached = shared.attached_disks(&source).await?;
         let capture_shared = Arc::clone(&shared);
         let source_for_capture = source.clone();
         let payload = tokio::task::spawn_blocking(move || {
@@ -1153,18 +1176,21 @@ fn prepare_imported_base(
     mode: ImportMode,
 ) -> Result<()> {
     let cached = base_image_cache_path(config, digest);
-    if !cached.try_exists()? {
-        copy_sparse_reflink(source, target)?;
-        if !matches!(mode, ImportMode::VerifiedComplete) {
-            ensure!(
-                super::super::firecracker_image::sha256_hex_of_file(target)? == digest,
-                "filesystem import base image does not match"
-            );
-        }
-        fs::set_permissions(target, Permissions::from_mode(0o444))?;
-        cache_base_image(config, target, digest)?;
-        fs::remove_file(target)?;
+    match fs::hard_link(&cached, target) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("linking cached filesystem base"),
     }
+    copy_sparse_reflink(source, target)?;
+    if !matches!(mode, ImportMode::VerifiedComplete) {
+        ensure!(
+            super::super::firecracker_image::sha256_hex_of_file(target)? == digest,
+            "filesystem import base image does not match"
+        );
+    }
+    fs::set_permissions(target, Permissions::from_mode(0o444))?;
+    cache_base_image(config, target, digest)?;
+    fs::remove_file(target)?;
     fs::hard_link(cached, target)?;
     Ok(())
 }
@@ -1394,19 +1420,25 @@ fn install_disks(
         if let Some(workspace) = &record.workspace_id {
             targets.push((
                 root.join("workspace.ext4"),
-                Some(workspace_disk(config, workspace)),
+                attached
+                    .is_none()
+                    .then(|| workspace_disk(config, workspace)),
             ));
         }
         for (index, mount) in request.spec.mounts.iter().enumerate() {
             targets.push((
                 root.join(format!("resource-{index}.ext4")),
-                Some(resource_disk(config, request.scope, &mount.host_path)?),
+                attached
+                    .is_none()
+                    .then(|| resource_disk(config, request.scope, &mount.host_path))
+                    .transpose()?,
             ));
         }
     }
     let locks = lock_restore_destinations(&targets)?;
     ensure!(
-        capture.disks.len() == targets.len(),
+        capture.disks.len() == targets.len()
+            && attached.is_none_or(|disks| disks.disks.len() == targets.len()),
         "capture disk count differs from restore layout"
     );
     let mut installed = InstalledDisks {
@@ -1419,6 +1451,12 @@ fn install_disks(
         }
         let external = attached.map(|set| &set.disks[index]);
         if let Some(disk) = external {
+            ensure!(
+                jailed
+                    .file_name()
+                    .is_some_and(|name| name == disk.name.as_str()),
+                "external disk layout differs from filesystem capture"
+            );
             fs::hard_link(disk.owner.backing_file(), &jailed)?;
             install_block_device(
                 disk.owner.device_path(),
@@ -1442,9 +1480,7 @@ fn install_disks(
             )?;
         }
         File::open(&jailed)?.sync_all()?;
-        if attached.is_none()
-            && let Some(target) = target
-        {
+        if let Some(target) = target {
             installed.targets.push((jailed, target));
         }
     }
