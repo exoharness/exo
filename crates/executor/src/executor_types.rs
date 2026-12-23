@@ -351,7 +351,7 @@ pub enum ExecutionStreamEvent {
     FirstChunk {
         ttft: Duration,
     },
-    Chunk(UniversalStreamChunk),
+    Chunk(Box<UniversalStreamChunk>),
     ToolCall {
         tool_call_id: ToolCallId,
         tool_name: String,
@@ -414,7 +414,7 @@ pub fn to_execution_stream_event(event: TypeScriptStreamEvent) -> ExecutionStrea
             ttft: Duration::from_millis(ttft_ms),
         },
         TypeScriptStreamEvent::TextDelta { text } => {
-            ExecutionStreamEvent::Chunk(UniversalStreamChunk::text_delta(0, &text))
+            ExecutionStreamEvent::Chunk(Box::new(UniversalStreamChunk::text_delta(0, &text)))
         }
         TypeScriptStreamEvent::ToolCall {
             tool_call_id,

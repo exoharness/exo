@@ -594,6 +594,7 @@ mod tests {
                     name: "workspace".to_string(),
                     mount_path: mount_path.to_string(),
                     mode,
+                    size_bytes: None,
                 }],
                 default_workdir: "/mnt/workspace".to_string(),
             },

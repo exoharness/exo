@@ -295,6 +295,13 @@ impl CliContainerSandboxBackend {
     }
 
     async fn prepare_request(&self, request: SandboxRequest) -> Result<SandboxRequest> {
+        ensure!(
+            request
+                .spec
+                .resources
+                .is_none_or(|shape| shape.cpu_millis.is_none()),
+            "container sandboxes do not support fractional CPU quotas"
+        );
         validate_durable_file_system_mounts(
             &request.spec.mounts,
             &request.spec.durable_file_systems,
@@ -473,6 +480,25 @@ impl ManagedSandboxBackend for CliContainerSandboxBackend {
             request,
             warm_sandboxes: Arc::clone(&self.warm_sandboxes),
         }))
+    }
+
+    async fn connect_tcp(
+        &self,
+        request: SandboxRequest,
+        port: u16,
+    ) -> Result<Option<BoxSandboxTcpStream>> {
+        if self.cli != ContainerCliFlavor::Docker || request.lifecycle.idle_ttl.is_none() {
+            return Ok(None);
+        }
+        request.policy.validate_basic("container sandbox")?;
+        let request = self.prepare_request(request).await?;
+        let Some(name) = find_running_docker_warm_sandbox(&self.container_bin, &request).await?
+        else {
+            return Ok(None);
+        };
+        docker_exec_tunnel(&self.container_bin, &name, port)
+            .await
+            .map(Some)
     }
 
     async fn attach(
@@ -879,6 +905,13 @@ impl ManagedSandboxBackend for LocalProcessSandboxBackend {
         (|| -> Result<()> {
             request.policy.validate_basic("local process")?;
             ensure!(
+                request
+                    .spec
+                    .resources
+                    .is_none_or(|shape| shape.cpu_millis.is_none()),
+                "local process sandboxes do not support fractional CPU quotas"
+            );
+            ensure!(
                 request.policy.networking == SandboxNetworkPolicy::Unrestricted,
                 "local process does not support policy.networking.disabled"
             );
@@ -1084,6 +1117,9 @@ fn validate_durable_file_system_mounts(
 
 pub(crate) fn validate_durable_file_systems(file_systems: &[DurableFileSystem]) -> Result<()> {
     for (index, file_system) in file_systems.iter().enumerate() {
+        if file_system.size_bytes.is_some() {
+            bail!("durable file system size overrides require Firecracker");
+        }
         if file_system.name.trim().is_empty() {
             bail!("durable file system name must not be empty");
         }
@@ -3039,6 +3075,7 @@ mod tests {
                     name: "reference".into(),
                     mount_path: "/reference".into(),
                     mode: crate::FileSystemMountMode::ReadOnly,
+                    size_bytes: None,
                 }],
             },
             lifecycle: Default::default(),
@@ -3074,26 +3111,23 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn docker_warm_sandbox_lookup_uses_docker_ps_filters() {
+    async fn docker_tcp_connect_uses_only_matching_running_sandboxes() -> Result<()> {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
 
-        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let temp_dir = tempfile::tempdir()?;
         let script_path = temp_dir.path().join("docker");
-        let args_path = temp_dir.path().join("args");
-        fs::write(
+        let running = script_path.with_extension("running");
+        fs::write(&running, "warm-name\n")?;
+        crate::test_support::write_test_executable(
             &script_path,
-            format!(
-                "#!/bin/sh\n{{\n  for arg in \"$@\"; do\n    printf '%s\\n' \"$arg\"\n  done\n}} > '{}'\nprintf 'warm-name\\n'\n",
-                args_path.display()
-            ),
-        )
-        .expect("write fake docker script");
-        let mut permissions = fs::metadata(&script_path)
-            .expect("fake docker metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).expect("chmod fake docker");
+            r#"#!/bin/sh
+case "$1" in
+  ps) printf '%s\n' "$@" > "$0.args"; cat "$0.running" ;;
+  exec) printf '%s:%s' "$3" "$7" ;;
+  *) exit 1 ;;
+esac
+"#,
+        )?;
 
         let request = SandboxRequest {
             policy: SandboxNetworkPolicy::Disabled.into(),
@@ -3103,7 +3137,7 @@ mod tests {
                 thread_id: "00000000-0000-7000-8000-000000000001".parse().unwrap(),
             },
             spec: SandboxSpec {
-                tcp_ports: vec![],
+                tcp_ports: vec![8080],
                 image: "docker.io/library/ubuntu:24.04".to_string(),
                 resources: Default::default(),
                 mounts: Vec::new(),
@@ -3115,19 +3149,25 @@ mod tests {
             },
             provider_state: None,
         };
-        let spec_hash = sandbox_spec_hash(&request.spec);
 
-        let name = find_running_warm_sandbox(&script_path, ContainerCliFlavor::Docker, &request)
-            .await
-            .expect("find warm sandbox");
-        assert_eq!(name.as_deref(), Some("warm-name"));
+        let mut backend = CliContainerSandboxBackend::docker();
+        backend.container_bin = script_path.clone();
+        *backend.system_started.get_mut() = true;
+        let spec_hash = sandbox_spec_hash(&backend.prepare_request(request.clone()).await?.spec);
+        let mut stream = backend
+            .connect_tcp(request.clone(), 8080)
+            .await?
+            .context("expected a connection to the running sandbox")?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await?;
+        assert_eq!(reply, "warm-name:8080");
 
         let key_filter = format!(
             "label={WARM_SANDBOX_KEY_LABEL}={}",
             request.sandbox_id.as_str()
         );
         let spec_filter = format!("label={WARM_SANDBOX_SPEC_HASH_LABEL}={spec_hash}");
-        let args = fs::read_to_string(&args_path).expect("read fake docker args");
+        let args = fs::read_to_string(script_path.with_extension("args"))?;
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
             vec![
@@ -3144,32 +3184,30 @@ mod tests {
                 "{{.Names}}",
             ]
         );
+
+        fs::write(running, "")?;
+        assert!(backend.connect_tcp(request, 8080).await?.is_none());
+        Ok(())
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn docker_prepare_request_reaps_orphaned_warm_sandboxes_with_real_cli_commands() {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
 
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let script_path = temp_dir.path().join("docker");
         let args_path = temp_dir.path().join("args");
-        fs::write(
+        crate::test_support::write_test_executable(
             &script_path,
-            format!(
+            &format!(
                 "#!/bin/sh\nfor arg in \"$@\"; do\n  printf '%s\\n' \"$arg\" >> '{}'\ndone\nprintf '%s\\n' '---' >> '{}'\ncase \"$1\" in\n  ps)\n    printf 'docker-container-id\\n'\n    ;;\n  inspect)\n    printf '%s\\n' '[{{\"Id\":\"docker-container-id\",\"Config\":{{\"Labels\":{{\"{}\":\"conversation:conversation:sandbox\"}}}},\"State\":{{\"Status\":\"running\",\"StartedAt\":\"2024-01-01T00:00:00Z\"}}}}]'\n    ;;\n  rm)\n    ;;\nesac\n",
                 args_path.display(),
                 args_path.display(),
                 WARM_SANDBOX_KEY_LABEL,
             ),
         )
-        .expect("write fake docker script");
-        let mut permissions = fs::metadata(&script_path)
-            .expect("fake docker metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).expect("chmod fake docker");
+        .expect("write fake Docker executable");
 
         let backend = CliContainerSandboxBackend {
             cli: ContainerCliFlavor::Docker,

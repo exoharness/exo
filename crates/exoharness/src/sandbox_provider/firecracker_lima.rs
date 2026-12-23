@@ -441,7 +441,7 @@ impl ManagedSandboxBackend for LimaFirecrackerSandboxBackend {
             .request(FirecrackerBridgeRequest::Fork {
                 config: self.config.clone(),
                 source: source.into(),
-                target: target.clone().into(),
+                target: Box::new(target.clone().into()),
             })
             .await?;
         let FirecrackerBridgeResponse::Handle {

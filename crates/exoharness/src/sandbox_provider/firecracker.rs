@@ -13,6 +13,8 @@ use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -40,6 +42,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{Mutex, OwnedMutexGuard};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::egress::{EgressCredentialResolver, UpstreamResolver};
@@ -55,6 +58,7 @@ use crate::{
     SandboxResult, SandboxTerminalParts, SandboxTerminalSize,
 };
 
+use super::DEFAULT_SNAPSHOT_BUDGET_BYTES;
 use super::capture_store::{self, allocated_files as snapshot_directory_bytes};
 #[cfg(test)]
 use super::firecracker_image::validate_ext4_image;
@@ -65,14 +69,12 @@ use super::snapshot_lease::SnapshotLease;
 #[path = "firecracker_lima_storage.rs"]
 pub(super) mod lima_storage;
 
+#[path = "firecracker_balloon.rs"]
+mod balloon;
 #[path = "firecracker_filesystem.rs"]
 mod filesystem;
 pub use filesystem::FirecrackerFilesystemCapture;
 
-const GUEST_READY_TIMEOUT: Duration = Duration::from_secs(30);
-const PID_FILE_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
-const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-const GUEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 type GuestRequest = ProtocolGuestRequest<process_bridge::Request>;
 const MAX_MACHINE_ID: &str = "fc-0000000000000000-00000000";
 // sockaddr_un.sun_path is 108 bytes including the trailing NUL on Linux.
@@ -103,7 +105,6 @@ pub const DEFAULT_FIRECRACKER_STATE_ROOT: &str = "/var/lib/exo/firecracker/state
 pub const DEFAULT_WORKSPACE_SIZE_GIB: u64 = 20;
 pub const DEFAULT_IMAGE_SIZE_GIB: u64 = 8;
 pub const DEFAULT_NETWORK_BYTES_PER_SECOND: u64 = 100 * 1024 * 1024;
-pub const DEFAULT_SNAPSHOT_BUDGET_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const DEFAULT_JAILER_UID_BASE: u32 = 100_000;
 pub const DEFAULT_VCPU_COUNT: u8 = crate::DEFAULT_SANDBOX_VCPU_COUNT;
 pub const DEFAULT_MEMORY_MIB: u32 = crate::DEFAULT_SANDBOX_MEMORY_MIB;
@@ -176,8 +177,37 @@ pub enum FirecrackerNetworkDevicePolicy {
     AllSandboxes,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FirecrackerTimeouts {
+    /// Wait for the guest agent during boot or restore.
+    pub guest_ready_timeout_ms: u64,
+    /// Wait for the Firecracker process or its API socket to become observable.
+    pub pid_file_startup_timeout_ms: u64,
+    /// Wait for the process to stop and for its cgroup to become removable.
+    pub process_stop_timeout_ms: u64,
+    /// Default deadline for a request to the guest agent.
+    pub guest_request_timeout_ms: u64,
+    /// Wait before pinging the guest agent while a readiness command is pending.
+    pub guest_liveness_probe_delay_ms: u64,
+}
+
+impl Default for FirecrackerTimeouts {
+    fn default() -> Self {
+        Self {
+            guest_ready_timeout_ms: 30_000,
+            pid_file_startup_timeout_ms: 5_000,
+            process_stop_timeout_ms: 5_000,
+            guest_request_timeout_ms: 40_000,
+            guest_liveness_probe_delay_ms: 2_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FirecrackerConfig {
+    #[serde(default)]
+    pub timeouts: FirecrackerTimeouts,
     #[serde(default)]
     pub egress_listen: Option<crate::EgressListenConfig>,
     pub firecracker_bin: PathBuf,
@@ -218,11 +248,17 @@ pub struct FirecrackerConfig {
     /// Host memory overhead as a percentage of guest RAM. Defaults to 10%.
     #[serde(default = "default_memory_overhead_percent")]
     pub memory_overhead_percent: u8,
+    /// Opt in to live CPU and memory growth up to the host's capacity.
+    /// The requested shape remains the initial grant. Reserve backend host
+    /// overhead as well as the grant before requesting growth.
+    #[serde(default)]
+    pub live_resource_growth: bool,
 }
 
 impl Default for FirecrackerConfig {
     fn default() -> Self {
         Self {
+            timeouts: FirecrackerTimeouts::default(),
             egress_listen: None,
             firecracker_bin: PathBuf::from(DEFAULT_FIRECRACKER_BINARY),
             jailer_bin: PathBuf::from(DEFAULT_FIRECRACKER_JAILER),
@@ -243,6 +279,7 @@ impl Default for FirecrackerConfig {
             network_bytes_per_second: DEFAULT_NETWORK_BYTES_PER_SECOND,
             max_machines: None,
             memory_overhead_percent: default_memory_overhead_percent(),
+            live_resource_growth: false,
         }
     }
 }
@@ -290,6 +327,12 @@ struct FirecrackerProviderState {
     guest_ip: Option<Ipv4Addr>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct FirecrackerGrowthCapacity {
+    resources: SandboxResourceShape,
+    memory_slot_size_mib: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct FirecrackerRuntimeFingerprint {
     architecture: String,
@@ -301,6 +344,8 @@ struct FirecrackerRuntimeFingerprint {
     initramfs_sha256: String,
     vcpu_count: u8,
     memory_mib: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    growth_capacity: Option<FirecrackerGrowthCapacity>,
     #[serde(default)]
     network_device_policy: FirecrackerNetworkDevicePolicy,
     #[serde(default)]
@@ -309,8 +354,71 @@ struct FirecrackerRuntimeFingerprint {
     allow_guest_root: bool,
 }
 
+impl FirecrackerRuntimeFingerprint {
+    fn boot_memory_mib(&self) -> u32 {
+        if self.growth_capacity.is_some() {
+            self.memory_mib.div_ceil(2) * 2
+        } else {
+            self.memory_mib
+        }
+    }
+
+    fn hotplug_memory_mib(&self) -> u32 {
+        self.growth_capacity.map_or(0, |capacity| {
+            let slot = capacity.memory_slot_size_mib;
+            capacity
+                .resources
+                .memory_mib
+                .get()
+                .saturating_sub(self.boot_memory_mib())
+                .div_ceil(slot)
+                * slot
+        })
+    }
+
+    fn mapped_memory_mib(&self) -> u32 {
+        self.boot_memory_mib() + self.hotplug_memory_mib()
+    }
+
+    fn physical_memory_mib(&self, grant: u32) -> u32 {
+        if self.growth_capacity.is_some() {
+            self.boot_memory_mib().max(grant.div_ceil(2) * 2)
+        } else {
+            self.memory_mib
+        }
+    }
+
+    fn validate_memory_grant(&self, grant: u32) -> Result<()> {
+        let capacity = self.growth_capacity.map_or(self.memory_mib, |capacity| {
+            capacity.resources.memory_mib.get()
+        });
+        ensure!(
+            grant > 0 && grant >= self.memory_mib && grant <= capacity,
+            "Firecracker memory grant {grant} MiB must be within the initial {} MiB and capacity {capacity} MiB; restore requires capacity for the saved grant",
+            self.memory_mib
+        );
+        let slot = self
+            .growth_capacity
+            .map_or(128, |capacity| capacity.memory_slot_size_mib);
+        ensure!(
+            slot >= 128 && slot.is_power_of_two(),
+            "invalid Firecracker hotplug slot size"
+        );
+        let boot = u64::from(self.memory_mib).div_ceil(2) * 2;
+        let ceiling = u64::from(capacity);
+        let mapped =
+            boot + ceiling.saturating_sub(boot).div_ceil(u64::from(slot)) * u64::from(slot);
+        ensure!(
+            mapped <= u64::from(u32::MAX),
+            "Firecracker memory range overflow"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FirecrackerHostFingerprint {
+    growth_capacity: Option<FirecrackerGrowthCapacity>,
     architecture: String,
     protocol_version: u32,
     firecracker_version: String,
@@ -324,6 +432,36 @@ struct FirecrackerHostFingerprint {
 }
 
 impl FirecrackerHostFingerprint {
+    fn matches_runtime(
+        &self,
+        runtime: &FirecrackerRuntimeFingerprint,
+        resources: SandboxResourceShape,
+    ) -> bool {
+        let mut expected = self.for_resources(resources);
+        if expected.growth_capacity.is_some() != runtime.growth_capacity.is_some() {
+            return false;
+        }
+        // Detection admits new VMs; existing VMs retain their immutable boot geometry.
+        expected.growth_capacity = runtime.growth_capacity;
+        expected == *runtime
+    }
+
+    fn validate_resources(&self, resources: SandboxResourceShape) -> Result<()> {
+        if let Some(capacity) = self.growth_capacity {
+            ensure!(
+                resources.cpu_millis() <= capacity.resources.cpu_millis(),
+                "requested CPUs exceed sandbox allocation capacity of {} millicores",
+                capacity.resources.cpu_millis()
+            );
+            ensure!(
+                resources.memory_mib <= capacity.resources.memory_mib,
+                "requested memory exceeds sandbox allocation capacity {} MiB",
+                capacity.resources.memory_mib
+            );
+        }
+        Ok(())
+    }
+
     fn for_resources(&self, resources: SandboxResourceShape) -> FirecrackerRuntimeFingerprint {
         FirecrackerRuntimeFingerprint {
             architecture: self.architecture.clone(),
@@ -335,6 +473,7 @@ impl FirecrackerHostFingerprint {
             initramfs_sha256: self.initramfs_sha256.clone(),
             vcpu_count: resources.vcpu_count.get(),
             memory_mib: resources.memory_mib.get(),
+            growth_capacity: self.growth_capacity,
             network_device_policy: self.network_device_policy.clone(),
             template_resource_slots: self.template_resource_slots,
             allow_guest_root: self.allow_guest_root,
@@ -345,6 +484,8 @@ impl FirecrackerHostFingerprint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FirecrackerSnapshotManifest {
     format_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resource_grant: Option<SandboxResourceShape>,
     #[serde(default)]
     template: bool,
     template_key: String,
@@ -396,6 +537,7 @@ impl FirecrackerSnapshotManifest {
             );
         }
         validate_snapshot_key(&self.template_key)?;
+        balloon::validate_grant(&self.runtime, self.resource_grant)?;
         if self.source_network_slot >= MAX_RESOURCE_SLOTS {
             bail!(
                 "invalid Firecracker snapshot source network slot: {}",
@@ -442,13 +584,15 @@ struct MachineRecord {
     machine_id: String,
     spec_hash: String,
     runtime: FirecrackerRuntimeFingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resource_grant: Option<SandboxResourceShape>,
     resolved_image: String,
     slot: u32,
     network_enabled: bool,
     workspace_id: Option<String>,
     #[serde(default)]
     resource_paths: Vec<String>,
-    // The lease mtime is refreshed on use; keeping the TTL in the immutable
+    // The lease mtime is refreshed on use; keeping the TTL in the
     // manifest lets a later CLI process reap a VM without process-local state.
     idle_ttl_seconds: Option<u64>,
     snapshot_template: Option<SnapshotTemplateReference>,
@@ -515,6 +659,10 @@ struct FirecrackerVmConfiguration {
     network_interfaces: Vec<FirecrackerNetworkInterface>,
     vsock: FirecrackerVsock,
     entropy: FirecrackerEntropy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balloon: Option<balloon::Configuration>,
+    #[serde(rename = "memory-hotplug", skip_serializing_if = "Option::is_none")]
+    memory_hotplug: Option<balloon::HotplugConfiguration>,
 }
 
 #[derive(Serialize)]
@@ -545,6 +693,8 @@ struct FirecrackerMachineConfiguration {
     mem_size_mib: u32,
     smt: bool,
     track_dirty_pages: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    huge_pages: Option<&'static str>,
 }
 
 #[derive(Clone, Serialize)]
@@ -627,6 +777,12 @@ impl MachineLifecycleLocks {
         self.lock_key(machine_lifecycle_key(machine_id)).await
     }
 
+    fn try_lock_machine(&self, machine_id: &str) -> Option<OwnedMutexGuard<()>> {
+        self.mutex_for_key(machine_lifecycle_key(machine_id))
+            .try_lock_owned()
+            .ok()
+    }
+
     async fn lock_sandbox(&self, sandbox_id: &str) -> OwnedMutexGuard<()> {
         self.lock_key(sandbox_lifecycle_key(sandbox_id)).await
     }
@@ -652,21 +808,22 @@ impl MachineLifecycleLocks {
     }
 
     async fn lock_key(&self, key: String) -> OwnedMutexGuard<()> {
-        let lock = {
-            let mut locks = self
-                .locks
-                .lock()
-                .expect("Firecracker lifecycle lock map must not be poisoned");
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-                lock
-            } else {
-                let lock = Arc::new(Mutex::new(()));
-                locks.insert(key, Arc::downgrade(&lock));
-                lock
-            }
-        };
-        lock.lock_owned().await
+        self.mutex_for_key(key).lock_owned().await
+    }
+
+    fn mutex_for_key(&self, key: String) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .locks
+            .lock()
+            .expect("Firecracker lifecycle lock map must not be poisoned");
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            lock
+        } else {
+            let lock = Arc::new(Mutex::new(()));
+            locks.insert(key, Arc::downgrade(&lock));
+            lock
+        }
     }
 }
 
@@ -1046,7 +1203,10 @@ impl FirecrackerSandboxBackend {
         .await
         .context("joining Firecracker stale-machine scan")??;
         for machine_id in capacity.dead_machine_ids {
-            let _lifecycle_guard = self.shared.lifecycle_locks.lock_machine(&machine_id).await;
+            let Some(_lifecycle_guard) = self.shared.lifecycle_locks.try_lock_machine(&machine_id)
+            else {
+                continue;
+            };
             self.shared.cleanup_stale_machine(&machine_id).await?;
         }
         Ok(())
@@ -1076,7 +1236,10 @@ impl FirecrackerSandboxBackend {
 
         let expired = expired.into_iter().collect::<HashSet<_>>();
         for machine_id in expired {
-            let _lifecycle_guard = self.shared.lifecycle_locks.lock_machine(&machine_id).await;
+            let Some(_lifecycle_guard) = self.shared.lifecycle_locks.try_lock_machine(&machine_id)
+            else {
+                continue;
+            };
             let state_root = self.shared.config.state_root.clone();
             let machine_id_for_check = machine_id.clone();
             let still_expired = tokio::task::spawn_blocking(move || {
@@ -1148,10 +1311,9 @@ impl FirecrackerSandboxBackend {
                 anyhow::anyhow!("Firecracker snapshot source specification changed").into(),
             );
         }
-        if source.runtime
-            != shared
-                .host_fingerprint
-                .for_resources(request.spec.resources.unwrap_or_default())
+        if !shared
+            .host_fingerprint
+            .matches_runtime(&source.runtime, request.spec.resources.unwrap_or_default())
         {
             return Err(anyhow::anyhow!(
                 "Firecracker snapshot source runtime does not match the configured runtime"
@@ -1185,9 +1347,14 @@ impl FirecrackerSandboxBackend {
         let lease = captured?;
         clock?;
 
+        let resource_grant = (source.resource_grant.is_some()
+            || source.runtime.growth_capacity.is_some())
+        .then(|| balloon::resources(&source))
+        .transpose()?;
         Ok(CapturedSnapshot {
             manifest: FirecrackerSnapshotManifest {
                 format_version: SNAPSHOT_FORMAT_VERSION,
+                resource_grant,
                 template: false,
                 template_key,
                 spec_hash: source.spec_hash,
@@ -1207,20 +1374,31 @@ impl FirecrackerSandboxBackend {
     ) -> crate::SandboxResult<FirecrackerSandboxHandle> {
         let spec_hash = sandbox_spec_hash(&request.spec);
         let machine_id = machine_id(request.sandbox_id.as_str(), &spec_hash);
-        let _lifecycle_guard = self
+        let lifecycle_guard = self
             .shared
             .lifecycle_locks
             .lock_sandbox(request.sandbox_id.as_str())
             .await;
-        self.restore_snapshot_locked(
-            request,
-            manifest,
-            lifecycle,
-            captured_lease,
-            spec_hash,
-            machine_id,
+        let backend = self.clone();
+        tokio::spawn(
+            async move {
+                // Readiness retains lifecycle ownership after caller cancellation.
+                let _lifecycle_guard = lifecycle_guard;
+                backend
+                    .restore_snapshot_locked(
+                        request,
+                        manifest,
+                        lifecycle,
+                        captured_lease,
+                        spec_hash,
+                        machine_id,
+                    )
+                    .await
+            }
+            .in_current_span(),
         )
         .await
+        .map_err(anyhow::Error::from)?
     }
 
     // The caller holds the target machine family's lifecycle lock. Fork holds
@@ -1284,12 +1462,10 @@ impl FirecrackerSandboxBackend {
                 }
                 .into());
             }
-            if manifest.runtime
-                != self
-                    .shared
-                    .host_fingerprint
-                    .for_resources(request.spec.resources.unwrap_or_default())
-            {
+            if !self.shared.host_fingerprint.matches_runtime(
+                &manifest.runtime,
+                request.spec.resources.unwrap_or_default(),
+            ) {
                 return Err(crate::SandboxFailure::SnapshotUnavailable {
                     message: "Firecracker snapshot runtime does not match the configured runtime"
                         .into(),
@@ -1300,7 +1476,7 @@ impl FirecrackerSandboxBackend {
             let capacity_reservation = self.shared.reserve_machine_capacity(&machine_id).await?;
             let config = self.shared.config.clone();
             let key = template_key.clone();
-            let memory_mib = manifest.runtime.memory_mib;
+            let memory_mib = manifest.runtime.mapped_memory_mib();
             let template_ready = tokio::task::spawn_blocking(move || {
                 snapshot_template_ready(&config, &key, memory_mib)
             })
@@ -1331,17 +1507,20 @@ impl FirecrackerSandboxBackend {
                     &request,
                     &machine_id,
                     &spec_hash,
-                    Some(SnapshotMachineRecord {
-                        template: SnapshotTemplateReference {
-                            key: template_key.clone(),
-                            lifecycle,
+                    Some((
+                        SnapshotMachineRecord {
+                            template: SnapshotTemplateReference {
+                                key: template_key.clone(),
+                                lifecycle,
+                            },
+                            source_network_slot: manifest.source_network_slot,
                         },
-                        source_network_slot: manifest.source_network_slot,
-                    }),
+                        manifest.runtime.clone(),
+                    )),
+                    manifest.resource_grant,
                 )
                 .await?;
             drop(snapshot_lease);
-
             match self
                 .acquire_resolved_locked(
                     request,
@@ -1396,13 +1575,23 @@ impl FirecrackerSandboxBackend {
         } else {
             machine_id(request.sandbox_id.as_str(), &spec_hash)
         };
-        let _lifecycle_guard = self
+        let lifecycle_guard = self
             .shared
             .lifecycle_locks
             .lock_sandbox(request.sandbox_id.as_str())
             .await;
-        self.acquire_resolved_locked(request, spec_hash, machine_id, one_shot, None, false)
-            .await
+        let backend = self.clone();
+        tokio::spawn(
+            async move {
+                let _lifecycle_guard = lifecycle_guard;
+                backend
+                    .acquire_resolved_locked(request, spec_hash, machine_id, one_shot, None, false)
+                    .await
+            }
+            .in_current_span(),
+        )
+        .await
+        .map_err(anyhow::Error::from)?
     }
 
     // The caller holds this machine family's lifecycle lock. The capacity
@@ -1419,6 +1608,46 @@ impl FirecrackerSandboxBackend {
     ) -> crate::SandboxResult<FirecrackerSandboxHandle> {
         let stable_machine_id = machine_id(request.sandbox_id.as_str(), &spec_hash);
         let machine_key_prefix = format!("fc-{}-", stable_id(request.sandbox_id.as_str()));
+        let resources = request.spec.resources.unwrap_or_default();
+        let existing = self.shared.load_machine_record(&target_machine_id).await?;
+        if existing.as_ref().is_none_or(|record| {
+            record.spec_hash != spec_hash
+                || !self
+                    .shared
+                    .host_fingerprint
+                    .matches_runtime(&record.runtime, resources)
+        }) {
+            self.shared
+                .host_fingerprint
+                .validate_resources(resources)
+                .map_err(|error| crate::SandboxFailure::InvalidRequest {
+                    message: error.to_string(),
+                })?;
+        }
+
+        if !pre_staged
+            && let Some(workspace) = request.spec.durable_file_systems.first()
+            && let Some(size) = workspace.size_bytes
+        {
+            let path = workspace_disk(
+                &self.shared.config,
+                &workspace_id(&request.sandbox_id, &workspace.name),
+            );
+            match tokio::fs::metadata(&path).await {
+                Ok(metadata) if metadata.len() < size.get() => {
+                    return Err(crate::SandboxFailure::InvalidRequest {
+                        message: "growing an existing Firecracker workspace requires a filesystem checkpoint restore".into(),
+                    }
+                    .into());
+                }
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("checking workspace disk {}", path.display()))
+                        .into());
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
 
         if let Some(state) = request
             .provider_state
@@ -1543,6 +1772,35 @@ impl FirecrackerSandboxBackend {
 
 #[async_trait]
 impl ManagedSandboxBackend for FirecrackerSandboxBackend {
+    fn host_resource_reservation(
+        &self,
+        resources: SandboxResourceShape,
+        snapshot: Option<&SnapshotPayload>,
+    ) -> Result<SandboxResourceShape> {
+        validate_resource_shape(resources)?;
+        let saved = match snapshot {
+            Some(payload) if payload.format == SnapshotFormat::FirecrackerFilesystemRef => {
+                filesystem::resource_grant(payload)?
+            }
+            Some(payload) => {
+                let manifest = FirecrackerSnapshotManifest::from_payload(payload.clone())?;
+                Some(balloon::validate_grant(
+                    &manifest.runtime,
+                    manifest.resource_grant,
+                )?)
+            }
+            None => None,
+        };
+        let mut reservation = saved.map_or(resources, |grant| max_resources(grant, resources));
+        reservation.memory_mib = u32::try_from(
+            self.shared
+                .config
+                .memory_footprint_mib(reservation.memory_mib.get()),
+        )?
+        .try_into()?;
+        Ok(reservation)
+    }
+
     fn with_external_proxy(
         &self,
         proxy: crate::egress::ExternalProxyConfig,
@@ -1688,7 +1946,7 @@ impl ManagedSandboxBackend for FirecrackerSandboxBackend {
         }
         let target_spec_hash = sandbox_spec_hash(&target.spec);
         let target_machine_id = machine_id(&target.sandbox_id, &target_spec_hash);
-        let (_first_lifecycle_guard, _second_lifecycle_guard) = self
+        let lifecycle_guards = self
             .shared
             .lifecycle_locks
             .lock_sandbox_pair(&source.sandbox_id, &target.sandbox_id)
@@ -1724,17 +1982,26 @@ impl ManagedSandboxBackend for FirecrackerSandboxBackend {
             SnapshotTemplateLifecycle::Machine,
         )
         .await?;
-        Ok(Arc::new(
-            self.restore_snapshot_locked(
-                target,
-                captured.manifest,
-                SnapshotTemplateLifecycle::Machine,
-                Some(captured.lease),
-                target_spec_hash,
-                target_machine_id,
-            )
-            .await?,
-        ))
+        let backend = self.clone();
+        tokio::spawn(
+            async move {
+                let _lifecycle_guards = lifecycle_guards;
+                Ok(Arc::new(
+                    backend
+                        .restore_snapshot_locked(
+                            target,
+                            captured.manifest,
+                            SnapshotTemplateLifecycle::Machine,
+                            Some(captured.lease),
+                            target_spec_hash,
+                            target_machine_id,
+                        )
+                        .await?,
+                ) as Arc<dyn ManagedSandboxHandle>)
+            }
+            .in_current_span(),
+        )
+        .await?
     }
 
     #[tracing::instrument(name = "firecracker.restore", skip_all)]
@@ -1824,11 +2091,6 @@ impl ManagedSandboxHandle for FirecrackerSandboxHandle {
             };
         }
         {
-            let _lifecycle_guard = self
-                .shared
-                .lifecycle_locks
-                .lock_machine(&self.machine.record.machine_id)
-                .await;
             touch_machine(
                 &self.shared,
                 &self.shared.warm_machines,
@@ -1838,6 +2100,18 @@ impl ManagedSandboxHandle for FirecrackerSandboxHandle {
             .await?;
         }
         output
+    }
+
+    async fn exec_with_guest_liveness(
+        &self,
+        command: &SandboxCommand,
+    ) -> crate::SandboxResult<SandboxCommandOutput> {
+        if self.one_shot {
+            return Ok(self.exec(command).await?);
+        }
+        GuestClient::new(Arc::clone(&self.shared), self.machine.vsock_path.clone())
+            .with_liveness_probe(self.exec(command))
+            .await
     }
 
     async fn start_process(&self, command: &SandboxCommand) -> Result<SandboxProcessParts> {
@@ -1850,11 +2124,6 @@ impl ManagedSandboxHandle for FirecrackerSandboxHandle {
             .start_process(&self.request.spec, command, cleanup_machine_id)
             .await?;
         if !self.one_shot {
-            let _lifecycle_guard = self
-                .shared
-                .lifecycle_locks
-                .lock_machine(&self.machine.record.machine_id)
-                .await;
             touch_machine(
                 &self.shared,
                 &self.shared.warm_machines,
@@ -1880,11 +2149,6 @@ impl ManagedSandboxHandle for FirecrackerSandboxHandle {
             .start_terminal(&self.request.spec, command, size, cleanup_machine_id)
             .await?;
         if !self.one_shot {
-            let _lifecycle_guard = self
-                .shared
-                .lifecycle_locks
-                .lock_machine(&self.machine.record.machine_id)
-                .await;
             touch_machine(
                 &self.shared,
                 &self.shared.warm_machines,
@@ -1907,6 +2171,84 @@ impl ManagedSandboxHandle for FirecrackerSandboxHandle {
         }
         let address = (self.machine.record.network().guest_ip, port);
         Ok(Some(Box::pin(TcpStream::connect(address).await?)))
+    }
+
+    fn live_resource_ceiling(&self) -> Option<SandboxResourceShape> {
+        self.machine
+            .record
+            .runtime
+            .growth_capacity
+            .map(|capacity| capacity.resources)
+    }
+
+    async fn live_resource_grant(&self) -> Result<Option<SandboxResourceShape>> {
+        let _guard = self
+            .shared
+            .lifecycle_locks
+            .lock_machine(&self.machine.record.machine_id)
+            .await;
+        let record = self
+            .shared
+            .load_machine_record(&self.machine.record.machine_id)
+            .await?
+            .context("Firecracker allocation is missing")?;
+        Ok(Some(balloon::resources(&record)?))
+    }
+
+    async fn expand_resources(
+        &self,
+        resources: SandboxResourceShape,
+    ) -> crate::SandboxResult<crate::SandboxResourceUpdate> {
+        let shared = Arc::clone(&self.shared);
+        let machine_id = self.machine.record.machine_id.clone();
+        // Grant queries must not overtake growth that has already been dispatched.
+        let guard = shared.lifecycle_locks.lock_machine(&machine_id).await;
+        let task = async move {
+            let _guard = guard;
+            let record = shared
+                .load_machine_record(&machine_id)
+                .await?
+                .context("Firecracker expansion source is missing")?;
+            let guest = GuestClient::new(
+                Arc::clone(&shared),
+                machine_from_record(&shared.config, record.clone()).vsock_path,
+            );
+            let config = shared.config.clone();
+            let host_capacity = shared
+                .host_fingerprint
+                .growth_capacity
+                .ok_or_else(|| crate::SandboxFailure::InvalidRequest {
+                    message: "Firecracker live resource growth is disabled".into(),
+                })?
+                .resources;
+            let deadline = balloon::deadline(resources.memory_mib.get());
+            let span = tracing::Span::current();
+            let update = tokio::task::spawn_blocking(move || {
+                span.in_scope(|| {
+                    balloon::expand(&config, &record, resources, host_capacity, deadline)
+                })
+            })
+            .await
+            .map_err(anyhow::Error::from)??;
+            if !matches!(update, crate::SandboxResourceUpdate::Applied { .. }) {
+                return Ok(update);
+            }
+            Ok(
+                match guest
+                    .ensure_online_cpus(resources.vcpu_count.get(), deadline)
+                    .await
+                {
+                    Ok(()) => update,
+                    Err(error) => crate::SandboxResourceUpdate::Incomplete {
+                        reservation: resources,
+                        error: error.into(),
+                    },
+                },
+            )
+        };
+        tokio::spawn(task.in_current_span())
+            .await
+            .map_err(anyhow::Error::from)?
     }
 
     #[tracing::instrument(name = "firecracker.stop", skip_all)]
@@ -1980,6 +2322,9 @@ impl FirecrackerSandboxHandle {
                 .into());
             }
         }
+        // TODO: Retain lifecycle ownership through blocking capture after cancellation.
+        // A queued capture can outlive this guard, letting growth make its saved grant
+        // and disk-space estimate stale.
         let _lifecycle_guard = self
             .shared
             .lifecycle_locks
@@ -2156,10 +2501,18 @@ impl Shared {
         spec_hash: &str,
         pre_staged: bool,
     ) -> Result<Machine> {
-        let runtime = self
-            .host_fingerprint
-            .for_resources(request.spec.resources.unwrap_or_default());
+        let resources = request.spec.resources.unwrap_or_default();
         let existing = self.load_machine_record(machine_id).await?;
+        let runtime = existing
+            .as_ref()
+            .filter(|record| {
+                self.host_fingerprint
+                    .matches_runtime(&record.runtime, resources)
+            })
+            .map_or_else(
+                || self.host_fingerprint.for_resources(resources),
+                |record| record.runtime.clone(),
+            );
         let reusing_existing_machine = existing
             .as_ref()
             .is_some_and(|record| record.spec_hash == spec_hash && record.runtime == runtime);
@@ -2195,8 +2548,15 @@ impl Shared {
                         .await??;
                     }
 
+                    // TODO: Reapply memory limits on warm adoption even when nothing grew.
+                    // Changing memory_overhead_percent across restarts can leave memory.max
+                    // inconsistent with host_resource_reservation.
+                    self.initialize_resources(&machine.record, Some(resources.cpu_millis()))
+                        .await?;
                     return Ok(machine);
                 }
+                self.host_fingerprint
+                    .validate_resources(balloon::resources(record)?)?;
                 self.cleanup_machine(machine_id, false).await?;
             }
         }
@@ -2204,7 +2564,7 @@ impl Shared {
         let record = match existing {
             Some(record) if record.spec_hash == spec_hash && record.runtime == runtime => record,
             _ => {
-                self.new_machine_record(request, machine_id, spec_hash, None)
+                self.new_machine_record(request, machine_id, spec_hash, None, None)
                     .await?
             }
         };
@@ -2230,7 +2590,9 @@ impl Shared {
             }
             GuestClient::new(Arc::clone(self), machine.vsock_path.clone())
                 .sync_clock()
-                .await
+                .await?;
+            self.initialize_resources(&machine.record, None).await?;
+            Ok::<_, anyhow::Error>(())
         }
         .await;
         if let Err(error) = ready {
@@ -2280,6 +2642,46 @@ impl Shared {
         Ok(machine)
     }
 
+    async fn initialize_resources(
+        self: &Arc<Self>,
+        record: &MachineRecord,
+        adopted_boot_cpu_millis: Option<u32>,
+    ) -> Result<()> {
+        if record.runtime.growth_capacity.is_some() {
+            let resources = balloon::resources(record)?;
+            let deadline = balloon::deadline(resources.memory_mib.get());
+            let config = self.config.clone();
+            let record_for_limits = record.clone();
+            let span = tracing::Span::current();
+            tokio::task::spawn_blocking(move || {
+                span.in_scope(|| {
+                    let record = &record_for_limits;
+                    let cgroup = firecracker_cgroup_dir(&config, &record.machine_id);
+                    if resources.memory_mib.get() > record.runtime.memory_mib {
+                        // A journaled expansion can precede the host-limit writes.
+                        balloon::apply_host_memory_limits(&config, &cgroup, resources)?;
+                    }
+                    if adopted_boot_cpu_millis.is_some_and(|boot| resources.cpu_millis() > boot) {
+                        let cpu_max = cgroup.join("cpu.max");
+                        let quota = balloon::cpu_quota(resources.cpu_millis());
+                        if fs::read_to_string(&cpu_max)?.trim() != quota {
+                            fs::write(cpu_max, quota)?;
+                        }
+                    }
+                    balloon::initialize_until(&config, record, deadline)
+                })
+            })
+            .await??;
+            GuestClient::new(
+                Arc::clone(self),
+                machine_from_record(&self.config, record.clone()).vsock_path,
+            )
+            .ensure_online_cpus(resources.vcpu_count.get(), deadline)
+            .await?;
+        }
+        Ok(())
+    }
+
     #[tracing::instrument(name = "firecracker.restore_network", skip_all)]
     async fn reconfigure_restored_network(self: &Arc<Self>, machine: &Machine) -> Result<()> {
         // Snapshot memory contains the source guest's configured IP, while each
@@ -2323,7 +2725,8 @@ impl Shared {
         request: &FirecrackerRequest,
         machine_id: &str,
         spec_hash: &str,
-        snapshot: Option<SnapshotMachineRecord>,
+        snapshot: Option<(SnapshotMachineRecord, FirecrackerRuntimeFingerprint)>,
+        resource_grant: Option<SandboxResourceShape>,
     ) -> Result<MachineRecord> {
         let state_root = self.config.state_root.clone();
         let machine_id = machine_id.to_string();
@@ -2336,13 +2739,7 @@ impl Shared {
                 .spec
                 .durable_file_systems
                 .first()
-                .map(|file_system| {
-                    stable_id(&format!(
-                        "{}\n{}",
-                        request.sandbox_id.as_str(),
-                        file_system.name
-                    ))
-                })
+                .map(|file_system| workspace_id(&request.sandbox_id, &file_system.name))
         } else {
             None
         };
@@ -2353,12 +2750,24 @@ impl Shared {
             .map(|m| m.guest_path.clone())
             .collect();
         let idle_ttl_seconds = request.lifecycle.idle_ttl.map(|ttl| ttl.as_secs());
-        let runtime = self
-            .host_fingerprint
-            .for_resources(request.spec.resources.unwrap_or_default());
+        let resources = request.spec.resources.unwrap_or_default();
+        self.host_fingerprint.validate_resources(resources)?;
+        let runtime = snapshot.as_ref().map_or_else(
+            || self.host_fingerprint.for_resources(resources),
+            |(_, runtime)| runtime.clone(),
+        );
+        let resource_grant = resource_grant
+            .or_else(|| {
+                (runtime.growth_capacity.is_some() || resources.cpu_millis.is_some())
+                    .then_some(resources)
+            })
+            .map(|grant| max_resources(grant, resources));
+        balloon::validate_grant(&runtime, resource_grant)?;
+        self.host_fingerprint
+            .validate_resources(resource_grant.unwrap_or(resources))?;
         tokio::task::spawn_blocking(move || {
             let (slot, snapshot_template, snapshot_network_slot) = match snapshot {
-                Some(snapshot) => {
+                Some((snapshot, _)) => {
                     validate_snapshot_key(&snapshot.template.key)?;
                     (
                         allocate_resource_slot_from(&state_root, &machine_id, 0)?,
@@ -2376,6 +2785,7 @@ impl Shared {
                 machine_id,
                 spec_hash,
                 runtime,
+                resource_grant,
                 resolved_image,
                 slot,
                 network_enabled,
@@ -2487,9 +2897,12 @@ impl Shared {
     async fn stop_machine_process(&self, machine_id: &str) -> Result<()> {
         let pid_path = self.pid_path(machine_id);
         let machine_id = machine_id.to_string();
-        tokio::task::spawn_blocking(move || stop_machine_process_blocking(&machine_id, &pid_path))
-            .await
-            .context("joining Firecracker stop task")?
+        let timeout = Duration::from_millis(self.config.timeouts.process_stop_timeout_ms);
+        tokio::task::spawn_blocking(move || {
+            stop_machine_process_blocking(&machine_id, &pid_path, timeout)
+        })
+        .await
+        .context("joining Firecracker stop task")?
     }
 
     #[tracing::instrument(name = "firecracker.cleanup_network", skip_all)]
@@ -2544,7 +2957,8 @@ impl Shared {
             self.cleanup_network(&record.network()).await;
         }
         let cgroup_dir = firecracker_cgroup_dir(&self.config, machine_id);
-        tokio::task::spawn_blocking(move || remove_firecracker_cgroup(&cgroup_dir))
+        let timeout = Duration::from_millis(self.config.timeouts.process_stop_timeout_ms);
+        tokio::task::spawn_blocking(move || remove_firecracker_cgroup(&cgroup_dir, timeout))
             .await
             .context("joining Firecracker cgroup cleanup")??;
         if !delete_rootfs
@@ -2680,16 +3094,33 @@ fn validate_request(mut request: FirecrackerRequest) -> Result<FirecrackerReques
     match request.spec.durable_file_systems.as_slice() {
         [] => {}
         [file_system] => {
+            if let Some(size) = file_system.size_bytes {
+                ensure!(
+                    size.get().is_multiple_of(4096),
+                    "Firecracker workspace size must be a multiple of 4096 bytes"
+                );
+            }
             if file_system.mode == FileSystemMountMode::ReadOnly {
                 bail!("Firecracker durable workspace must be read-write");
             }
-            if file_system.mount_path != request.spec.default_workdir {
-                bail!(
-                    "Firecracker durable workspace path {:?} must match the default workdir {:?}",
-                    file_system.mount_path,
-                    request.spec.default_workdir
-                );
-            }
+            let mount = Path::new(&file_system.mount_path);
+            let workdir = Path::new(&request.spec.default_workdir);
+            ensure!(
+                mount.is_absolute()
+                    && mount != Path::new("/")
+                    && !file_system.mount_path.contains('\0')
+                    && !file_system.mount_path.chars().any(char::is_whitespace)
+                    && workdir.starts_with(mount)
+                    && [mount, workdir]
+                        .iter()
+                        .all(|path| path.components().all(|part| {
+                            matches!(
+                                part,
+                                std::path::Component::RootDir | std::path::Component::Normal(_)
+                            )
+                        })),
+                "Firecracker durable workspace must be an absolute non-root path containing the default workdir"
+            );
         }
         _ => bail!("Firecracker supports at most one durable file system"),
     }
@@ -2766,6 +3197,13 @@ fn validate_host_blocking(config: &FirecrackerConfig) -> Result<String> {
             "Firecracker and jailer versions must match: {firecracker_version} != {jailer_version}"
         );
     }
+    if config.live_resource_growth {
+        ensure!(
+            semver::Version::parse(firecracker_version.trim_start_matches('v'))?
+                >= semver::Version::new(1, 17, 0),
+            "live memory growth requires Firecracker and jailer 1.17 or newer"
+        );
+    }
     Ok(firecracker_version)
 }
 
@@ -2773,7 +3211,12 @@ fn firecracker_host_fingerprint(
     config: &FirecrackerConfig,
     firecracker_version: String,
 ) -> Result<FirecrackerHostFingerprint> {
+    let growth_capacity = config
+        .live_resource_growth
+        .then(|| balloon::host_growth_capacity(config))
+        .transpose()?;
     Ok(FirecrackerHostFingerprint {
+        growth_capacity,
         architecture: std::env::consts::ARCH.to_string(),
         protocol_version: PROTOCOL_VERSION,
         firecracker_version,
@@ -2787,7 +3230,27 @@ fn firecracker_host_fingerprint(
     })
 }
 
+fn max_resources(left: SandboxResourceShape, right: SandboxResourceShape) -> SandboxResourceShape {
+    let mut resources = if left.cpu_millis() >= right.cpu_millis() {
+        left
+    } else {
+        right
+    };
+    resources.memory_mib = left.memory_mib.max(right.memory_mib);
+    resources
+}
+
 fn validate_resource_shape(resources: SandboxResourceShape) -> Result<()> {
+    if let Some(cpu_millis) = resources.cpu_millis {
+        let millis = cpu_millis.get();
+        ensure!(
+            millis >= balloon::MIN_CPU_MILLIS
+                && !millis.is_multiple_of(1000)
+                && millis.div_ceil(1000) == u32::from(resources.vcpu_count.get()),
+            "Firecracker cpu_millis must be a fractional quota of at least {} millicores that rounds up to the guest vCPU count",
+            balloon::MIN_CPU_MILLIS,
+        );
+    }
     if resources.vcpu_count.get() > 32 {
         bail!("Firecracker vCPU count must be between 1 and 32");
     }
@@ -3024,6 +3487,17 @@ fn binary_version(path: &Path) -> Result<String> {
         .ok_or_else(|| anyhow!("could not parse version from {}", path.display()))
 }
 
+fn workspace_id(sandbox_id: &str, name: &str) -> String {
+    stable_id(&format!("{sandbox_id}\n{name}"))
+}
+
+fn workspace_disk(config: &FirecrackerConfig, id: &str) -> PathBuf {
+    config
+        .state_root
+        .join("workspaces")
+        .join(format!("{id}.ext4"))
+}
+
 fn machine_id(sandbox_id: &str, spec_hash: &str) -> String {
     format!("fc-{}-{}", stable_id(sandbox_id), &spec_hash[..8])
 }
@@ -3083,6 +3557,16 @@ fn hash_runtime_fingerprint(hasher: &mut Sha256, runtime: &FirecrackerRuntimeFin
     hash_snapshot_string(hasher, &runtime.initramfs_sha256);
     hasher.update(runtime.vcpu_count.to_le_bytes());
     hasher.update(runtime.memory_mib.to_le_bytes());
+    if let Some(capacity) = runtime.growth_capacity {
+        hash_snapshot_string(hasher, "growth_capacity");
+        hasher.update(capacity.resources.vcpu_count.get().to_le_bytes());
+        hasher.update(capacity.resources.memory_mib.get().to_le_bytes());
+        hasher.update(capacity.memory_slot_size_mib.to_le_bytes());
+        if let Some(cpu_millis) = capacity.resources.cpu_millis {
+            hash_snapshot_string(hasher, "cpu_millis");
+            hasher.update(cpu_millis.get().to_le_bytes());
+        }
+    }
     hasher.update([u8::from(runtime.allow_guest_root)]);
     hash_snapshot_string(
         hasher,
@@ -3107,6 +3591,13 @@ fn machine_from_record(config: &FirecrackerConfig, record: MachineRecord) -> Mac
 }
 
 impl MachineRecord {
+    fn live_resource_grant(&self) -> Result<Option<SandboxResourceShape>> {
+        if self.runtime.growth_capacity.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(balloon::resources(self)?))
+    }
+
     fn network(&self) -> NetworkConfig {
         network_config(self.slot)
     }
@@ -3364,6 +3855,18 @@ fn write_manifest(state_root: &Path, record: &MachineRecord) -> Result<()> {
     if let Err(error) = fs::remove_file(&temporary) {
         tracing::warn!(%error, path = %temporary.display(), "failed to remove temporary Firecracker manifest");
     }
+    Ok(())
+}
+
+fn replace_manifest(state_root: &Path, record: &MachineRecord) -> Result<()> {
+    let path = manifest_path(state_root, &record.machine_id);
+    ensure!(path.is_file(), "Firecracker allocation is missing");
+    let directory = path.parent().context("missing manifest directory")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut temporary, record)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(&path)?;
+    File::open(directory)?.sync_all()?;
     Ok(())
 }
 
@@ -4147,15 +4650,14 @@ fn firecracker_cgroup_dir(config: &FirecrackerConfig, machine_id: &str) -> PathB
         .join(machine_id)
 }
 
-fn remove_firecracker_cgroup(path: &Path) -> Result<()> {
+fn remove_firecracker_cgroup(path: &Path, timeout: Duration) -> Result<()> {
     let started = Instant::now();
     loop {
         match fs::remove_dir(path) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error)
-                if error.raw_os_error() == Some(libc::EBUSY)
-                    && started.elapsed() < PROCESS_STOP_TIMEOUT =>
+                if error.raw_os_error() == Some(libc::EBUSY) && started.elapsed() < timeout =>
             {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -4239,25 +4741,19 @@ fn prepare_and_launch_blocking(
     fs::set_permissions(&overlay, Permissions::from_mode(0o600))?;
 
     if let Some(workspace_id) = record.workspace_id.as_ref() {
-        let workspace = config
-            .state_root
-            .join("workspaces")
-            .join(format!("{workspace_id}.ext4"));
+        let workspace = workspace_disk(config, workspace_id);
         let jailed_workspace = root.join("workspace.ext4");
         if !pre_staged && !workspace.try_exists()? {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&workspace)
-                .with_context(|| {
-                    format!(
-                        "creating Firecracker workspace disk {}",
-                        workspace.display()
-                    )
-                })?;
-            file.set_len(gib_bytes(config.workspace_size_gib, "workspace")?)?;
-            run_checked("mkfs.ext4", &["-q", "-F", &workspace.to_string_lossy()])?;
-            fs::set_permissions(&workspace, Permissions::from_mode(0o600))?;
+            let size = match request.spec.durable_file_systems[0].size_bytes {
+                Some(size) => size.get(),
+                None => gib_bytes(config.workspace_size_gib, "workspace")?,
+            };
+            let directory = workspace.parent().context("workspace disk has no parent")?;
+            let staged = tempfile::NamedTempFile::new_in(directory)?;
+            staged.as_file().set_len(size)?;
+            run_checked("mkfs.ext4", &["-q", "-F", &staged.path().to_string_lossy()])?;
+            staged.as_file().sync_all()?;
+            staged.persist_noclobber(&workspace)?;
         }
         link_durable_disk(&workspace, &jailed_workspace, pre_staged)?;
         chown(&jailed_workspace, Some(host_uid), Some(host_uid))?;
@@ -4368,12 +4864,34 @@ fn spawn_jailed_firecracker(
     firecracker_arguments: &[&str],
 ) -> Result<()> {
     let host_uid = jailer_uid(config, record)?;
-    let memory_max = config.memory_footprint_mib(record.runtime.memory_mib) * 1024 * 1024;
-    let cpu_max = format!("{} 100000", u32::from(record.runtime.vcpu_count) * 100_000);
+    let resources = balloon::resources(record)?;
+    let memory_max = config.memory_footprint_mib(resources.memory_mib.get()) * 1024 * 1024;
+    let cpu_max = balloon::cpu_quota(resources.cpu_millis());
     // Always use the matching jailer: it creates the mount/PID namespaces and
     // cgroup, then drops to a unique unprivileged UID before execing Firecracker.
     // https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md#jailer-operation
     let mut command = Command::new(&config.jailer_bin);
+    #[cfg(target_os = "linux")]
+    if record.runtime.growth_capacity.is_some() {
+        // Clear inherited daemon-thread pinning; cgroups constrain the VMM to its allocation.
+        let mut cpus = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+        for cpu in balloon::online_cpu_ids()? {
+            ensure!(
+                cpu < libc::CPU_SETSIZE as usize,
+                "host CPU ID exceeds affinity mask"
+            );
+            unsafe { libc::CPU_SET(cpu, &mut cpus) };
+        }
+        // SAFETY: only an async-signal-safe syscall runs after fork; the mask is prepared above.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::sched_setaffinity(0, std::mem::size_of_val(&cpus), &cpus) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     command
         .arg("--id")
         .arg(&record.machine_id)
@@ -4400,6 +4918,9 @@ fn spawn_jailed_firecracker(
         .arg("memory.high=max")
         .arg("--cgroup")
         .arg(format!("cpu.max={cpu_max}"));
+    if record.runtime.growth_capacity.is_some() {
+        command.arg("--cgroup").arg("memory.swap.max=0");
+    }
     // The API socket path is injected here, next to the constant that
     // validate_jailed_socket_paths budgets, so no call site can drift from
     // the path the rest of the code waits on.
@@ -4456,6 +4977,12 @@ fn firecracker_vm_configuration(
     if record.runtime.allow_guest_root {
         boot_args.push_str(" exo_allow_guest_root=1");
     }
+    if record.runtime.growth_capacity.is_some() {
+        boot_args.push_str(&format!(
+            " maxcpus={} memory_hotplug.memmap_on_memory=1 memhp_default_state=online",
+            record.runtime.vcpu_count
+        ));
+    }
     if record.network_enabled {
         boot_args.push_str(&format!(
             " exo_guest_ip={} exo_gateway={} exo_prefix=30 exo_dns={}",
@@ -4466,7 +4993,7 @@ fn firecracker_vm_configuration(
     boot_args.push_str(&request.spec.default_workdir);
     if record.workspace_id.is_some() {
         boot_args.push_str(" exo_workspace=");
-        boot_args.push_str(&request.spec.default_workdir);
+        boot_args.push_str(&request.spec.durable_file_systems[0].mount_path);
     }
     let mut drives = vec![
         FirecrackerDrive {
@@ -4559,6 +5086,8 @@ fn firecracker_vm_configuration(
         Vec::new()
     };
     Ok(FirecrackerVmConfiguration {
+        balloon: balloon::configuration(record)?,
+        memory_hotplug: balloon::hotplug_configuration(&record.runtime),
         boot_source: FirecrackerBootSource {
             kernel_image_path: "/vmlinux",
             initrd_path: "/initramfs.cpio",
@@ -4566,10 +5095,16 @@ fn firecracker_vm_configuration(
         },
         drives,
         machine_config: FirecrackerMachineConfiguration {
-            vcpu_count: record.runtime.vcpu_count,
-            mem_size_mib: record.runtime.memory_mib,
+            vcpu_count: balloon::ceiling(&record.runtime)
+                .context("invalid Firecracker CPU capacity")?
+                .vcpu_count
+                .get(),
+            mem_size_mib: record.runtime.boot_memory_mib(),
             smt: false,
-            track_dirty_pages: true,
+            // Swap-free growth uses resident-page diff snapshots, allowing huge
+            // KVM mappings that dirty logging would split into 4 KiB pages.
+            track_dirty_pages: record.runtime.growth_capacity.is_none(),
+            huge_pages: record.runtime.growth_capacity.map(|_| "Transparent"),
         },
         network_interfaces,
         vsock: FirecrackerVsock {
@@ -4796,12 +5331,17 @@ fn prepare_api_run_dir(root: &Path, uid: u32) -> Result<()> {
         .context("setting Firecracker API run directory permissions")
 }
 
-fn wait_for_firecracker_api(root: &Path, machine_id: &str) -> Result<PathBuf> {
+fn wait_for_firecracker_api(
+    config: &FirecrackerConfig,
+    root: &Path,
+    machine_id: &str,
+) -> Result<PathBuf> {
     let socket = jailed_path_on_host(root, JAILED_API_SOCKET);
     let pid_path = root.join("firecracker.pid");
     let started = Instant::now();
     let mut observed_process = false;
-    while started.elapsed() < PID_FILE_STARTUP_TIMEOUT {
+    let timeout = Duration::from_millis(config.timeouts.pid_file_startup_timeout_ms);
+    while started.elapsed() < timeout {
         if socket.try_exists()? {
             match StdUnixStream::connect(&socket) {
                 Ok(_) => return Ok(socket),
@@ -4840,17 +5380,134 @@ fn firecracker_api_request<T: Serialize>(
     body: &T,
     timeout: Duration,
 ) -> Result<()> {
-    let body = serde_json::to_vec(body)?;
-    let mut stream = StdUnixStream::connect(socket)
+    firecracker_api_response(socket, method, path, &serde_json::to_vec(body)?, timeout).map(|_| ())
+}
+
+struct FirecrackerApiStream {
+    stream: StdUnixStream,
+    deadline: Instant,
+}
+
+impl FirecrackerApiStream {
+    fn connect(path: &Path, timeout: Duration) -> std::io::Result<Self> {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+        let deadline = Instant::now() + timeout;
+        let address = SocketAddrUnix::new(path)?;
+        loop {
+            #[cfg(target_os = "linux")]
+            let fd = rustix::net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
+                None,
+            )?;
+            #[cfg(not(target_os = "linux"))]
+            let fd = {
+                let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+                rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+                fd
+            };
+            let stream = Self {
+                stream: StdUnixStream::from(fd),
+                deadline,
+            };
+            stream.stream.set_nonblocking(true)?;
+            match rustix::net::connect(&stream.stream, &address) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::AGAIN) => {
+                    std::thread::sleep(stream.remaining()?.min(Duration::from_millis(1)));
+                    continue;
+                }
+                Err(rustix::io::Errno::INPROGRESS | rustix::io::Errno::ALREADY) => {
+                    stream.wait(rustix::event::PollFlags::OUT)?;
+                    rustix::net::sockopt::socket_error(&stream.stream)??;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            return Ok(stream);
+        }
+    }
+
+    fn wait(&self, events: rustix::event::PollFlags) -> std::io::Result<()> {
+        loop {
+            let timeout = rustix::event::Timespec::try_from(self.remaining()?)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+            let mut sockets = [rustix::event::PollFd::new(&self.stream, events)];
+            match rustix::event::poll(&mut sockets, Some(&timeout)) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Firecracker API wait timed out",
+                    ));
+                }
+                Ok(_) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn retry_io(
+        &mut self,
+        events: rustix::event::PollFlags,
+        mut operation: impl FnMut(&mut StdUnixStream) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        loop {
+            self.remaining()?;
+            match operation(&mut self.stream) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.wait(events)?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+
+    fn remaining(&self) -> std::io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Firecracker API deadline expired",
+                )
+            })
+    }
+}
+
+impl Read for FirecrackerApiStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.retry_io(rustix::event::PollFlags::IN, |stream| stream.read(buffer))
+    }
+}
+
+impl Write for FirecrackerApiStream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.retry_io(rustix::event::PollFlags::OUT, |stream| stream.write(buffer))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn firecracker_api_response(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let mut stream = FirecrackerApiStream::connect(socket, timeout)
         .with_context(|| format!("connecting to Firecracker API {}", socket.display()))?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
     write!(
         stream,
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
-    stream.write_all(&body)?;
+    stream.write_all(body)?;
     stream.flush()?;
     // Read::take bounds every byte read from the VMM, status line and headers
     // included; see FIRECRACKER_API_MAX_RESPONSE_BYTES.
@@ -4891,7 +5548,7 @@ fn firecracker_api_request<T: Serialize>(
     let mut response_body = vec![0_u8; content_length];
     reader.read_exact(&mut response_body)?;
     if (200..300).contains(&status) {
-        return Ok(());
+        return Ok(response_body);
     }
     bail!(
         "Firecracker API {method} {path} failed with status {status}: {}",
@@ -5034,6 +5691,7 @@ fn enforce_snapshot_budget(config: &FirecrackerConfig) -> crate::SandboxResult<(
 }
 
 fn with_paused_snapshot_source<T>(
+    config: &FirecrackerConfig,
     root: &Path,
     machine_id: &str,
     suspend: bool,
@@ -5048,7 +5706,11 @@ fn with_paused_snapshot_source<T>(
     }
     let result = capture().and_then(|value| {
         if running && suspend {
-            stop_machine_process_blocking(machine_id, &pid)?;
+            stop_machine_process_blocking(
+                machine_id,
+                &pid,
+                Duration::from_millis(config.timeouts.process_stop_timeout_ms),
+            )?;
         }
         Ok(value)
     });
@@ -5125,7 +5787,17 @@ fn capture_snapshot_template(
     reap_orphaned_fork_snapshot_templates_blocking(config)?;
     let root = jail_root(config, &source.machine_id);
     let disk_bytes = fs::metadata(root.join("overlay.ext4"))?.len();
-    let capture_bytes = u64::from(source.runtime.memory_mib)
+    let memory_mib = source.runtime.mapped_memory_mib();
+    // Untouched hotplug slots remain sparse. A partially plugged slot is fully
+    // accessible to the guest, so include its unused tail in the dirty budget.
+    let boot = source.runtime.boot_memory_mib();
+    let slot = source
+        .runtime
+        .growth_capacity
+        .map_or(128, |capacity| capacity.memory_slot_size_mib);
+    let hotplugged = source.runtime.physical_memory_mib(balloon::grant(source)?) - boot;
+    let dirty_memory_mib = boot + hotplugged.div_ceil(slot) * slot;
+    let capture_bytes = u64::from(dirty_memory_mib)
         .checked_mul(1024 * 1024)
         .and_then(|bytes| bytes.checked_add(SNAPSHOT_STATE_RESERVE_BYTES))
         .and_then(|bytes| bytes.checked_mul(2))
@@ -5169,10 +5841,10 @@ fn capture_snapshot_template(
     chown(&output, Some(uid), Some(uid))?;
     fs::set_permissions(&output, Permissions::from_mode(0o700))?;
 
-    let api = wait_for_firecracker_api(&root, &source.machine_id)?;
+    let api = wait_for_firecracker_api(config, &root, &source.machine_id)?;
     let snapshot_path = format!("/{output_name}/state");
     let memory_path = format!("/{output_name}/memory");
-    let result = with_paused_snapshot_source(&root, &source.machine_id, false, || {
+    let result = with_paused_snapshot_source(config, &root, &source.machine_id, false, || {
         let base = if memory_base.try_exists()? {
             Some(memory_base.clone())
         } else {
@@ -5290,7 +5962,7 @@ fn capture_snapshot_template(
         }
         return Err(error);
     }
-    validate_snapshot_template(config, &destination, source.runtime.memory_mib)?;
+    validate_snapshot_template(config, &destination, memory_mib)?;
     replace_hard_link(&destination.join("memory"), &memory_base)?;
     fs::remove_file(&capture_pending)?;
     Ok(open_snapshot_template_lease(config, template_key)?)
@@ -5340,7 +6012,7 @@ fn launch_snapshot_clone(
     }
     fs::set_permissions(&snapshot, Permissions::from_mode(0o555))?;
     spawn_jailed_firecracker(config, record, &root, &[])?;
-    let api = wait_for_firecracker_api(&root, &record.machine_id)?;
+    let api = wait_for_firecracker_api(config, &root, &record.machine_id)?;
     // Firecracker updates VMGenID before resuming vCPUs, so supported Linux
     // kernels reseed their CSPRNG before cloned workloads consume randomness.
     // No user process or secret is admitted before this restore completes.
@@ -5355,7 +6027,7 @@ fn launch_snapshot_clone(
                 backend_path: "/snapshot/memory",
                 backend_type: "File",
             },
-            track_dirty_pages: true,
+            track_dirty_pages: record.runtime.growth_capacity.is_none(),
             resume_vm: false,
         },
         FIRECRACKER_API_TIMEOUT,
@@ -5438,7 +6110,11 @@ fn observe_machine_process(_pid_path: &Path) -> Result<Option<bool>> {
 }
 
 #[cfg(target_os = "linux")]
-fn stop_machine_process_blocking(machine_id: &str, pid_path: &Path) -> Result<()> {
+fn stop_machine_process_blocking(
+    machine_id: &str,
+    pid_path: &Path,
+    timeout: Duration,
+) -> Result<()> {
     let Ok(pid) = fs::read_to_string(pid_path) else {
         return Ok(());
     };
@@ -5485,7 +6161,7 @@ fn stop_machine_process_blocking(machine_id: &str, pid_path: &Path) -> Result<()
     if !signal_pidfd(&pidfd, Signal::KILL)? {
         return Ok(());
     }
-    if wait_for_pidfd(&pidfd, PROCESS_STOP_TIMEOUT)? {
+    if wait_for_pidfd(&pidfd, timeout)? {
         return Ok(());
     }
     bail!("Firecracker process {pid} remained after SIGKILL")
@@ -5508,7 +6184,11 @@ fn wait_for_pidfd(pidfd: &std::os::fd::OwnedFd, timeout: Duration) -> Result<boo
 }
 
 #[cfg(not(target_os = "linux"))]
-fn stop_machine_process_blocking(_machine_id: &str, _pid_path: &Path) -> Result<()> {
+fn stop_machine_process_blocking(
+    _machine_id: &str,
+    _pid_path: &Path,
+    _timeout: Duration,
+) -> Result<()> {
     bail!("Firecracker sandbox execution is only supported on Linux")
 }
 
@@ -5538,6 +6218,56 @@ impl GuestClient {
 
     async fn ping(&self) -> Result<()> {
         self.ping_with_timeout(Duration::from_secs(2)).await
+    }
+
+    async fn with_liveness_probe<T>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T>>,
+    ) -> crate::SandboxResult<T> {
+        let check_guest = || async {
+            self.ping()
+                .await
+                .map_err(|source| crate::SandboxError::Failure {
+                    failure: crate::SandboxFailure::GuestUnresponsive,
+                    source: source.context(crate::SandboxFailure::GuestUnresponsive),
+                })
+        };
+        tokio::pin!(operation);
+        let result = tokio::select! {
+            biased;
+            result = &mut operation => result,
+            probe = async {
+                tokio::time::sleep(Duration::from_millis(
+                    self.shared.config.timeouts.guest_liveness_probe_delay_ms,
+                ))
+                .await;
+                check_guest().await
+            } => {
+                probe?;
+                operation.await
+            }
+        };
+        if result.is_err() {
+            check_guest().await?;
+        }
+        Ok(result?)
+    }
+
+    async fn ensure_online_cpus(&self, vcpu_count: u8, deadline: Instant) -> Result<()> {
+        let response: GuestResponse = self
+            .invoke_with_timeout(
+                &GuestRequest::EnsureOnlineCpus { vcpu_count },
+                balloon::api_timeout(deadline)?,
+            )
+            .await?;
+        guest_response_result(&response, "onlining Firecracker guest CPUs")?;
+        ensure!(
+            response
+                .online_vcpu_count
+                .is_some_and(|online| online >= vcpu_count),
+            "Firecracker guest did not confirm {vcpu_count} online CPUs"
+        );
+        Ok(())
     }
 
     async fn sync_clock(&self) -> Result<()> {
@@ -5580,8 +6310,11 @@ impl GuestClient {
     where
         Response: DeserializeOwned,
     {
-        self.invoke_with_timeout(request, GUEST_REQUEST_TIMEOUT)
-            .await
+        self.invoke_with_timeout(
+            request,
+            Duration::from_millis(self.shared.config.timeouts.guest_request_timeout_ms),
+        )
+        .await
     }
 
     async fn invoke_with_timeout<Response>(
@@ -5633,7 +6366,9 @@ impl GuestClient {
         let request_timeout = command
             .timeout
             .and_then(|timeout| timeout.checked_add(Duration::from_secs(5)))
-            .unwrap_or(GUEST_REQUEST_TIMEOUT);
+            .unwrap_or_else(|| {
+                Duration::from_millis(self.shared.config.timeouts.guest_request_timeout_ms)
+            });
         let response: GuestResponse = self
             .invoke_with_timeout(
                 &GuestRequest::Exec {
@@ -5791,12 +6526,9 @@ impl GuestClient {
 
     async fn sync_filesystem(&self, path: &str) -> Result<()> {
         let response: GuestResponse = self
-            .invoke_with_timeout(
-                &GuestRequest::SyncFilesystem {
-                    path: path.to_string(),
-                },
-                GUEST_REQUEST_TIMEOUT,
-            )
+            .invoke(&GuestRequest::SyncFilesystem {
+                path: path.to_string(),
+            })
             .await?;
         guest_response_result(&response, "Firecracker guest filesystem sync failed")
     }
@@ -5982,9 +6714,12 @@ async fn wait_for_guest(
 ) -> Result<()> {
     let pid_path = shared.pid_path(machine_id);
     let stderr_path = jail_root(&shared.config, machine_id).join("firecracker.stderr");
-    tokio::task::spawn_blocking(move || wait_for_guest_blocking(&pid_path, &stderr_path, listener))
-        .await
-        .context("joining Firecracker guest-ready wait")?
+    let timeouts = shared.config.timeouts;
+    tokio::task::spawn_blocking(move || {
+        wait_for_guest_blocking(&pid_path, &stderr_path, listener, timeouts)
+    })
+    .await
+    .context("joining Firecracker guest-ready wait")?
 }
 
 #[tracing::instrument(name = "firecracker.restored_guest_ready", skip_all)]
@@ -5995,7 +6730,9 @@ async fn wait_for_restored_guest(shared: &Arc<Shared>, machine: &Machine) -> Res
         jail_root(&shared.config, &machine.record.machine_id).join("firecracker.stderr");
     let guest = GuestClient::new(Arc::clone(shared), machine.vsock_path.clone());
     let mut observed_process = false;
-    while started.elapsed() < GUEST_READY_TIMEOUT {
+    let guest_timeout = Duration::from_millis(shared.config.timeouts.guest_ready_timeout_ms);
+    let pid_timeout = Duration::from_millis(shared.config.timeouts.pid_file_startup_timeout_ms);
+    while started.elapsed() < guest_timeout {
         if process_running(&pid_path) {
             observed_process = true;
         } else if observed_process {
@@ -6003,7 +6740,7 @@ async fn wait_for_restored_guest(shared: &Arc<Shared>, machine: &Machine) -> Res
                 "restored Firecracker process exited before the guest agent became ready: {}",
                 tail_file(&stderr_path)?
             );
-        } else if started.elapsed() >= PID_FILE_STARTUP_TIMEOUT {
+        } else if started.elapsed() >= pid_timeout {
             bail!(
                 "restored Firecracker process did not become observable: {}",
                 tail_file(&stderr_path)?
@@ -6028,6 +6765,7 @@ fn wait_for_guest_blocking(
     pid_path: &Path,
     stderr_path: &Path,
     listener: StdUnixListener,
+    timeouts: FirecrackerTimeouts,
 ) -> Result<()> {
     let started = Instant::now();
     // With --new-pid-ns the jailer clones Firecracker and only then writes the
@@ -6035,12 +6773,14 @@ fn wait_for_guest_blocking(
     // https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md#jailer-usage
     let mut observed_process = false;
     listener.set_nonblocking(true)?;
-    while started.elapsed() < GUEST_READY_TIMEOUT {
+    let guest_timeout = Duration::from_millis(timeouts.guest_ready_timeout_ms);
+    let pid_timeout = Duration::from_millis(timeouts.pid_file_startup_timeout_ms);
+    while started.elapsed() < guest_timeout {
         if process_running(pid_path) {
             observed_process = true;
         } else if observed_process {
             bail!("Firecracker process exited while waiting for the guest agent");
-        } else if started.elapsed() >= PID_FILE_STARTUP_TIMEOUT {
+        } else if started.elapsed() >= pid_timeout {
             bail!(
                 "Firecracker process did not become observable after launch; {}",
                 tail_file(stderr_path)?
@@ -6085,7 +6825,16 @@ async fn touch_machine(
         }
     };
     if touched {
-        shared.touch_machine_lease(machine_id).await?;
+        let path = lease_path(&shared.config.state_root, machine_id);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            match File::open(path) {
+                Ok(file) => file.set_modified(SystemTime::now())?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            Ok(())
+        })
+        .await??;
     }
     Ok(())
 }
@@ -6093,3 +6842,11 @@ async fn touch_machine(
 #[cfg(test)]
 #[path = "firecracker_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "firecracker_live_memory_tests.rs"]
+mod live_memory_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "firecracker_live_cpu_tests.rs"]
+mod live_cpu_tests;

@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::chown;
+use std::os::unix::fs::{PermissionsExt, chown};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -466,6 +466,13 @@ impl AgentState {
                 unix_seconds,
                 nanoseconds,
             } => sync_clock(unix_seconds, nanoseconds),
+            Request::EnsureOnlineCpus { vcpu_count } => match ensure_online_cpus(vcpu_count) {
+                Ok(online) => Response {
+                    online_vcpu_count: Some(online),
+                    ..Response::ok()
+                },
+                Err(error) => Response::error(error),
+            },
             Request::Exec {
                 argv,
                 env,
@@ -939,6 +946,32 @@ fn sync_filesystem(path: &str) -> Response {
     }
 }
 
+fn ensure_online_cpus(vcpu_count: u8) -> Result<u8, String> {
+    if vcpu_count == 0 {
+        return Err("CPU count must be positive".into());
+    }
+    // Only online CPUs: a timed-out request can finish after a larger retry.
+    for cpu in 1..vcpu_count {
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/online");
+        let value =
+            fs::read_to_string(&path).map_err(|error| format!("reading {path}: {error}"))?;
+        if value.trim() != "1" {
+            fs::write(&path, "1").map_err(|error| {
+                format!("onlining CPU {cpu}: {error}; verify CONFIG_HOTPLUG_CPU")
+            })?;
+        }
+    }
+    // SAFETY: sysconf takes an integer selector and reports the guest's online CPUs.
+    let online = u8::try_from(unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) })
+        .map_err(|error| format!("reading online CPU count: {error}"))?;
+    if online < vcpu_count {
+        return Err(format!(
+            "requested {vcpu_count} online CPUs, observed {online}"
+        ));
+    }
+    Ok(online)
+}
+
 fn sync_clock(unix_seconds: u64, nanoseconds: u32) -> Response {
     if nanoseconds >= 1_000_000_000 {
         return Response::error("guest clock nanoseconds must be less than one second");
@@ -1082,15 +1115,12 @@ fn initialize_guest() -> Result<(), String> {
     configure_network(&command_line)?;
     let workspace = command_line_value(&command_line, "exo_workdir")
         .unwrap_or_else(|| "/home/exo/workspace".to_string());
-    if let Some(path) = command_line_value(&command_line, "exo_workspace")
-        && Path::new("/dev/vdc").exists()
-    {
-        fs::create_dir_all(&path).map_err(|error| error.to_string())?;
-        mount_filesystem(Some("/dev/vdc"), &path, Some("ext4"), 0, None)?;
-        chown(&path, Some(GUEST_UID), Some(GUEST_GID)).map_err(|error| error.to_string())?;
+    if let Some(path) = command_line_value(&command_line, "exo_workspace") {
+        mount_workspace(&path, &workspace, allow_guest_root)?;
+    } else {
+        fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+        chown(&workspace, Some(GUEST_UID), Some(GUEST_GID)).map_err(|error| error.to_string())?;
     }
-    fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
-    chown(&workspace, Some(GUEST_UID), Some(GUEST_GID)).map_err(|error| error.to_string())?;
     if let Some(encoded) = command_line_value(&command_line, "exo_resource_mounts") {
         let bytes = STANDARD
             .decode(encoded)
@@ -1100,6 +1130,45 @@ fn initialize_guest() -> Result<(), String> {
         mount_resources(mounts)?;
     }
     std::env::set_current_dir(&workspace).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn mount_workspace(path: &str, workdir: &str, allow_guest_root: bool) -> Result<(), String> {
+    wait_for_device("/dev/vdc")?;
+    fs::create_dir_all(path).map_err(|error| error.to_string())?;
+    let flags = libc::MS_NODEV | if allow_guest_root { 0 } else { libc::MS_NOSUID };
+    mount_filesystem(Some("/dev/vdc"), path, Some("ext4"), flags, None)?;
+    if path == "/tmp" {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o1777))
+            .map_err(|error| error.to_string())?;
+    } else {
+        chown(path, Some(GUEST_UID), Some(GUEST_GID)).map_err(|error| error.to_string())?;
+    }
+    let relative_workdir = Path::new(workdir)
+        .strip_prefix(path)
+        .map_err(|error| error.to_string())?;
+    let mut directory = Path::new(path).to_owned();
+    for component in relative_workdir.components() {
+        directory.push(component);
+        match fs::create_dir(&directory) {
+            Ok(()) => {
+                chown(&directory, Some(GUEST_UID), Some(GUEST_GID))
+                    .map_err(|error| error.to_string())?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&directory)
+                    .map_err(|error| error.to_string())?
+                    .is_dir()
+                {
+                    return Err(format!(
+                        "workspace path is not a directory: {}",
+                        directory.display()
+                    ));
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
     Ok(())
 }
 

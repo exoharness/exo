@@ -1127,6 +1127,7 @@ fn durable_provider_contract_request(
         name: "workspace".to_string(),
         mount_path: mount_path.to_string(),
         mode: FileSystemMountMode::ReadWrite,
+        size_bytes: None,
     }];
     request
 }
