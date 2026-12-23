@@ -89,7 +89,7 @@ pub enum FirecrackerBridgeRequest {
     Fork {
         config: FirecrackerConfig,
         source: FirecrackerRequest,
-        target: FirecrackerRequest,
+        target: Box<FirecrackerRequest>,
     },
     AcquireFromSnapshot {
         config: FirecrackerConfig,

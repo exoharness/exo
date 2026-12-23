@@ -4,6 +4,9 @@ pub(super) const KVM_CAP_NR_MEMSLOTS: libc::c_int = 10;
 pub(super) const KVM_CAP_MAX_VCPUS: libc::c_int = 66;
 
 const BALLOON_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const CPU_PERIOD_US: u32 = 100_000;
+// Linux CFS requires at least 1,000 microseconds of quota per period.
+pub(super) const MIN_CPU_MILLIS: u32 = 1_000 * 1_000 / CPU_PERIOD_US;
 
 #[derive(Serialize)]
 pub(super) struct Configuration {
@@ -69,9 +72,10 @@ pub(super) fn validate_grant(
         .or_else(|| SandboxResourceShape::new(runtime.vcpu_count, runtime.memory_mib))
         .context("invalid Firecracker resource grant")?;
     let ceiling = ceiling(runtime).context("invalid Firecracker resource capacity")?;
+    validate_resource_shape(grant)?;
     runtime.validate_memory_grant(grant.memory_mib.get())?;
     ensure!(
-        grant.vcpu_count.get() >= runtime.vcpu_count && grant.vcpu_count <= ceiling.vcpu_count,
+        grant.vcpu_count.get() >= runtime.vcpu_count && grant.cpu_millis() <= ceiling.cpu_millis(),
         "Firecracker resource grant must grow within the running VM's capacity"
     );
     Ok(grant)
@@ -85,8 +89,11 @@ pub(super) fn grant(record: &MachineRecord) -> Result<u32> {
     Ok(resources(record)?.memory_mib.get())
 }
 
-pub(super) fn cpu_quota(vcpus: u8) -> String {
-    format!("{} 100000", u64::from(vcpus) * 100_000)
+pub(super) fn cpu_quota(cpu_millis: u32) -> String {
+    format!(
+        "{} {CPU_PERIOD_US}",
+        u64::from(cpu_millis) * u64::from(CPU_PERIOD_US / 1000)
+    )
 }
 
 fn cpu_ids(value: &str) -> Result<Vec<usize>> {
@@ -167,7 +174,7 @@ fn allocation_capacity(
     memory_overhead_percent: u8,
 ) -> Result<SandboxResourceShape> {
     // Jailer places VMMs below its allocation root, outside the daemon's cgroup.
-    let mut cpu_limit = u64::from(max_vcpus);
+    let mut cpu_limit = u128::from(max_vcpus) * 1000;
     for group in groups {
         if let Some(value) = optional_controller_file(&group.join("cpuset.cpus.effective"))? {
             let allowed = cpu_ids(&value)?;
@@ -179,7 +186,8 @@ fn allocation_capacity(
             let period: u64 = fields.next().context("missing CPU period")?.parse()?;
             ensure!(period > 0 && fields.next().is_none(), "invalid CPU quota");
             if quota != "max" {
-                cpu_limit = cpu_limit.min(quota.parse::<u64>()? / period);
+                cpu_limit =
+                    cpu_limit.min(u128::from(quota.parse::<u64>()?) * 1000 / u128::from(period));
             }
         }
         if let Some(value) = optional_controller_file(&group.join("memory.max"))?
@@ -188,10 +196,15 @@ fn allocation_capacity(
             bytes = bytes.min(value.trim().parse()?);
         }
     }
-    let cpu = u8::try_from(cpu_limit.min(cpus.len() as u64))?;
+    let cpu_millis = u32::try_from(cpu_limit.min(cpus.len() as u128 * 1000))?;
+    ensure!(
+        cpu_millis >= MIN_CPU_MILLIS,
+        "sandbox CPU allocation capacity is too low"
+    );
     let memory =
         u32::try_from((bytes / (1024 * 1024)) * 100 / (100 + u64::from(memory_overhead_percent)))?;
-    SandboxResourceShape::new(cpu, memory).context("sandbox allocation capacity is empty")
+    SandboxResourceShape::new_with_cpu_millis(cpu_millis, memory)
+        .context("sandbox allocation capacity is empty")
 }
 
 pub(super) fn hotplug_configuration(
@@ -316,11 +329,13 @@ pub(super) fn expand(
     let current = resources(record)?;
     let ceiling = ceiling(&record.runtime).context("invalid Firecracker resource capacity")?;
     if record.runtime.growth_capacity.is_none()
-        || target.vcpu_count < current.vcpu_count
+        || validate_resource_shape(target).is_err()
+        || target.cpu_millis() < current.cpu_millis()
         || target.memory_mib < current.memory_mib
-        || target.vcpu_count > ceiling.vcpu_count
+        || target.cpu_millis() > ceiling.cpu_millis()
         || target.memory_mib > ceiling.memory_mib
-        || (target.vcpu_count > current.vcpu_count && target.vcpu_count > host_capacity.vcpu_count)
+        || (target.cpu_millis() > current.cpu_millis()
+            && target.cpu_millis() > host_capacity.cpu_millis())
         || (target.memory_mib > current.memory_mib && target.memory_mib > host_capacity.memory_mib)
     {
         return Err(crate::SandboxFailure::InvalidRequest {
@@ -364,7 +379,7 @@ fn apply_grant(
     let applied = (|| -> Result<()> {
         replace_manifest(&config.state_root, &record)?;
         apply_host_memory_limits(config, cgroup, target)?;
-        fs::write(cgroup.join("cpu.max"), cpu_quota(target.vcpu_count.get()))?;
+        fs::write(cgroup.join("cpu.max"), cpu_quota(target.cpu_millis()))?;
         initialize_until(config, &record, deadline)
     })();
     Ok(match applied {
@@ -397,7 +412,7 @@ mod tests {
         let physical = 16_u64 * 1024 * 1024 * 1024;
         assert_eq!(
             allocation_capacity(physical, (0..8).collect(), &groups, 32, 20)?,
-            SandboxResourceShape::new(2, 5120).unwrap()
+            SandboxResourceShape::new_with_cpu_millis(2500, 5120).unwrap()
         );
         fs::write(parent.join("cpu.max"), "max 100000")?;
         assert_eq!(
@@ -624,7 +639,7 @@ mod tests {
                 assert!(request.starts_with(path), "{request}");
                 assert_eq!(
                     fs::read_to_string(cgroup_for_peer.join("cpu.max")).unwrap(),
-                    cpu_quota(4)
+                    cpu_quota(resources.cpu_millis())
                 );
                 assert_eq!(
                     fs::read_to_string(cgroup_for_peer.join("memory.max")).unwrap(),
