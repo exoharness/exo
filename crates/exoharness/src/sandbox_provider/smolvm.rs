@@ -1419,7 +1419,16 @@ impl ManagedSandboxHandle for SmolvmWarmHandle {
                     "-o",
                 ])
                 .arg(&stub);
-                run_checked(pack, "smolvm filesystem pack").await?;
+                run_checked(pack, "smolvm filesystem pack")
+                    .await
+                    .map_err(|error| {
+                        if cli_says::storage_full(&error.to_string()) {
+                            anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOSPC))
+                                .context(error)
+                        } else {
+                            error
+                        }
+                    })?;
                 let request = handle.request.clone();
                 let root = handle.snapshot_root.clone();
                 let guard = Arc::clone(&snapshot_guard);
@@ -1629,6 +1638,12 @@ mod cli_says {
     /// A delete for a machine that is not there — the desired end state.
     pub fn no_such_machine(stderr: &str) -> bool {
         stderr.contains("not found") || stderr.contains("does not exist")
+    }
+
+    /// Pack prints host I/O errors with their native errno.
+    #[cfg(unix)]
+    pub fn storage_full(stderr: &str) -> bool {
+        stderr.contains(&format!("(os error {})", libc::ENOSPC))
     }
 }
 
@@ -2608,6 +2623,81 @@ esac"#
             } else {
                 assert!(error.contains("start failed") && error.contains("cleanup failed"));
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_snapshot_pack_restarts_vm_and_reports_enospc() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let binary = root.path().join("smolvm");
+        write_test_binary(
+            &binary,
+            r#"
+root=$(dirname "$0")
+printf '%s\n' "$1 $2" >> "$root/events"
+case "$1 $2" in
+  'machine stop'|'machine start') exit 0;;
+  'pack create')
+    printf 'partial pack' > "$7.smolmachine"
+    cat "$root/pack-error" >&2
+    exit 1;;
+  *) exit 2;;
+esac"#,
+        );
+        let handle = SmolvmWarmHandle {
+            snapshot_budget_bytes: 1024 * 1024,
+            snapshot_root: root.path().join("captures"),
+            filesystem_snapshots: true,
+            id: "smolvm:test".into(),
+            binary,
+            machine: "test".into(),
+            request: test_request(Some(Duration::from_secs(60))),
+            egress: None,
+            host_ports: BTreeMap::new(),
+            last_used: Arc::new(Mutex::new(Instant::now())),
+        };
+        let events = root.path().join("events");
+        for (stderr, storage_full) in [
+            (
+                "Error: Agent error (pack binary): I/O error: No space left on device (os error 28)",
+                true,
+            ),
+            (
+                "Error: Agent error (pack binary): invalid pack manifest",
+                false,
+            ),
+        ] {
+            std::fs::write(root.path().join("pack-error"), stderr)?;
+            std::fs::write(&events, "")?;
+
+            let error = anyhow::Error::new(
+                handle
+                    .snapshot(crate::SnapshotKind::Filesystem)
+                    .await
+                    .unwrap_err(),
+            );
+
+            assert!(error.to_string().contains(stderr), "{error:#}");
+            assert_eq!(
+                error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::StorageFull)
+                }),
+                storage_full,
+                "{error:#}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&events)?,
+                "machine stop\npack create\nmachine start\n"
+            );
+            assert!(
+                crate::sandbox_provider::capture_store::directories(&handle.snapshot_root)?
+                    .next()
+                    .is_none()
+            );
         }
         Ok(())
     }
