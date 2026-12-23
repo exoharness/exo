@@ -5670,12 +5670,18 @@ fn retained_snapshot_bytes(config: &FirecrackerConfig) -> Result<u64> {
     Ok(retained)
 }
 
-pub(super) fn available_disk_bytes(state_root: &Path) -> Result<u64> {
+fn snapshot_disk_headroom(total_bytes: u64, available_bytes: u64) -> Option<u64> {
+    // Reserve the larger of 10% of filesystem capacity or 1 GiB for the host.
+    available_bytes.checked_sub((total_bytes / 10).max(1024 * 1024 * 1024))
+}
+
+/// Returns the bytes available after the host reserve, or `None` below the reserve.
+pub(super) fn available_disk_bytes(state_root: &Path) -> Result<Option<u64>> {
     let filesystem = rustix::fs::statvfs(state_root)?;
-    let available = filesystem.f_bavail.saturating_mul(filesystem.f_frsize);
-    let reserve =
-        (filesystem.f_blocks.saturating_mul(filesystem.f_frsize) / 10).max(1024 * 1024 * 1024);
-    Ok(available.saturating_sub(reserve))
+    Ok(snapshot_disk_headroom(
+        filesystem.f_blocks.saturating_mul(filesystem.f_frsize),
+        filesystem.f_bavail.saturating_mul(filesystem.f_frsize),
+    ))
 }
 
 fn enforce_snapshot_budget(config: &FirecrackerConfig) -> crate::SandboxResult<()> {
@@ -5808,13 +5814,13 @@ fn capture_snapshot_template(
         enforce_snapshot_budget(config)?;
     }
     super::firecracker_image::evict_image_cache(&config.state_root, None, || {
-        Ok(available_disk_bytes(&config.state_root)? >= capture_bytes)
+        Ok(available_disk_bytes(&config.state_root)?.is_some_and(|bytes| bytes >= capture_bytes))
     })?;
     let available_bytes = available_disk_bytes(&config.state_root)?;
-    if capture_bytes > available_bytes {
+    if !available_bytes.is_some_and(|bytes| bytes >= capture_bytes) {
         return Err(crate::SandboxFailure::DiskSpaceExhausted {
             required_bytes: capture_bytes,
-            available_bytes,
+            available_bytes: available_bytes.unwrap_or_default(),
         }
         .into());
     }

@@ -137,7 +137,8 @@ pub(super) async fn prepare_image_cache(
     tokio::task::spawn_blocking(move || {
         fs::create_dir_all(root.join("images"))?;
         evict_image_cache(&root, keep.as_deref(), || {
-            Ok(super::firecracker::available_disk_bytes(&root)? >= required_bytes)
+            Ok(super::firecracker::available_disk_bytes(&root)?
+                .is_some_and(|bytes| bytes >= required_bytes))
         })?;
         Ok(SnapshotLease::shared(File::open(root.join("images"))?)?)
     })
