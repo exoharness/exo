@@ -19,7 +19,7 @@ fn command(argv: &[&str]) -> SandboxCommand {
     }
 }
 
-async fn assert_cpu_grant(handle: &dyn ManagedSandboxHandle, count: u8) -> anyhow::Result<()> {
+fn cpu_quota_path(handle: &dyn ManagedSandboxHandle) -> anyhow::Result<std::path::PathBuf> {
     #[derive(serde::Deserialize)]
     struct ProviderState {
         machine_id: String,
@@ -27,14 +27,21 @@ async fn assert_cpu_grant(handle: &dyn ManagedSandboxHandle, count: u8) -> anyho
     let state: ProviderState =
         serde_json::from_value(handle.provider_state().context("missing provider state")?)?;
     let binary = std::fs::canonicalize(std::env::var("EXO_FIRECRACKER_BINARY")?)?;
-    let quota = std::path::Path::new("/sys/fs/cgroup")
+    Ok(std::path::Path::new("/sys/fs/cgroup")
         .join(binary.file_name().context("invalid Firecracker binary")?)
         .join(state.machine_id)
-        .join("cpu.max");
+        .join("cpu.max"))
+}
+
+async fn assert_cpu_grant(
+    handle: &dyn ManagedSandboxHandle,
+    grant: SandboxResourceShape,
+) -> anyhow::Result<()> {
     assert_eq!(
-        std::fs::read_to_string(quota)?.trim(),
-        format!("{} 100000", u32::from(count) * 100_000)
+        std::fs::read_to_string(cpu_quota_path(handle)?)?.trim(),
+        format!("{} 100000", grant.cpu_millis() * 100)
     );
+    let count = grant.vcpu_count;
     let output = handle
         .exec(&command(&[
             "python3",
@@ -49,26 +56,29 @@ async fn assert_cpu_grant(handle: &dyn ManagedSandboxHandle, count: u8) -> anyho
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires root, KVM, TMPDIR on XFS, and the Firecracker host artifact bundle"]
-async fn firecracker_memory_growth_retries_and_restores() -> anyhow::Result<()> {
-    let root = tempfile::TempDir::new()?;
-    let backend = FirecrackerSandboxBackend::new(FirecrackerConfig {
-        state_root: root.path().join("state"),
+async fn test_backend(
+    root: &std::path::Path,
+    live_resource_growth: bool,
+) -> anyhow::Result<FirecrackerSandboxBackend> {
+    FirecrackerSandboxBackend::new(FirecrackerConfig {
+        state_root: root.join("state"),
         firecracker_bin: std::env::var("EXO_FIRECRACKER_BINARY")?.into(),
         jailer_bin: std::env::var("EXO_FIRECRACKER_JAILER")?.into(),
         image_size_gib: 1,
         workspace_size_gib: 1,
         network_device_policy: FirecrackerNetworkDevicePolicy::AllSandboxes,
         allow_guest_root: false,
-        live_resource_growth: true,
+        live_resource_growth,
         allowed_registries: vec!["docker.io".into()],
         ..Default::default()
     })
-    .await?;
-    let mut request = SandboxRequest {
+    .await
+}
+
+fn test_request(id: &str, cpu_millis: u32) -> SandboxRequest {
+    SandboxRequest {
         policy: SandboxNetworkPolicy::Disabled.into(),
-        sandbox_id: "resource-growth".into(),
+        sandbox_id: id.into(),
         scope: exoharness::ResourceScope::Global,
         provider_state: None,
         lifecycle: SandboxLifecycleConfig {
@@ -76,16 +86,31 @@ async fn firecracker_memory_growth_retries_and_restores() -> anyhow::Result<()> 
         },
         spec: SandboxSpec {
             image: "docker.io/library/python:3.14-alpine".into(),
-            resources: SandboxResourceShape::new(1, 512),
+            resources: SandboxResourceShape::new_with_cpu_millis(cpu_millis, 512),
             default_workdir: "/workspace".into(),
             tcp_ports: vec![],
             mounts: vec![],
             durable_file_systems: vec![],
         },
-    };
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires root, KVM, TMPDIR on XFS, and the Firecracker host artifact bundle"]
+async fn firecracker_memory_growth_retries_and_restores() -> anyhow::Result<()> {
+    let root = tempfile::TempDir::new()?;
+    let backend = test_backend(root.path(), true).await?;
+    let mut request = test_request("resource-growth", 500);
     let result = async {
         let mut handle = backend.acquire(request.clone()).await?;
-        assert_cpu_grant(handle.as_ref(), 1).await?;
+        let initial = request.spec.resources.unwrap();
+        assert_cpu_grant(handle.as_ref(), initial).await?;
+        assert_eq!(
+            backend
+                .host_resource_reservation(initial, None)?
+                .cpu_millis(),
+            500
+        );
         let mut process = handle
             .start_process(&command(&[
                 "/bin/sh",
@@ -96,7 +121,20 @@ async fn firecracker_memory_growth_retries_and_restores() -> anyhow::Result<()> 
         let mut ready = [0; 5];
         process.stdout.read_exact(&mut ready).await?;
         assert_eq!(&ready, b"ready");
-        let expanded = SandboxResourceShape::new(2, 1024).unwrap();
+        let whole_core = SandboxResourceShape::new(1, 512).unwrap();
+        assert!(matches!(handle.expand_resources(whole_core).await?,
+            exoharness::SandboxResourceUpdate::Applied { grant } if grant == whole_core));
+        assert_cpu_grant(handle.as_ref(), whole_core).await?;
+        assert!(handle.expand_resources(initial).await.is_err());
+
+        // Recover a grant journaled before the host quota changed, within the same guest vCPU count.
+        let id = handle.id().to_owned();
+        std::fs::write(cpu_quota_path(handle.as_ref())?, "50000 100000")?;
+        handle = backend.acquire(request.clone()).await?;
+        assert_eq!(handle.id(), id);
+        assert_cpu_grant(handle.as_ref(), whole_core).await?;
+
+        let expanded = SandboxResourceShape::new_with_cpu_millis(1500, 1024).unwrap();
         let expanded_reservation = backend.host_resource_reservation(expanded, None)?;
         assert!(
             expanded_reservation.memory_mib
@@ -115,7 +153,7 @@ async fn firecracker_memory_growth_retries_and_restores() -> anyhow::Result<()> 
                 .is_err()
         );
         assert_eq!(handle.live_resource_grant().await?, Some(expanded));
-        assert_cpu_grant(handle.as_ref(), expanded.vcpu_count.get()).await?;
+        assert_cpu_grant(handle.as_ref(), expanded).await?;
         process.stdin.write_all(b"retained\n").await?;
         process.stdin.close().await?;
         let mut retained = String::new();
@@ -162,7 +200,7 @@ print('verified-768-MiB')
                 .acquire_from_snapshot(request.clone(), snapshot.clone())
                 .await?;
             assert_eq!(handle.live_resource_grant().await?, Some(expanded));
-            assert_cpu_grant(handle.as_ref(), expanded.vcpu_count.get()).await?;
+            assert_cpu_grant(handle.as_ref(), expanded).await?;
             let output = handle
                 .exec(&command(&[
                     "/bin/sh",
@@ -182,6 +220,47 @@ print('verified-768-MiB')
         for snapshot in snapshots {
             backend.delete_snapshot(snapshot).await?;
         }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = backend.terminate(request).await;
+    result?;
+    cleanup?;
+    static_snapshots_use_the_correct_quota().await
+}
+
+async fn static_snapshots_use_the_correct_quota() -> anyhow::Result<()> {
+    let root = tempfile::TempDir::new()?;
+    let backend = test_backend(root.path(), false).await?;
+    let request = test_request("static-fractional-snapshots", 1500);
+    let initial = request.spec.resources.unwrap();
+    let result = async {
+        let handle = backend.acquire(request.clone()).await?;
+        assert_cpu_grant(handle.as_ref(), initial).await?;
+        let full = handle.snapshot_template(SnapshotKind::Full).await?;
+        assert_eq!(
+            backend
+                .host_resource_reservation(initial, Some(&full))?
+                .cpu_millis(),
+            1500,
+        );
+        backend.delete_snapshot(full).await?;
+        let filesystem = backend
+            .suspend(request.clone(), SnapshotKind::Filesystem)
+            .await?;
+        let smaller_request = test_request(&request.sandbox_id, 500);
+        let smaller = smaller_request.spec.resources.unwrap();
+        assert_eq!(
+            backend
+                .host_resource_reservation(smaller, Some(&filesystem))?
+                .cpu_millis(),
+            500,
+        );
+        let handle = backend
+            .acquire_from_snapshot(smaller_request, filesystem.clone())
+            .await?;
+        assert_cpu_grant(handle.as_ref(), smaller).await?;
+        backend.delete_snapshot(filesystem).await?;
         Ok::<_, anyhow::Error>(())
     }
     .await;

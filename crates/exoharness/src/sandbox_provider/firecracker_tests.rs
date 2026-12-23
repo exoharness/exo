@@ -125,6 +125,10 @@ fn guest_root_policy_changes_runtime_and_snapshot_identity() {
 #[test]
 fn firecracker_validates_provider_specific_resource_limits() {
     validate_resource_shape(SandboxResourceShape::new(1, 128).unwrap()).unwrap();
+    let mut fractional = SandboxResourceShape::new_with_cpu_millis(500, 128).unwrap();
+    validate_resource_shape(fractional).unwrap();
+    fractional.vcpu_count = SandboxResourceShape::new(2, 128).unwrap().vcpu_count;
+    assert!(validate_resource_shape(fractional).is_err());
     assert!(validate_resource_shape(SandboxResourceShape::new(33, 4096).unwrap()).is_err());
     assert!(validate_resource_shape(SandboxResourceShape::new(1, 127).unwrap()).is_err());
 }

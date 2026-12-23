@@ -122,6 +122,9 @@ pub struct SmolvmBackendConfig {
     /// Retained captures, resolved to an absolute path when the backend is constructed.
     /// Defaults beside image_cache, or under .exo in the initial working directory.
     pub snapshot_root: Option<PathBuf>,
+    #[cfg(unix)]
+    /// Allocated bytes across retained captures. Defaults to 64 GiB.
+    pub snapshot_budget_bytes: Option<u64>,
     /// Storage disk capacity for OCI layers and container data, in GiB.
     pub storage_gib: Option<NonZeroU32>,
     /// Disk capacity for persistent root filesystem changes, in GiB.
@@ -150,6 +153,8 @@ pub struct SmolvmSandboxBackend {
     mode: SmolvmExecutionMode,
     #[cfg(unix)]
     snapshot_root: PathBuf,
+    #[cfg(unix)]
+    snapshot_budget_bytes: u64,
     storage_gib: Option<NonZeroU32>,
     overlay_gib: Option<NonZeroU32>,
     #[cfg(target_os = "macos")]
@@ -258,6 +263,10 @@ impl SmolvmSandboxBackend {
                 })
                 .map(|root| std::path::absolute(root).expect("resolve smolvm capture root"))
                 .unwrap_or_else(snapshot_dir),
+            #[cfg(unix)]
+            snapshot_budget_bytes: config
+                .snapshot_budget_bytes
+                .unwrap_or(super::DEFAULT_SNAPSHOT_BUDGET_BYTES),
             storage_gib: config.storage_gib,
             overlay_gib: config.overlay_gib,
             #[cfg(target_os = "macos")]
@@ -411,6 +420,13 @@ impl SmolvmSandboxBackend {
     /// or creating a machine. The default binary probe above only selects which
     /// runtime to use; it does not decide which features a request needs.
     async fn require_capabilities(&self, request: &SandboxRequest) -> Result<()> {
+        ensure!(
+            request
+                .spec
+                .resources
+                .is_none_or(|shape| shape.cpu_millis.is_none()),
+            "SmolVM does not support fractional CPU quotas"
+        );
         let protected = request.policy.requires_proxy() || self.external_proxy.is_some();
         if protected {
             ensure!(
@@ -566,6 +582,8 @@ impl SmolvmSandboxBackend {
             let mut handle = SmolvmWarmHandle {
                 #[cfg(unix)]
                 snapshot_root: self.snapshot_root.clone(),
+                #[cfg(unix)]
+                snapshot_budget_bytes: self.snapshot_budget_bytes,
                 #[cfg(unix)]
                 filesystem_snapshots: self.capabilities().await?.filesystem_snapshots,
                 id: format!("smolvm:{name}"),
@@ -1209,6 +1227,8 @@ struct SmolvmWarmHandle {
     #[cfg(unix)]
     snapshot_root: PathBuf,
     #[cfg(unix)]
+    snapshot_budget_bytes: u64,
+    #[cfg(unix)]
     filesystem_snapshots: bool,
     id: String,
     binary: PathBuf,
@@ -1373,18 +1393,70 @@ impl ManagedSandboxHandle for SmolvmWarmHandle {
 
     #[cfg(unix)]
     async fn snapshot(&self, kind: crate::SnapshotKind) -> SandboxResult<SnapshotPayload> {
-        self.capture_filesystem_snapshot(kind)
-            .await
-            .map_err(crate::SandboxError::from)
+        self.validate_filesystem_snapshot(kind)?;
+        let handle = self.clone();
+        tokio::spawn(async move {
+            let snapshot_guard =
+                Arc::new(filesystem::lock_machine(&handle.snapshot_root, &handle.machine).await?);
+            let root = handle.snapshot_root.clone();
+            let budget = handle.snapshot_budget_bytes;
+            let (staging, staging_lease) =
+                tokio::task::spawn_blocking(move || filesystem::staging_directory(&root, budget))
+                    .await
+                    .map_err(anyhow::Error::from)??;
+            let mut stop = Command::new(&handle.binary);
+            stop.args(["machine", "stop", "--name", &handle.machine]);
+            run_checked(stop, "smolvm machine stop").await?;
+            let result = async {
+                let stub = staging.path().join("machine");
+                let mut pack = Command::new(&handle.binary);
+                pack.args([
+                    "pack",
+                    "create",
+                    "--from-vm",
+                    &handle.machine,
+                    "--include-workspace",
+                    "-o",
+                ])
+                .arg(&stub);
+                run_checked(pack, "smolvm filesystem pack")
+                    .await
+                    .map_err(|error| {
+                        if cli_says::storage_full(&error.to_string()) {
+                            anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOSPC))
+                                .context(error)
+                        } else {
+                            error
+                        }
+                    })?;
+                let request = handle.request.clone();
+                let root = handle.snapshot_root.clone();
+                let guard = Arc::clone(&snapshot_guard);
+                tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    let _lease = staging_lease;
+                    filesystem::publish(&root, staging, &request, budget)
+                })
+                .await
+                .map_err(anyhow::Error::from)?
+            }
+            .await;
+            let mut start = Command::new(&handle.binary);
+            start.args(["machine", "start", "--name", &handle.machine]);
+            if let Some(egress) = &handle.egress {
+                egress.proxy.configure(&mut start);
+            }
+            run_checked(start, "smolvm machine start after capture").await?;
+            result
+        })
+        .await
+        .map_err(anyhow::Error::from)?
     }
 }
 
 #[cfg(unix)]
 impl SmolvmWarmHandle {
-    async fn capture_filesystem_snapshot(
-        &self,
-        kind: crate::SnapshotKind,
-    ) -> Result<SnapshotPayload> {
+    fn validate_filesystem_snapshot(&self, kind: crate::SnapshotKind) -> Result<()> {
         ensure!(
             kind == crate::SnapshotKind::Filesystem,
             "smolvm does not support full execution snapshots"
@@ -1397,50 +1469,7 @@ impl SmolvmWarmHandle {
             self.filesystem_snapshots,
             "complete filesystem capture requires smolvm {MIN_FILESYSTEM_SNAPSHOT_VERSION} or newer with --include-workspace"
         );
-        let handle = self.clone();
-        tokio::spawn(async move {
-            let snapshot_guard =
-                Arc::new(filesystem::lock_machine(&handle.snapshot_root, &handle.machine).await?);
-            let mut stop = Command::new(&handle.binary);
-            stop.args(["machine", "stop", "--name", &handle.machine]);
-            run_checked(stop, "smolvm machine stop").await?;
-            let result = async {
-                let root = handle.snapshot_root.clone();
-                let (staging, staging_lease) =
-                    tokio::task::spawn_blocking(move || filesystem::staging_directory(&root))
-                        .await??;
-                let stub = staging.path().join("machine");
-                let mut pack = Command::new(&handle.binary);
-                pack.args([
-                    "pack",
-                    "create",
-                    "--from-vm",
-                    &handle.machine,
-                    "--include-workspace",
-                    "-o",
-                ])
-                .arg(&stub);
-                run_checked(pack, "smolvm filesystem pack").await?;
-                let request = handle.request.clone();
-                let root = handle.snapshot_root.clone();
-                let guard = Arc::clone(&snapshot_guard);
-                tokio::task::spawn_blocking(move || {
-                    let _guard = guard;
-                    let _lease = staging_lease;
-                    filesystem::publish(&root, staging, &request)
-                })
-                .await?
-            }
-            .await;
-            let mut start = Command::new(&handle.binary);
-            start.args(["machine", "start", "--name", &handle.machine]);
-            if let Some(egress) = &handle.egress {
-                egress.proxy.configure(&mut start);
-            }
-            run_checked(start, "smolvm machine start after capture").await?;
-            result
-        })
-        .await?
+        Ok(())
     }
 }
 
@@ -1609,6 +1638,12 @@ mod cli_says {
     /// A delete for a machine that is not there — the desired end state.
     pub fn no_such_machine(stderr: &str) -> bool {
         stderr.contains("not found") || stderr.contains("does not exist")
+    }
+
+    /// Pack prints host I/O errors with their native errno.
+    #[cfg(unix)]
+    pub fn storage_full(stderr: &str) -> bool {
+        stderr.contains(&format!("(os error {})", libc::ENOSPC))
     }
 }
 
@@ -1978,6 +2013,8 @@ esac"#,
         let handle = SmolvmWarmHandle {
             #[cfg(unix)]
             snapshot_root: snapshot_dir(),
+            #[cfg(unix)]
+            snapshot_budget_bytes: crate::DEFAULT_SNAPSHOT_BUDGET_BYTES,
             #[cfg(unix)]
             filesystem_snapshots: false,
             id: "smolvm:test".into(),
@@ -2592,6 +2629,81 @@ esac"#
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn failed_snapshot_pack_restarts_vm_and_reports_enospc() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let binary = root.path().join("smolvm");
+        write_test_binary(
+            &binary,
+            r#"
+root=$(dirname "$0")
+printf '%s\n' "$1 $2" >> "$root/events"
+case "$1 $2" in
+  'machine stop'|'machine start') exit 0;;
+  'pack create')
+    printf 'partial pack' > "$7.smolmachine"
+    cat "$root/pack-error" >&2
+    exit 1;;
+  *) exit 2;;
+esac"#,
+        );
+        let handle = SmolvmWarmHandle {
+            snapshot_budget_bytes: 1024 * 1024,
+            snapshot_root: root.path().join("captures"),
+            filesystem_snapshots: true,
+            id: "smolvm:test".into(),
+            binary,
+            machine: "test".into(),
+            request: test_request(Some(Duration::from_secs(60))),
+            egress: None,
+            host_ports: BTreeMap::new(),
+            last_used: Arc::new(Mutex::new(Instant::now())),
+        };
+        let events = root.path().join("events");
+        for (stderr, storage_full) in [
+            (
+                "Error: Agent error (pack binary): I/O error: No space left on device (os error 28)",
+                true,
+            ),
+            (
+                "Error: Agent error (pack binary): invalid pack manifest",
+                false,
+            ),
+        ] {
+            std::fs::write(root.path().join("pack-error"), stderr)?;
+            std::fs::write(&events, "")?;
+
+            let error = anyhow::Error::new(
+                handle
+                    .snapshot(crate::SnapshotKind::Filesystem)
+                    .await
+                    .unwrap_err(),
+            );
+
+            assert!(error.to_string().contains(stderr), "{error:#}");
+            assert_eq!(
+                error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::StorageFull)
+                }),
+                storage_full,
+                "{error:#}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&events)?,
+                "machine stop\npack create\nmachine start\n"
+            );
+            assert!(
+                crate::sandbox_provider::capture_store::directories(&handle.snapshot_root)?
+                    .next()
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn concurrent_snapshots_serialize_stop_pack_publish_and_start() -> Result<()> {
         let root = tempfile::tempdir()?;
         let binary = root.path().join("smolvm");
@@ -2618,8 +2730,10 @@ case "$1 $2" in
   *) exit 26;;
 esac"#,
         );
+        let budget = 1024 * 1024u64;
         let handle = || {
             Arc::new(SmolvmWarmHandle {
+                snapshot_budget_bytes: budget,
                 snapshot_root: root.path().join("captures"),
                 filesystem_snapshots: true,
                 id: "smolvm:test".into(),
@@ -2631,6 +2745,19 @@ esac"#,
                 last_used: Arc::new(Mutex::new(Instant::now())),
             })
         };
+        let full = root.path().join("captures/full");
+        std::fs::create_dir_all(&full)?;
+        std::fs::write(full.join("allocated.bin"), budget.to_le_bytes())?;
+        let error = handle()
+            .snapshot(crate::SnapshotKind::Filesystem)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.failure(),
+            Some(crate::SandboxFailure::SnapshotBudgetExhausted { .. })
+        ));
+        assert!(!root.path().join("events").exists());
+        std::fs::remove_file(full.join("allocated.bin"))?;
         let first_handle = handle();
         let first =
             tokio::spawn(
