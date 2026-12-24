@@ -33,13 +33,13 @@ impl State {
         response: reqwest::Response,
     ) -> Result<Response<ProxyBody>, EgressError> {
         let Some(policy) = &self.redirect_policy else {
-            return Ok(proxy_response(response)?);
+            return Ok(self.proxy_response(&source.host, response)?);
         };
         if source.method != Method::GET
             || url.scheme() != "https"
             || !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
         {
-            return Ok(proxy_response(response)?);
+            return Ok(self.proxy_response(&source.host, response)?);
         }
         let location = response
             .headers()
@@ -55,7 +55,7 @@ impl State {
         .await
         .context("redirect authorization timed out")??
         {
-            return Ok(proxy_response(response)?);
+            return Ok(self.proxy_response(&source.host, response)?);
         }
         if target.scheme() != "https"
             || target.port_or_known_default() != Some(443)
@@ -89,7 +89,8 @@ impl State {
         {
             return Err(anyhow!("redirect response is too large").into());
         }
-        Ok(proxy_response(response)?
+        Ok(self
+            .proxy_response(&host, response)?
             .map(|body| Limited::new(body, MAX_REDIRECT_BODY_BYTES).boxed()))
     }
 }

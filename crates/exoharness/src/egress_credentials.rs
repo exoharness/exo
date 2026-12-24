@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use http::{
     Method,
-    header::{CONNECTION, HOST, HeaderMap, HeaderName, HeaderValue},
+    header::{AUTHORIZATION, CONNECTION, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue},
 };
 use std::collections::{HashMap, HashSet};
 pub mod session;
@@ -70,6 +70,41 @@ impl Binding {
             ))
             .is_ok_and(|destination| self.config.networking.permits(&destination))
     }
+}
+
+pub(crate) fn credential_host(bindings: &[Binding], host: &str) -> bool {
+    bindings.iter().any(|binding| binding.permits_host(host))
+}
+
+fn strip_foreign_credentials(
+    bindings: &[Binding],
+    headers: &mut HeaderMap,
+    destination: &EgressDestination,
+    identity: &EgressIdentity,
+) -> Result<()> {
+    if !credential_host(bindings, &destination.host) {
+        return Ok(());
+    }
+
+    // Placeholder validation runs before this filter. Only those values can
+    // authenticate to credential hosts through the resolver.
+    let mut foreign_authorization = false;
+    for value in headers.get_all(AUTHORIZATION) {
+        foreign_authorization |= basic_credential_placeholder(&AUTHORIZATION, value)?.is_none()
+            && !contains_placeholder(value.as_bytes());
+    }
+    for (header, strip) in [(AUTHORIZATION, foreign_authorization), (COOKIE, true)] {
+        if strip && headers.remove(&header).is_some() {
+            tracing::warn!(
+                signal = "sandbox.foreign_credential",
+                sandbox_id = %identity.sandbox_id,
+                host = %destination.host,
+                header = header.as_str(),
+                "stripped a guest-supplied credential"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare_bindings(
@@ -214,7 +249,7 @@ fn basic_credential_placeholder(
     header: &HeaderName,
     value: &HeaderValue,
 ) -> Result<Option<String>> {
-    if header == http::header::AUTHORIZATION
+    if header == AUTHORIZATION
         && let Ok(value) = value.to_str()
         && let Some((scheme, encoded)) = value.split_once(' ')
         && scheme.eq_ignore_ascii_case("basic")
@@ -451,6 +486,7 @@ pub(crate) async fn rewrite_headers(
     }
     validate_credentials(bindings, headers, destination, tls).map_err(denied)?;
     strip_hop_headers(headers).map_err(denied)?;
+    strip_foreign_credentials(bindings, headers, destination, identity).map_err(denied)?;
     let credentials =
         substitute_credentials(bindings, headers, destination, identity, resolver).await?;
     headers.remove(HOST);
