@@ -139,6 +139,17 @@ fn command(argv: &[&str]) -> SandboxCommand {
 #[tokio::test]
 #[ignore]
 async fn published_tcp_ports_connect_to_guest() -> anyhow::Result<()> {
+    check_tcp_ports("exo-smolvm-live-tcp", vec![25_011, 25_012]).await
+}
+
+#[tokio::test]
+#[ignore]
+async fn on_demand_tcp_ports_connect_to_guest() -> anyhow::Result<()> {
+    check_tcp_ports("exo-smolvm-live-tcp-demand", vec![]).await
+}
+
+async fn check_tcp_ports(tag: &str, ports: Vec<u16>) -> anyhow::Result<()> {
+    let _shared = vm_gate().await.read().await;
     let Some(image) = test_image() else {
         return Ok(());
     };
@@ -150,13 +161,19 @@ async fn published_tcp_ports_connect_to_guest() -> anyhow::Result<()> {
         image,
         workspace.path(),
         SandboxNetworkPolicy::Disabled,
-        "exo-smolvm-live-tcp",
+        tag,
         Some(Duration::from_secs(60)),
     );
-    sandbox.spec.tcp_ports = vec![25_011, 25_012];
+    sandbox.spec.tcp_ports = ports;
     let backend = SmolvmSandboxBackend::with_mode(SmolvmExecutionMode::Warm);
-    let handle = backend.acquire(sandbox).await?;
+    let handle = backend.acquire(sandbox.clone()).await?;
     let result = async {
+        anyhow::ensure!(handle.supports_tcp(), "TCP forwarding unavailable");
+        if !sandbox.spec.tcp_ports.is_empty() {
+            let mut stale = sandbox.clone();
+            stale.spec.tcp_ports.clear();
+            assert!(backend.connect_tcp(stale, 25_013).await.is_err());
+        }
         let _process = handle
             .start_process(&command(&[
                 "node",
@@ -168,14 +185,17 @@ async fn published_tcp_ports_connect_to_guest() -> anyhow::Result<()> {
             let mut last_error = None;
             for _ in 0..50 {
                 let attempt = async {
-                    let mut stream = handle
-                        .connect_tcp(port)
-                        .await?
-                        .ok_or_else(|| anyhow::anyhow!("TCP forwarding unavailable"))?;
-                    stream.write_all(b"ping").await?;
-                    let mut response = [0; 4];
-                    TokioAsyncReadExt::read_exact(&mut stream, &mut response).await?;
-                    anyhow::ensure!(&response == b"ping", "unexpected guest TCP response");
+                    let (direct, reattached) = tokio::try_join!(
+                        handle.connect_tcp(port),
+                        backend.connect_tcp(sandbox.clone(), port),
+                    )?;
+                    for stream in [direct, reattached] {
+                        let mut stream = stream.ok_or_else(|| anyhow::anyhow!("TCP forwarding unavailable"))?;
+                        stream.write_all(b"ping").await?;
+                        let mut response = [0; 4];
+                        TokioAsyncReadExt::read_exact(&mut stream, &mut response).await?;
+                        anyhow::ensure!(&response == b"ping", "unexpected guest TCP response");
+                    }
                     Ok::<_, anyhow::Error>(())
                 }
                 .await;
