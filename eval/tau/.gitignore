@@ -1,0 +1,9 @@
+# Run state: EXO roots (they hold file-vault keys), τ logs, caches
+state/
+state-*.log
+# Created by setup.sh
+tau2-bench/
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
