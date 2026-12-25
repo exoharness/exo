@@ -1074,6 +1074,19 @@ impl ManagedSandboxBackend for SmolvmSandboxBackend {
         request: SandboxRequest,
         port: u16,
     ) -> Result<Option<BoxSandboxTcpStream>> {
+        if request.spec.tcp_ports.is_empty() {
+            if self.resolve_mode(&request).await != SmolvmExecutionMode::Warm {
+                return Ok(None);
+            }
+            return connect_live_tcp(
+                self.binary().await?,
+                &machine_name(&request.sandbox_id),
+                port,
+                #[cfg(unix)]
+                &self.snapshot_root,
+            )
+            .await;
+        }
         ensure!(
             request.spec.tcp_ports.contains(&port),
             "sandbox does not publish guest TCP port {port}"
@@ -1239,13 +1252,79 @@ struct SmolvmWarmHandle {
     last_used: Arc<Mutex<Instant>>,
 }
 
+async fn connect_live_tcp(
+    binary: &Path,
+    machine: &str,
+    port: u16,
+    #[cfg(unix)] snapshot_root: &Path,
+) -> Result<Option<BoxSandboxTcpStream>> {
+    #[derive(Deserialize)]
+    struct Status {
+        state: String,
+        labels: HashMap<String, String>,
+        port_mappings: Vec<Mapping>,
+    }
+    #[derive(Deserialize)]
+    struct Mapping {
+        host: u16,
+        guest: u16,
+        protocol: String,
+    }
+
+    ensure!(port != 0, "sandbox TCP ports must be nonzero");
+    #[cfg(unix)]
+    let _guard = filesystem::lock_machine(snapshot_root, machine).await?;
+    #[cfg(not(unix))]
+    let _guard = {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        LOCK.lock().await
+    };
+    let mut status = Command::new(binary);
+    status.args(["machine", "status", "--name", machine, "--json"]);
+    let status: Status =
+        serde_json::from_str(&run_checked(status, "smolvm machine status").await?)?;
+    ensure!(
+        status.state == "running",
+        "smolvm machine '{machine}' is not running"
+    );
+    ensure!(
+        !status
+            .labels
+            .keys()
+            .any(|key| key.starts_with(TCP_FORWARD_LABEL_PREFIX)),
+        "existing smolvm machine has a different TCP forwarding configuration"
+    );
+    let host = if let Some(mapping) = status
+        .port_mappings
+        .iter()
+        .find(|m| m.guest == port && m.protocol == "tcp")
+    {
+        mapping.host
+    } else {
+        let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        let mut update = Command::new(binary);
+        update.args([
+            "machine",
+            "update",
+            "--name",
+            machine,
+            "--port",
+            &format!("{host}:{port}"),
+        ]);
+        run_checked(update, "smolvm machine update --port").await?;
+        host
+    };
+    Ok(Some(Box::pin(
+        TcpStream::connect((Ipv4Addr::LOCALHOST, host)).await?,
+    )))
+}
+
 async fn connect_published_tcp(
     host_ports: &BTreeMap<u16, u16>,
     port: u16,
 ) -> Result<Option<BoxSandboxTcpStream>> {
-    if host_ports.is_empty() {
-        return Ok(None);
-    }
     let host_port = host_ports
         .get(&port)
         .context(format!("sandbox TCP port {port} is not published"))?;
@@ -1302,10 +1381,20 @@ impl ManagedSandboxHandle for SmolvmWarmHandle {
     }
 
     fn supports_tcp(&self) -> bool {
-        !self.host_ports.is_empty()
+        true
     }
 
     async fn connect_tcp(&self, port: u16) -> Result<Option<BoxSandboxTcpStream>> {
+        if self.host_ports.is_empty() {
+            return connect_live_tcp(
+                &self.binary,
+                &self.machine,
+                port,
+                #[cfg(unix)]
+                &self.snapshot_root,
+            )
+            .await;
+        }
         connect_published_tcp(&self.host_ports, port).await
     }
 

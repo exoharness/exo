@@ -739,7 +739,8 @@ impl<'a> BasicScopedSandboxHandle<'a> {
             bail!("sandbox is not running: {id}");
         }
         if sandbox.provider == SandboxProvider::Smolvm && sandbox.attachment.is_none() {
-            return Ok(!sandbox.tcp_ports.is_empty());
+            let handles = self.harness.inner.running_sandboxes.lock().await;
+            return Ok(handles.get(&id).is_none_or(|handle| handle.supports_tcp()));
         }
         let sandbox_handle = self.tcp_sandbox_handle(&id, &sandbox).await?;
         Ok(sandbox_handle.supports_tcp())
