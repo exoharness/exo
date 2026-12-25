@@ -14,6 +14,7 @@ fn fixture(config: &FirecrackerConfig) -> Result<SnapshotPayload> {
             mounts: vec![],
         },
         disk_sizes: vec![4],
+        disk_captures: Vec::new(),
         source_workspace: None,
     };
     let directory = manifest.directory(config);

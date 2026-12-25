@@ -74,7 +74,9 @@ mod balloon;
 #[path = "firecracker_filesystem.rs"]
 mod filesystem;
 pub use filesystem::{
-    FirecrackerFilesystemCapture, FirecrackerFilesystemDisk, FirecrackerFilesystemDisks,
+    FirecrackerDiskCapture, FirecrackerFilesystemCapture, FirecrackerFilesystemDisk,
+    FirecrackerFilesystemDisks, FirecrackerFilesystemSnapshot, FirecrackerFilesystemSnapshotDisk,
+    FirecrackerProviderSnapshot, FirecrackerSnapshotDurability,
 };
 
 type GuestRequest = ProtocolGuestRequest<process_bridge::Request>;
@@ -900,6 +902,8 @@ impl Drop for Shared {
                 // A stuck VMM may still issue I/O. Releasing its device owners
                 // would permit device-number reuse while it remains alive.
                 std::mem::forget(attached);
+            } else {
+                attached.detach();
             }
         }
         for transport in self
@@ -3003,7 +3007,7 @@ impl Shared {
                 .expect("filesystem disks poisoned")
                 .remove(machine_id);
             if let Some(disks) = detached {
-                tokio::task::spawn_blocking(move || disks.flush_before_detach()).await?;
+                tokio::task::spawn_blocking(move || disks.detach()).await?;
             }
         }
         if delete_rootfs && let Some(record) = record.as_ref() {
@@ -4787,6 +4791,41 @@ fn prepare_and_launch_blocking(
             rootfs.display()
         );
     }
+    let kernel = root.join("vmlinux");
+    replace_hard_link(&config.kernel, &kernel)?;
+    let initramfs = root.join("initramfs.cpio");
+    replace_hard_link(&config.initramfs, &initramfs)?;
+    let host_uid = jailer_uid(config, record)?;
+    prepare_api_run_dir(&root, host_uid)?;
+    if record.external_disks {
+        ensure!(
+            pre_staged,
+            "external Firecracker disks must be staged before launch"
+        );
+    } else {
+        prepare_local_drives(config, request, record, &root, host_uid, pre_staged)?;
+    }
+    let vm_config = firecracker_vm_configuration(config, request, record)?;
+    let vm_config_path = root.join("vm-config.json");
+    fs::write(&vm_config_path, serde_json::to_vec(&vm_config)?)?;
+    chown(&vm_config_path, Some(host_uid), Some(host_uid))?;
+    fs::set_permissions(&vm_config_path, Permissions::from_mode(0o400))?;
+
+    // Keep the API available so fork() can pause and snapshot the running VM.
+    // The config file still starts the VM atomically without a sequence of API
+    // setup requests.
+    spawn_jailed_firecracker(config, record, &root, &["--config-file", "/vm-config.json"])?;
+    Ok(GuestReadiness::Signal(ready_listener))
+}
+
+fn prepare_local_drives(
+    config: &FirecrackerConfig,
+    request: &FirecrackerRequest,
+    record: &MachineRecord,
+    root: &Path,
+    host_uid: u32,
+    pre_staged: bool,
+) -> Result<()> {
     let overlay = root.join("overlay.ext4");
     let created_overlay = !overlay.try_exists()?;
     if created_overlay {
@@ -4806,12 +4845,6 @@ fn prepare_and_launch_blocking(
             ],
         )?;
     }
-    let kernel = root.join("vmlinux");
-    replace_hard_link(&config.kernel, &kernel)?;
-    let initramfs = root.join("initramfs.cpio");
-    replace_hard_link(&config.initramfs, &initramfs)?;
-    let host_uid = jailer_uid(config, record)?;
-    prepare_api_run_dir(&root, host_uid)?;
     chown(&overlay, Some(host_uid), Some(host_uid))?;
     fs::set_permissions(&overlay, Permissions::from_mode(0o600))?;
 
@@ -4834,18 +4867,8 @@ fn prepare_and_launch_blocking(
         chown(&jailed_workspace, Some(host_uid), Some(host_uid))?;
     }
 
-    prepare_resource_drives(config, request, record, &root, pre_staged)?;
-    let vm_config = firecracker_vm_configuration(config, request, record)?;
-    let vm_config_path = root.join("vm-config.json");
-    fs::write(&vm_config_path, serde_json::to_vec(&vm_config)?)?;
-    chown(&vm_config_path, Some(host_uid), Some(host_uid))?;
-    fs::set_permissions(&vm_config_path, Permissions::from_mode(0o400))?;
-
-    // Keep the API available so fork() can pause and snapshot the running VM.
-    // The config file still starts the VM atomically without a sequence of API
-    // setup requests.
-    spawn_jailed_firecracker(config, record, &root, &["--config-file", "/vm-config.json"])?;
-    Ok(GuestReadiness::Signal(ready_listener))
+    prepare_resource_drives(config, request, record, root, pre_staged)?;
+    Ok(())
 }
 
 fn link_durable_disk(source: &Path, target: &Path, pre_staged: bool) -> Result<()> {
@@ -5119,7 +5142,12 @@ fn firecracker_vm_configuration(
             io_engine: "Sync",
         });
     }
-    for index in request.spec.mounts.len()..usize::from(config.template_resource_slots) {
+    let resource_slots = if record.external_disks {
+        request.spec.mounts.len()
+    } else {
+        usize::from(config.template_resource_slots)
+    };
+    for index in request.spec.mounts.len()..resource_slots {
         drives.push(FirecrackerDrive {
             drive_id: format!("resource_{index}"),
             path_on_host: format!("/resource-{index}.ext4"),
@@ -5131,7 +5159,8 @@ fn firecracker_vm_configuration(
     }
     if record.external_disks {
         for drive in drives.iter_mut().skip(1) {
-            let path = Path::new(drive.path_on_host.trim_start_matches('/')).with_extension("ublk");
+            let path =
+                Path::new(drive.path_on_host.trim_start_matches('/')).with_extension("block");
             drive.path_on_host = format!("/{}", path.display());
         }
     }
