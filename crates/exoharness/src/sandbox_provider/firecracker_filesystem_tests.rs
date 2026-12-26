@@ -646,7 +646,7 @@ async fn filesystem_snapshot_suspend_restart_and_import_round_trip() -> Result<(
         &files.base_image,
         &wrong_digest,
         &mismatched,
-        ImportMode::Verify,
+        FirecrackerFilesystemBaseVerification::Verify,
     )
     .unwrap_err();
     assert!(error.to_string().contains("base image does not match"));

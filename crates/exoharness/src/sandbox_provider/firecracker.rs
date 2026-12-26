@@ -2877,7 +2877,6 @@ impl Shared {
         pre_staged: bool,
     ) -> Result<GuestReadiness> {
         let attached = self.disk_owners(record)?;
-        let pre_staged = pre_staged || record.external_disks;
         let config = self.config.clone();
         let request = request.clone();
         let record = record.clone();
