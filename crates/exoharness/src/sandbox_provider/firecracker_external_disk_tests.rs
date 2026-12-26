@@ -289,7 +289,7 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
         );
         shell(
             &running,
-            "printf overlay > /tmp/overlay-proof; printf workspace > /workspace/proof",
+            "printf overlay > /tmp/overlay-proof; printf workspace > /workspace/proof; printf resource > /repo/proof",
         )
         .await?;
         let previous = running.snapshot(SnapshotKind::Filesystem).await?;
@@ -438,8 +438,8 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
             );
         }
         assert_eq!(
-            shell(&restored, "cat /tmp/overlay-proof /workspace/proof").await?,
-            "overlayworkspace"
+            shell(&restored, "cat /tmp/overlay-proof /workspace/proof /repo/proof").await?,
+            "overlayworkspaceresource"
         );
         let pid = destination.shared.pid_path(&record.machine_id);
         let saved_pid = pid.with_extension("saved");
@@ -732,7 +732,7 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
             .await
             .err()
             .context("external disk allowed a template")?;
-        assert!(template.to_string().contains("external disks"));
+        assert!(template.to_string().contains("external filesystem disks"));
         assert_eq!(disk.captures.load(Ordering::SeqCst), before);
         let record = restored_machine(&backend, handle.as_ref()).await?;
         let id = record.machine_id.clone();
