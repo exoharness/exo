@@ -892,14 +892,25 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
 fn cleanup_recognizes_an_exited_process_before_its_parent_reaps_it() -> Result<()> {
     let root = tempfile::tempdir()?;
     let pid_path = root.path().join("firecracker.pid");
+    let cgroup_events = root.path().join("cgroup.events");
     let mut child = Command::new("/bin/true").spawn()?;
     fs::write(&pid_path, child.id().to_string())?;
     let pid = Pid::from_raw(child.id().try_into()?).context("missing child PID")?;
     let descriptor = pidfd_open(pid, PidfdFlags::empty())?;
     let exited = wait_for_pidfd(&descriptor, Duration::from_secs(2))?;
-    let result =
+    fs::write(&cgroup_events, "populated 1\n")?;
+    let populated =
+        stop_machine_process_blocking("already-stopped", &pid_path, root.path(), Duration::ZERO);
+    fs::write(&cgroup_events, "populated 0\n")?;
+    let empty =
         stop_machine_process_blocking("already-stopped", &pid_path, root.path(), Duration::ZERO);
     child.wait()?;
     assert!(exited);
-    result
+    assert!(
+        populated
+            .unwrap_err()
+            .to_string()
+            .contains("populated cgroup")
+    );
+    empty
 }
