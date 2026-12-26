@@ -3267,15 +3267,12 @@ esac
     #[cfg(unix)]
     #[tokio::test]
     async fn apple_container_prepare_request_reaps_orphaned_warm_sandboxes_with_kill_delete() {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
-
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let script_path = temp_dir.path().join("container");
         let args_path = temp_dir.path().join("args");
-        fs::write(
+        crate::test_support::write_test_executable(
             &script_path,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 for arg in "$@"; do
   printf '%s\n' "$arg" >> '{}'
@@ -3298,11 +3295,6 @@ esac
             ),
         )
         .expect("write fake container script");
-        let mut permissions = fs::metadata(&script_path)
-            .expect("fake container metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).expect("chmod fake container");
 
         let backend = CliContainerSandboxBackend {
             cli: ContainerCliFlavor::AppleContainer,
@@ -3338,7 +3330,7 @@ esac
             .await
             .expect("prepare request");
 
-        let args = fs::read_to_string(&args_path).expect("read fake container args");
+        let args = std::fs::read_to_string(&args_path).expect("read fake container args");
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
             vec![

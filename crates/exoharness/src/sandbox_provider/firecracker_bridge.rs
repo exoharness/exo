@@ -398,6 +398,18 @@ pub async fn run_firecracker_bridge() -> Result<Option<i32>> {
             tracing::debug!("Firecracker bridge stream already closed during shutdown");
         }
     }
+    let backends = backends
+        .backends
+        .lock()
+        .await
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    for backend in backends {
+        if let Err(error) = backend.shutdown_external_filesystems().await {
+            tracing::warn!(%error, "shutting down Firecracker external filesystems");
+        }
+    }
     Ok(None)
 }
 

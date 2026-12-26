@@ -8,33 +8,25 @@ fn open_capture(
 }
 
 fn fixture(config: &FirecrackerConfig) -> Result<SnapshotPayload> {
-    let manifest = FilesystemManifest {
-        resource_grant: None,
-        template: false,
-        key: "a".repeat(64),
-        sandbox_id: "filesystem-test".into(),
-        base_image_sha256: "b".repeat(64),
-        layout: FilesystemLayout {
-            workdir: "/workspace".into(),
-            workspaces: vec![],
-            mounts: vec![],
-        },
-        disk_sizes: vec![4],
-        disk_captures: Vec::new(),
-        source_workspace: None,
+    // The original wire format had a size per disk and no capture kinds.
+    let payload = SnapshotPayload {
+        format: SnapshotFormat::FirecrackerFilesystemRef,
+        bytes: Bytes::from(format!(
+            r#"{{"template":false,"key":"{}","sandbox_id":"filesystem-test","base_image_sha256":"{}","layout":{{"workdir":"/workspace","workspaces":[],"mounts":[]}},"disk_sizes":[4]}}"#,
+            "a".repeat(64),
+            "b".repeat(64)
+        )),
     };
+    let manifest = FilesystemManifest::from_payload(&payload)?;
     let directory = manifest.directory(config);
     fs::create_dir_all(&directory)?;
     File::create(directory.join("lease"))?;
-    fs::write(
-        directory.join("manifest.json"),
-        serde_json::to_vec(&manifest)?,
-    )?;
+    fs::write(directory.join("manifest.json"), &payload.bytes)?;
     for name in ["base.ext4", "overlay.ext4"] {
         fs::write(directory.join(name), b"disk")?;
         fs::set_permissions(directory.join(name), Permissions::from_mode(0o444))?;
     }
-    manifest.payload()
+    Ok(payload)
 }
 
 #[test]
@@ -68,14 +60,14 @@ fn restore_reservation_reads_the_saved_grant_before_admission() -> Result<()> {
         ..Default::default()
     };
     let mut manifest = FilesystemManifest::from_payload(&fixture(&config)?)?;
-    manifest.resource_grant = SandboxResourceShape::new(2, 8192);
+    manifest.metadata.resource_grant = SandboxResourceShape::new(2, 8192);
     let backend = FirecrackerSandboxBackend {
         external_proxy: None,
         shared: super::super::tests::test_shared(config, HashMap::new())?,
         egress: Arc::new(EgressRuntime::new(None, Arc::new(PublicUpstreamResolver))),
     };
     for partial in [false, true] {
-        manifest.disk_captures[0] = if partial {
+        manifest.disks[0].capture = if partial {
             FirecrackerDiskCapture::CallerManagedFile
         } else {
             FirecrackerDiskCapture::CompleteFile
@@ -201,7 +193,7 @@ async fn filesystem_import_budget_rejection_cleans_up_and_allows_retry() -> Resu
     let payload = fixture(&source_config)?;
     let files = open_capture(&source_config, payload.clone())?;
     let mut manifest = FilesystemManifest::from_payload(&payload)?;
-    manifest.base_image_sha256 =
+    manifest.metadata.base_image_sha256 =
         crate::sandbox_provider::firecracker_image::sha256_hex_of_file(&files.base_image)?;
     let payload = manifest.payload()?;
 
@@ -253,7 +245,7 @@ async fn filesystem_import_budget_rejection_cleans_up_and_allows_retry() -> Resu
         .import_filesystem_snapshot(payload, files.base_image.clone(), files.disks.clone())
         .await?;
     let imported_manifest = FilesystemManifest::from_payload(&imported)?;
-    assert_ne!(imported_manifest.key, manifest.key);
+    assert_ne!(imported_manifest.metadata.key, manifest.metadata.key);
     assert_eq!(fs::read_dir(&captures)?.count(), 1);
     let imported_files = backend.filesystem_snapshot_files(imported.clone()).await?;
     assert_eq!(
@@ -298,10 +290,10 @@ fn malformed_references_fail_before_accessing_host_paths() -> Result<()> {
         ..Default::default()
     };
     let mut manifest = FilesystemManifest::from_payload(&fixture(&config)?)?;
-    manifest.key = "../../outside".into();
+    manifest.metadata.key = "../../outside".into();
     assert!(FilesystemManifest::from_payload(&manifest.payload()?).is_err());
-    manifest.key = "a".repeat(64);
-    manifest.disk_sizes.clear();
+    manifest.metadata.key = "a".repeat(64);
+    manifest.disks.clear();
     assert!(FilesystemManifest::from_payload(&manifest.payload()?).is_err());
     Ok(())
 }
@@ -778,16 +770,14 @@ fn collection_preserves_cataloged_captures_and_checks_manifest_paths() -> Result
     };
     let kept = fixture(&config)?;
     let mut orphan = FilesystemManifest::from_payload(&kept)?;
-    orphan.sandbox_id = "another-sandbox".into();
+    orphan.metadata.sandbox_id = "another-sandbox".into();
     let target = orphan.directory(&config);
+    let orphan = orphan.payload()?;
     fs::create_dir_all(&target)?;
-    fs::write(target.join("manifest.json"), serde_json::to_vec(&orphan)?)?;
+    fs::write(target.join("manifest.json"), &orphan.bytes)?;
     let mismatched = target.parent().unwrap().join("mismatched");
     fs::create_dir(&mismatched)?;
-    fs::write(
-        mismatched.join("manifest.json"),
-        serde_json::to_vec(&orphan)?,
-    )?;
+    fs::write(mismatched.join("manifest.json"), &orphan.bytes)?;
     assert_eq!(collect_captures(&config, vec![kept.clone()])?, 1);
     assert!(!target.exists());
     assert!(mismatched.exists());
@@ -812,7 +802,7 @@ fn filesystem_and_memory_captures_share_a_budget_without_charging_external_base_
     File::open(&cache)?.sync_all()?;
     fs::remove_file(first.join("base.ext4"))?;
     fs::hard_link(&cache, first.join("base.ext4"))?;
-    manifest.key = "d".repeat(64);
+    manifest.metadata.key = "d".repeat(64);
     let second = manifest.directory(&config);
     fs::create_dir_all(&second)?;
     fs::hard_link(&cache, second.join("base.ext4"))?;
@@ -848,10 +838,10 @@ fn partial_capture_format_and_completeness_round_trip() -> Result<()> {
     assert!(open_capture(&config, payload.clone())?.complete);
     payload.format = SnapshotFormat::FirecrackerLazyFilesystemRef;
     assert!(FilesystemManifest::from_payload(&payload).is_err());
-    manifest.disk_captures[0] = FirecrackerDiskCapture::CallerManagedFile;
+    manifest.disks[0].capture = FirecrackerDiskCapture::CallerManagedFile;
     fs::write(
         manifest.directory(&config).join("manifest.json"),
-        serde_json::to_vec(&manifest)?,
+        manifest.payload()?.bytes,
     )?;
     let mut partial = manifest.payload()?;
     assert_eq!(partial.format, SnapshotFormat::FirecrackerLazyFilesystemRef);

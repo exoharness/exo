@@ -389,16 +389,18 @@ skips base hashing when the caller has already verified the base against trusted
 metadata. The caller verifies disk data and keeps files stable during import.
 
 For on-demand storage, register block devices with `register_filesystem_disks`
-before restore. Backing files are optional. Exo checks device generations and
-backing-file identities before reuse or capture. Dropping the registration
-blocks future restores. Running VMs keep their device owners until termination.
-On controller exit, Exo stops external-disk VMs. Recover them from a filesystem
-checkpoint. External backing files stay private to the device. Changing VM
+before restore. V1 requires a device for every disk in the capture,
+including the overlay, workspace, and resource disks. The immutable base stays
+a local file. Each attached device may supply a backing file. Exo checks device
+generations and backing-file identities before reuse or capture. Dropping the
+registration blocks future restores. Running VMs keep their owners until termination.
+Call `shutdown_external_filesystems` before dropping the controller. If device
+ownership is lost, recover the VM from a filesystem checkpoint. Changing VM
 specifications requires filesystem suspend and restore.
 
 Capture flushes all attached disks, then runs hooks while the guest is paused.
-Concurrency follows the CPUs available to Exo and defaults to serial capture
-if CPU availability cannot be read. Incomplete captures use
+Capture hooks share one concurrency limit based on the CPUs available to Exo.
+The limit defaults to one if CPU availability cannot be read. Incomplete captures use
 `firecracker-lazy-filesystem-ref-v1` and require registered disks to boot.
 `FirecrackerFilesystemCapture::complete` reports whether every range was
 materialized. Sparse ranges may refer to data in the authenticated parent.
