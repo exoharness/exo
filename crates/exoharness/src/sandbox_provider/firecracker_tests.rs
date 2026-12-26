@@ -1320,6 +1320,8 @@ pub(super) fn test_shared(
         base_image_digests: StdMutex::new(HashMap::new()),
         filesystem_disks: StdMutex::new(HashMap::new()),
         active_filesystem_disks: StdMutex::new(HashMap::new()),
+        #[cfg(target_os = "linux")]
+        stop_cgroup_override: StdMutex::default(),
     }))
 }
 

@@ -882,6 +882,8 @@ struct Shared {
     base_image_digests: StdMutex<HashMap<ImageIdentity, String>>,
     filesystem_disks: StdMutex<HashMap<SandboxId, Arc<filesystem::AttachedDisks>>>,
     active_filesystem_disks: StdMutex<HashMap<String, Arc<filesystem::AttachedDisks>>>,
+    #[cfg(all(test, target_os = "linux"))]
+    stop_cgroup_override: StdMutex<Option<PathBuf>>,
 }
 
 impl Drop for Shared {
@@ -1209,6 +1211,8 @@ impl FirecrackerSandboxBackend {
                 base_image_digests: StdMutex::new(HashMap::new()),
                 filesystem_disks: StdMutex::new(HashMap::new()),
                 active_filesystem_disks: StdMutex::new(HashMap::new()),
+                #[cfg(all(test, target_os = "linux"))]
+                stop_cgroup_override: StdMutex::default(),
             }),
         })
     }
@@ -2959,6 +2963,13 @@ impl Shared {
     async fn stop_machine_process(&self, machine_id: &str) -> Result<()> {
         let pid_path = self.pid_path(machine_id);
         let cgroup = firecracker_cgroup_dir(&self.config, machine_id);
+        #[cfg(all(test, target_os = "linux"))]
+        let cgroup = self
+            .stop_cgroup_override
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or(cgroup);
         let machine_id = machine_id.to_string();
         let timeout = Duration::from_millis(self.config.timeouts.process_stop_timeout_ms);
         tokio::task::spawn_blocking(move || {
@@ -2978,7 +2989,6 @@ impl Shared {
         }
     }
 
-    #[tracing::instrument(name = "firecracker.cleanup", skip_all)]
     async fn cleanup_machine(
         self: &Arc<Self>,
         machine_id: &str,
@@ -2997,6 +3007,17 @@ impl Shared {
                 }
             }
         }
+        self.cleanup_machine_after_sync(machine_id, delete_rootfs, record)
+            .await
+    }
+
+    #[tracing::instrument(name = "firecracker.cleanup", skip_all)]
+    async fn cleanup_machine_after_sync(
+        self: &Arc<Self>,
+        machine_id: &str,
+        delete_rootfs: bool,
+        record: Option<MachineRecord>,
+    ) -> Result<()> {
         self.close_egress(machine_id);
         if !valid_machine_id(machine_id) {
             bail!("invalid Firecracker machine id: {machine_id}");
@@ -5791,32 +5812,22 @@ fn with_paused_snapshot_source<T>(
     config: &FirecrackerConfig,
     root: &Path,
     machine_id: &str,
-    suspend: bool,
+    leave_paused: bool,
     capture: impl FnOnce() -> crate::SandboxResult<T>,
 ) -> crate::SandboxResult<T> {
     let api = root.join("run/firecracker.socket");
     let pid = root.join("firecracker.pid");
-    let running = observe_machine_process(&pid)?.unwrap_or(false);
-    #[cfg(target_os = "linux")]
-    if !running {
+    let process = observe_machine_process(&pid)?;
+    if process == Some(false) {
         ensure_firecracker_cgroup_empty(&firecracker_cgroup_dir(config, machine_id))?;
     }
+    let running = process == Some(true);
     if running {
         firecracker_api_patch(&api, "/vm", &FirecrackerVmState { state: "Paused" })
             .context("pausing Firecracker snapshot source")?;
     }
-    let result = capture().and_then(|value| {
-        if running && suspend {
-            stop_machine_process_blocking(
-                machine_id,
-                &pid,
-                &firecracker_cgroup_dir(config, machine_id),
-                Duration::from_millis(config.timeouts.process_stop_timeout_ms),
-            )?;
-        }
-        Ok(value)
-    });
-    if running && (!suspend || result.is_err()) {
+    let result = capture();
+    if running && (!leave_paused || result.is_err()) {
         match (
             result,
             firecracker_api_patch(&api, "/vm", &FirecrackerVmState { state: "Resumed" }),
@@ -6272,7 +6283,6 @@ fn stop_machine_process_blocking(
     bail!("Firecracker process {pid} remained after SIGKILL")
 }
 
-#[cfg(target_os = "linux")]
 fn ensure_firecracker_cgroup_empty(cgroup: &Path) -> Result<()> {
     match fs::read_to_string(cgroup.join("cgroup.events")) {
         Ok(events) => ensure!(

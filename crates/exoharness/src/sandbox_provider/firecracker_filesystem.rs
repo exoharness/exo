@@ -549,9 +549,14 @@ impl FilesystemManifest {
     }
 
     fn payload(&self) -> Result<SnapshotPayload> {
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(
+            bytes.len() <= capture_store::MAX_MANIFEST_BYTES,
+            "capture manifest exceeds its limit"
+        );
         Ok(SnapshotPayload {
             format: self.format(),
-            bytes: Bytes::from(serde_json::to_vec(self)?),
+            bytes: Bytes::from(bytes),
         })
     }
 
@@ -674,11 +679,9 @@ fn publish_capture(
     config: &FirecrackerConfig,
     temporary: &Path,
     manifest: &FilesystemManifest,
+    manifest_bytes: &[u8],
 ) -> crate::SandboxResult<()> {
-    fs::write(
-        temporary.join("manifest.json"),
-        serde_json::to_vec(manifest)?,
-    )?;
+    fs::write(temporary.join("manifest.json"), manifest_bytes)?;
     let mut names: Vec<_> = manifest
         .layout
         .disk_names()
@@ -703,7 +706,7 @@ fn capture_disks(
     mut manifest: FilesystemManifest,
     suspend: bool,
     attached: Option<&AttachedDisks>,
-) -> crate::SandboxResult<SnapshotPayload> {
+) -> crate::SandboxResult<(SnapshotPayload, SnapshotLease)> {
     let (temporary, staging_lease) = manifest.staging_directory(config)?;
     let root = jail_root(config, &source.machine_id);
     fs::hard_link(root.join("rootfs.ext4"), temporary.path().join("base.ext4"))?;
@@ -731,33 +734,36 @@ fn capture_disks(
         }
         let payload = manifest.payload()?;
         if suspend {
-            publish_capture(config, temporary.path(), &manifest)?;
+            publish_capture(config, temporary.path(), &manifest, &payload.bytes)?;
         }
         Ok(payload)
     })
     .and_then(|payload| {
         if !suspend {
-            publish_capture(config, temporary.path(), &manifest)?;
+            publish_capture(config, temporary.path(), &manifest, &payload.bytes)?;
         }
         Ok(payload)
     });
-    captured.map_err(|mut error| {
-        if attempted && let Some(attached) = attached {
-            for disk in &attached.disks {
-                if let Err(abort) = disk.owner.abort_capture(&manifest.key) {
-                    error = error.context(format!(
-                        "aborting filesystem capture {} for {}: {abort:#}",
-                        manifest.key, disk.name
-                    ));
+    match captured {
+        Ok(payload) => Ok((payload, staging_lease)),
+        Err(mut error) => {
+            if attempted && let Some(attached) = attached {
+                for disk in &attached.disks {
+                    if let Err(abort) = disk.owner.abort_capture(&manifest.key) {
+                        error = error.context(format!(
+                            "aborting filesystem capture {} for {}: {abort:#}",
+                            manifest.key, disk.name
+                        ));
+                    }
                 }
             }
+            drop(staging_lease);
+            if let Err(cleanup) = capture_store::delete(&manifest.directory(config)) {
+                error = error.context(format!("deleting failed filesystem capture: {cleanup:#}"));
+            }
+            Err(error)
         }
-        drop(staging_lease);
-        if let Err(cleanup) = capture_store::delete(&manifest.directory(config)) {
-            error = error.context(format!("deleting failed filesystem capture: {cleanup:#}"));
-        }
-        error
-    })
+    }
 }
 
 pub(super) fn delete_capture(config: &FirecrackerConfig, payload: SnapshotPayload) -> Result<()> {
@@ -1029,7 +1035,7 @@ impl FirecrackerSandboxBackend {
             }
             let manifest = manifest.validate()?;
             let payload = manifest.payload()?;
-            publish_capture(&config, temporary.path(), &manifest)?;
+            publish_capture(&config, temporary.path(), &manifest, &payload.bytes)?;
             Ok::<_, crate::SandboxError>(payload)
         })
         .await
@@ -1309,7 +1315,10 @@ pub(super) async fn snapshot_filesystem(
             return Err(anyhow::anyhow!("filesystem capture specification changed").into());
         }
         if template && source.external_disks {
-            return Err(anyhow::anyhow!("external filesystem disks cannot be captured as a template").into());
+            return Err(anyhow::anyhow!(
+                "external filesystem disks cannot be captured as a template"
+            )
+            .into());
         }
         let attached = shared.attached_disks(&source).await?;
         let layout = FilesystemLayout::from_spec(&request.spec);
@@ -1331,7 +1340,7 @@ pub(super) async fn snapshot_filesystem(
         }
         let capture_shared = Arc::clone(&shared);
         let source_for_capture = source.clone();
-        let payload = tokio::task::spawn_blocking(move || {
+        let (payload, _capture_lease) = tokio::task::spawn_blocking(move || {
             let manifest = FilesystemManifest {
                 resource_grant: source_for_capture.live_resource_grant()?,
                 template,
@@ -1357,19 +1366,25 @@ pub(super) async fn snapshot_filesystem(
         .await
         .map_err(anyhow::Error::from)??;
         if suspend {
+            let machine_id = source.machine_id.clone();
             shared
                 .warm_machines
                 .lock()
                 .await
-                .retain(|_, entry| entry.machine_id != source.machine_id);
-            if let Err(error) = shared.cleanup_machine(&source.machine_id, true).await {
-                tracing::warn!(machine_id = %source.machine_id, %error, "cleanup after filesystem suspension failed");
+                .retain(|_, entry| entry.machine_id != machine_id);
+            // The capture is published and the source is paused. Cleanup can
+            // be retried independently if exit cannot be confirmed.
+            if let Err(error) = shared
+                .cleanup_machine_after_sync(&machine_id, true, Some(source))
+                .await
+            {
+                tracing::warn!(%machine_id, %error, "cleanup after filesystem suspension failed");
             }
         }
         Ok(payload)
     })
     .await
-        .map_err(anyhow::Error::from)?
+    .map_err(anyhow::Error::from)?
 }
 
 pub(super) fn shared_base_image_inodes(config: &FirecrackerConfig) -> Result<HashSet<(u64, u64)>> {
