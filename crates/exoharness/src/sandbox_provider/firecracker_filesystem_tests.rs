@@ -1,8 +1,14 @@
 use super::*;
 
+fn open_capture(
+    config: &FirecrackerConfig,
+    payload: SnapshotPayload,
+) -> Result<FirecrackerFilesystemCapture> {
+    open_capture_manifest(config, &FilesystemManifest::from_payload(&payload)?)?.into_files()
+}
+
 fn fixture(config: &FirecrackerConfig) -> Result<SnapshotPayload> {
     let manifest = FilesystemManifest {
-        partial: false,
         resource_grant: None,
         template: false,
         key: "a".repeat(64),
@@ -69,7 +75,11 @@ fn restore_reservation_reads_the_saved_grant_before_admission() -> Result<()> {
         egress: Arc::new(EgressRuntime::new(None, Arc::new(PublicUpstreamResolver))),
     };
     for partial in [false, true] {
-        manifest.partial = partial;
+        manifest.disk_captures[0] = if partial {
+            FirecrackerDiskCapture::CallerManagedFile
+        } else {
+            FirecrackerDiskCapture::CompleteFile
+        };
         let payload = manifest.payload()?;
         for (request, expected) in [
             ((1, 512), (2, 10240)),
@@ -168,7 +178,13 @@ fn imported_base_cache_hit_does_not_read_the_supplied_image() -> Result<()> {
     let cached = cache_base_image(&config, &source, &digest)?;
     fs::remove_file(&source)?;
     let imported = root.path().join("imported.ext4");
-    prepare_imported_base(&config, &source, &digest, &imported, ImportMode::Verify)?;
+    prepare_imported_base(
+        &config,
+        &source,
+        &digest,
+        &imported,
+        FirecrackerFilesystemBaseVerification::Verify,
+    )?;
     assert_eq!(fs::metadata(&cached)?.ino(), fs::metadata(&imported)?.ino());
     Ok(())
 }
@@ -377,7 +393,7 @@ pub(in super::super) async fn shell(
 }
 
 #[cfg(target_os = "linux")]
-fn native_config(state_root: PathBuf, image: &str) -> FirecrackerConfig {
+pub(super) fn native_config(state_root: PathBuf, image: &str) -> FirecrackerConfig {
     let mut config = FirecrackerConfig {
         state_root,
         allowed_local_images: vec![PathBuf::from(image)],
@@ -832,7 +848,7 @@ fn partial_capture_format_and_completeness_round_trip() -> Result<()> {
     assert!(open_capture(&config, payload.clone())?.complete);
     payload.format = SnapshotFormat::FirecrackerLazyFilesystemRef;
     assert!(FilesystemManifest::from_payload(&payload).is_err());
-    manifest.partial = true;
+    manifest.disk_captures[0] = FirecrackerDiskCapture::CallerManagedFile;
     fs::write(
         manifest.directory(&config).join("manifest.json"),
         serde_json::to_vec(&manifest)?,

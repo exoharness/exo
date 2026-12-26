@@ -74,9 +74,10 @@ mod balloon;
 #[path = "firecracker_filesystem.rs"]
 mod filesystem;
 pub use filesystem::{
-    FirecrackerDiskCapture, FirecrackerFilesystemCapture, FirecrackerFilesystemDisk,
-    FirecrackerFilesystemDisks, FirecrackerFilesystemSnapshot, FirecrackerFilesystemSnapshotDisk,
-    FirecrackerProviderSnapshot, FirecrackerSnapshotDurability,
+    FirecrackerDiskCapture, FirecrackerFilesystemBaseVerification, FirecrackerFilesystemCapture,
+    FirecrackerFilesystemDisk, FirecrackerFilesystemDisks, FirecrackerFilesystemImportDisk,
+    FirecrackerFilesystemSnapshot, FirecrackerFilesystemSnapshotDisk, FirecrackerProviderSnapshot,
+    FirecrackerSnapshotDurability,
 };
 
 type GuestRequest = ProtocolGuestRequest<process_bridge::Request>;
@@ -896,6 +897,7 @@ impl Drop for Shared {
             if let Err(error) = stop_machine_process_blocking(
                 &machine_id,
                 &jail_root(&self.config, &machine_id).join("firecracker.pid"),
+                &firecracker_cgroup_dir(&self.config, &machine_id),
                 Duration::from_millis(self.config.timeouts.process_stop_timeout_ms),
             ) {
                 tracing::error!(%machine_id, %error, "could not stop external-disk VM; retaining its device owners");
@@ -2957,10 +2959,11 @@ impl Shared {
     #[tracing::instrument(name = "firecracker.stop_process", skip_all)]
     async fn stop_machine_process(&self, machine_id: &str) -> Result<()> {
         let pid_path = self.pid_path(machine_id);
+        let cgroup = firecracker_cgroup_dir(&self.config, machine_id);
         let machine_id = machine_id.to_string();
         let timeout = Duration::from_millis(self.config.timeouts.process_stop_timeout_ms);
         tokio::task::spawn_blocking(move || {
-            stop_machine_process_blocking(&machine_id, &pid_path, timeout)
+            stop_machine_process_blocking(&machine_id, &pid_path, &cgroup, timeout)
         })
         .await
         .context("joining Firecracker stop task")?
@@ -4797,12 +4800,7 @@ fn prepare_and_launch_blocking(
     replace_hard_link(&config.initramfs, &initramfs)?;
     let host_uid = jailer_uid(config, record)?;
     prepare_api_run_dir(&root, host_uid)?;
-    if record.external_disks {
-        ensure!(
-            pre_staged,
-            "external Firecracker disks must be staged before launch"
-        );
-    } else {
+    if !record.external_disks {
         prepare_local_drives(config, request, record, &root, host_uid, pre_staged)?;
     }
     let vm_config = firecracker_vm_configuration(config, request, record)?;
@@ -5093,6 +5091,11 @@ fn firecracker_vm_configuration(
         boot_args.push_str(" exo_workspace=");
         boot_args.push_str(&request.spec.durable_file_systems[0].mount_path);
     }
+    let extension = if record.external_disks {
+        "block"
+    } else {
+        "ext4"
+    };
     let mut drives = vec![
         FirecrackerDrive {
             drive_id: "rootfs".into(),
@@ -5104,7 +5107,7 @@ fn firecracker_vm_configuration(
         },
         FirecrackerDrive {
             drive_id: "overlay".into(),
-            path_on_host: "/overlay.ext4".into(),
+            path_on_host: format!("/overlay.{extension}"),
             is_root_device: false,
             is_read_only: false,
             cache_type: "Writeback",
@@ -5118,7 +5121,7 @@ fn firecracker_vm_configuration(
         // https://github.com/firecracker-microvm/firecracker/blob/main/docs/api_requests/block-caching.md#writeback-mode
         drives.push(FirecrackerDrive {
             drive_id: "workspace".into(),
-            path_on_host: "/workspace.ext4".into(),
+            path_on_host: format!("/workspace.{extension}"),
             is_root_device: false,
             is_read_only: false,
             cache_type: "Writeback",
@@ -5135,7 +5138,7 @@ fn firecracker_vm_configuration(
         });
         drives.push(FirecrackerDrive {
             drive_id: format!("resource_{index}"),
-            path_on_host: format!("/resource-{index}.ext4"),
+            path_on_host: format!("/resource-{index}.{extension}"),
             is_root_device: false,
             is_read_only: read_only,
             cache_type: "Writeback",
@@ -5156,13 +5159,6 @@ fn firecracker_vm_configuration(
             cache_type: "Writeback",
             io_engine: "Sync",
         });
-    }
-    if record.external_disks {
-        for drive in drives.iter_mut().skip(1) {
-            let path =
-                Path::new(drive.path_on_host.trim_start_matches('/')).with_extension("block");
-            drive.path_on_host = format!("/{}", path.display());
-        }
     }
     if !resource_mounts.is_empty() {
         boot_args.push_str(" exo_resource_mounts=");
@@ -5801,7 +5797,11 @@ fn with_paused_snapshot_source<T>(
 ) -> crate::SandboxResult<T> {
     let api = root.join("run/firecracker.socket");
     let pid = root.join("firecracker.pid");
-    let running = process_running(&pid);
+    let running = observe_machine_process(&pid)?.unwrap_or(false);
+    #[cfg(target_os = "linux")]
+    if !running {
+        ensure_firecracker_cgroup_empty(&firecracker_cgroup_dir(config, machine_id))?;
+    }
     if running {
         firecracker_api_patch(&api, "/vm", &FirecrackerVmState { state: "Paused" })
             .context("pausing Firecracker snapshot source")?;
@@ -5811,6 +5811,7 @@ fn with_paused_snapshot_source<T>(
             stop_machine_process_blocking(
                 machine_id,
                 &pid,
+                &firecracker_cgroup_dir(config, machine_id),
                 Duration::from_millis(config.timeouts.process_stop_timeout_ms),
             )?;
         }
@@ -6216,10 +6217,15 @@ fn observe_machine_process(_pid_path: &Path) -> Result<Option<bool>> {
 fn stop_machine_process_blocking(
     machine_id: &str,
     pid_path: &Path,
+    cgroup: &Path,
     timeout: Duration,
 ) -> Result<()> {
-    let Ok(pid) = fs::read_to_string(pid_path) else {
-        return Ok(());
+    let pid = match fs::read_to_string(pid_path) {
+        Ok(pid) => pid,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ensure_firecracker_cgroup_empty(cgroup);
+        }
+        Err(error) => return Err(error).context("reading Firecracker pid"),
     };
     let pid = pid
         .trim()
@@ -6231,12 +6237,12 @@ fn stop_machine_process_blocking(
         .context("invalid Firecracker pid")?;
     let pidfd = match pidfd_open(rustix_pid, PidfdFlags::empty()) {
         Ok(pidfd) => pidfd,
-        Err(rustix::io::Errno::SRCH) => return Ok(()),
+        Err(rustix::io::Errno::SRCH) => return ensure_firecracker_cgroup_empty(cgroup),
         Err(error) => return Err(error).context("opening Firecracker pidfd"),
     };
     let proc_dir = PathBuf::from(format!("/proc/{pid}"));
     if wait_for_pidfd(&pidfd, Duration::ZERO)? {
-        return Ok(());
+        return ensure_firecracker_cgroup_empty(cgroup);
     }
     let cmdline = fs::read(proc_dir.join("cmdline"))?;
     let arguments = cmdline
@@ -6253,21 +6259,32 @@ fn stop_machine_process_blocking(
         || arguments
             .windows(2)
             .any(|arguments| arguments[0] == "--id" && arguments[1] == machine_id);
-    let cgroup = fs::read_to_string(proc_dir.join("cgroup"))?;
-    let in_machine_cgroup = cgroup.lines().any(|line| {
+    let process_cgroups = fs::read_to_string(proc_dir.join("cgroup"))?;
+    let in_machine_cgroup = process_cgroups.lines().any(|line| {
         line.rsplit_once(':')
             .is_some_and(|(_, path)| path.split('/').any(|component| component == machine_id))
     });
     if !is_firecracker || !has_machine_id || !in_machine_cgroup {
         bail!("refusing to stop pid {pid}: it does not match Firecracker machine {machine_id}");
     }
-    if !signal_pidfd(&pidfd, Signal::KILL)? {
-        return Ok(());
-    }
-    if wait_for_pidfd(&pidfd, timeout)? {
-        return Ok(());
+    if !signal_pidfd(&pidfd, Signal::KILL)? || wait_for_pidfd(&pidfd, timeout)? {
+        return ensure_firecracker_cgroup_empty(cgroup);
     }
     bail!("Firecracker process {pid} remained after SIGKILL")
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_firecracker_cgroup_empty(cgroup: &Path) -> Result<()> {
+    match fs::read_to_string(cgroup.join("cgroup.events")) {
+        Ok(events) => ensure!(
+            events.lines().any(|line| line == "populated 0"),
+            "cannot establish Firecracker exit: populated cgroup {}",
+            cgroup.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !cgroup.try_exists()? => {}
+        Err(error) => return Err(error).context("checking Firecracker cgroup"),
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -6290,6 +6307,7 @@ fn wait_for_pidfd(pidfd: &std::os::fd::OwnedFd, timeout: Duration) -> Result<boo
 fn stop_machine_process_blocking(
     _machine_id: &str,
     _pid_path: &Path,
+    _cgroup: &Path,
     _timeout: Duration,
 ) -> Result<()> {
     bail!("Firecracker sandbox execution is only supported on Linux")

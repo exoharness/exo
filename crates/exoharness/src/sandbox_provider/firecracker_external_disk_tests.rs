@@ -1,4 +1,5 @@
 use super::super::tests::{native_request, shell};
+use super::tests::native_config;
 use super::*;
 use crate::SnapshotKind;
 use std::os::unix::fs::FileTypeExt;
@@ -57,6 +58,8 @@ struct SnapshotOnlyDisk {
     source: Option<FirecrackerProviderSnapshot>,
     capacity: u64,
     detaches: AtomicUsize,
+    fail: AtomicBool,
+    attempts: StdMutex<Vec<String>>,
 }
 
 impl SnapshotOnlyDisk {
@@ -79,6 +82,8 @@ impl SnapshotOnlyDisk {
             source,
             capacity,
             detaches: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+            attempts: StdMutex::new(Vec::new()),
         });
         std::os::unix::fs::symlink(&disk.device, &disk.alias)?;
         Ok(disk)
@@ -98,11 +103,17 @@ impl FirecrackerFilesystemDisk for SnapshotOnlyDisk {
         self.source.as_ref()
     }
 
-    fn capture(&self, _destination: &Path) -> Result<FirecrackerDiskCapture> {
-        let id = new_capture_key();
-        let snapshot = self.store.join(&id);
+    fn capture(&self, attempt_id: &str, _destination: &Path) -> Result<FirecrackerDiskCapture> {
+        self.attempts.lock().unwrap().push(attempt_id.to_owned());
+        let id = format!("{attempt_id}/{}", new_capture_key());
+        let snapshot = self.store.join("captures").join(&id);
+        fs::create_dir_all(snapshot.parent().context("provider attempt directory")?)?;
         copy_sparse_reflink(&self.image, &snapshot)?;
         fs::set_permissions(&snapshot, Permissions::from_mode(0o444))?;
+        ensure!(
+            !self.fail.swap(false, Ordering::SeqCst),
+            "injected provider capture failure"
+        );
         Ok(FirecrackerDiskCapture::ProviderSnapshot {
             reference: FirecrackerProviderSnapshot {
                 provider: "test".into(),
@@ -110,6 +121,10 @@ impl FirecrackerFilesystemDisk for SnapshotOnlyDisk {
                 durability: FirecrackerSnapshotDurability::CrossWorker,
             },
         })
+    }
+
+    fn abort_capture(&self, attempt_id: &str) -> Result<()> {
+        remove_directory_if_present(&self.store.join("captures").join(attempt_id))
     }
 
     fn detach(&self) {
@@ -137,7 +152,7 @@ impl FirecrackerFilesystemDisk for LoopDisk {
     fn capacity_bytes(&self) -> u64 {
         self.capacity
     }
-    fn capture(&self, destination: &Path) -> Result<FirecrackerDiskCapture> {
+    fn capture(&self, _attempt_id: &str, destination: &Path) -> Result<FirecrackerDiskCapture> {
         self.captures.fetch_add(1, Ordering::SeqCst);
         ensure!(
             !self.fail.swap(false, Ordering::SeqCst),
@@ -160,6 +175,10 @@ impl FirecrackerFilesystemDisk for LoopDisk {
             }
         })
     }
+
+    fn abort_capture(&self, _attempt_id: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl Drop for LoopDisk {
@@ -179,13 +198,7 @@ impl Drop for LoopDisk {
 }
 
 fn config(root: &Path, image: &str) -> FirecrackerConfig {
-    FirecrackerConfig {
-        state_root: root.join("s"),
-        allowed_local_images: vec![image.into()],
-        image_size_gib: 1,
-        workspace_size_gib: 1,
-        ..Default::default()
-    }
+    native_config(root.join("s"), image)
 }
 
 async fn register_loop_disks(
@@ -196,10 +209,16 @@ async fn register_loop_disks(
     disks: &[Arc<LoopDisk>],
 ) -> Result<(SnapshotPayload, FirecrackerFilesystemDisks)> {
     let partial = backend
-        .import_lazy_filesystem_snapshot(
+        .import_filesystem_snapshot_disks(
             snapshot,
             base_image,
-            disks.iter().map(|disk| disk.backing.clone()).collect(),
+            disks
+                .iter()
+                .map(|disk| {
+                    FirecrackerFilesystemImportDisk::CallerManagedFile(disk.backing.clone())
+                })
+                .collect(),
+            FirecrackerFilesystemBaseVerification::Verify,
         )
         .await?;
     let owners = disks
@@ -230,14 +249,14 @@ async fn restored_machine(
 async fn native_provider_snapshot_restores_without_backing_files() -> Result<()> {
     let temp = tempfile::Builder::new().prefix("p").tempdir()?;
     let image = std::env::var("FIRECRACKER_IMAGE")?;
-    let source_config = config(&temp.path().join("a"), &image);
+    let mut source_config = config(&temp.path().join("a"), &image);
+    source_config.snapshot_budget_bytes = 2 * 1024 * 1024 * 1024;
     let destination_config = config(&temp.path().join("b"), &image);
     let store = temp.path().join("provider");
     fs::create_dir(&store)?;
     let source = FirecrackerSandboxBackend::new(source_config.clone()).await?;
     let destination = FirecrackerSandboxBackend::new(destination_config.clone()).await?;
-    let mut request = native_request(&source_config, "provider", &image)?;
-    request.spec.mounts.clear();
+    let request = native_request(&source_config, "provider", &image)?;
     let owners = |disks: &[Arc<SnapshotOnlyDisk>]| {
         disks
             .iter()
@@ -273,7 +292,76 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
             "printf overlay > /tmp/overlay-proof; printf workspace > /workspace/proof",
         )
         .await?;
-        let snapshot = source
+        let previous = running.snapshot(SnapshotKind::Filesystem).await?;
+        let storage = source.filesystem_snapshot(previous.clone()).await?;
+        let references = storage
+            .disks
+            .iter()
+            .map(|disk| match &disk.capture {
+                FirecrackerDiskCapture::ProviderSnapshot { reference } => {
+                    assert!(disk.file.is_none());
+                    Ok(reference.clone())
+                }
+                _ => bail!("provider capture produced a file"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let snapshot_path =
+            |reference: &FirecrackerProviderSnapshot| store.join("captures").join(&reference.id);
+        let mut last_attempt = FilesystemManifest::from_payload(&previous)?.key;
+        for budget_failure in [false, true] {
+            let filler = if budget_failure {
+                let filler = tempfile::NamedTempFile::new_in(
+                    source_config.state_root.join("filesystem-snapshots"),
+                )?;
+                run_checked("fallocate", &["-l", "2G", &filler.path().to_string_lossy()])?;
+                Some(filler)
+            } else {
+                old.last()
+                    .context("resource disk is missing")?
+                    .fail
+                    .store(true, Ordering::SeqCst);
+                None
+            };
+            let failure = source
+                .suspend(request.clone(), SnapshotKind::Filesystem)
+                .await
+                .err()
+                .context("failed snapshot was accepted")?;
+            drop(filler);
+            if budget_failure {
+                assert!(matches!(
+                    failure.failure(),
+                    Some(crate::SandboxFailure::SnapshotBudgetExhausted { .. })
+                ));
+            } else {
+                assert!(
+                    failure
+                        .to_string()
+                        .contains("injected provider capture failure")
+                );
+            }
+            let attempt = old[0]
+                .attempts
+                .lock()
+                .unwrap()
+                .last()
+                .context("missing attempt")?
+                .clone();
+            assert_ne!(attempt, last_attempt);
+            assert!(
+                old.iter()
+                    .all(|disk| disk.attempts.lock().unwrap().last() == Some(&attempt))
+            );
+            assert!(!store.join("captures").join(&attempt).exists());
+            assert!(
+                references
+                    .iter()
+                    .all(|reference| snapshot_path(reference).is_file())
+            );
+            assert_eq!(shell(&running, "cat /workspace/proof").await?, "workspace");
+            last_attempt = attempt;
+        }
+        source
             .suspend(request.clone(), SnapshotKind::Filesystem)
             .await?;
         drop(running);
@@ -282,22 +370,7 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
                 .all(|disk| disk.detaches.load(Ordering::SeqCst) == 1)
         );
 
-        let storage = source.filesystem_snapshot_storage(snapshot.clone()).await?;
-        assert!(storage.disks.iter().all(|disk| disk.file.is_none()));
-        let descriptions = FirecrackerSandboxBackend::filesystem_snapshot_disk_captures(&snapshot)?;
-        let references = descriptions
-            .into_iter()
-            .map(|capture| match capture {
-                FirecrackerDiskCapture::ProviderSnapshot { reference } => Ok(reference),
-                _ => bail!("provider capture produced a file"),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        assert!(
-            references
-                .iter()
-                .all(|reference| store.join(&reference.id).is_file())
-        );
-        let mut worker_local = FilesystemManifest::from_payload(&snapshot)?;
+        let mut worker_local = FilesystemManifest::from_payload(&previous)?;
         if let FirecrackerDiskCapture::ProviderSnapshot { reference } =
             &mut worker_local.disk_captures[0]
         {
@@ -305,10 +378,14 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
         }
         assert!(
             destination
-                .import_external_filesystem_snapshot(
+                .import_filesystem_snapshot_disks(
                     worker_local.payload()?,
                     storage.base_image.clone(),
-                    vec![None; references.len()],
+                    references
+                        .iter()
+                        .map(|_| FirecrackerFilesystemImportDisk::Captured(None))
+                        .collect(),
+                    FirecrackerFilesystemBaseVerification::Verify,
                 )
                 .await
                 .err()
@@ -317,10 +394,14 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
                 .contains("worker-local")
         );
         let imported = destination
-            .import_external_filesystem_snapshot(
-                snapshot,
+            .import_filesystem_snapshot_disks(
+                previous,
                 storage.base_image.clone(),
-                vec![None; references.len()],
+                references
+                    .iter()
+                    .map(|_| FirecrackerFilesystemImportDisk::Captured(None))
+                    .collect(),
+                FirecrackerFilesystemBaseVerification::Verify,
             )
             .await?;
         let resolve = || {
@@ -328,7 +409,7 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
                 .iter()
                 .map(|reference| {
                     SnapshotOnlyDisk::new(
-                        &store.join(&reference.id),
+                        &snapshot_path(reference),
                         &store,
                         Some(reference.clone()),
                     )
@@ -360,6 +441,28 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
             shell(&restored, "cat /tmp/overlay-proof /workspace/proof").await?,
             "overlayworkspace"
         );
+        let pid = destination.shared.pid_path(&record.machine_id);
+        let saved_pid = pid.with_extension("saved");
+        fs::rename(&pid, &saved_pid)?;
+        fs::create_dir(&pid)?;
+        let cleanup = destination
+            .shared
+            .cleanup_machine(&record.machine_id, true)
+            .await;
+        fs::remove_dir(&pid)?;
+        fs::rename(saved_pid, &pid)?;
+        assert!(
+            cleanup
+                .err()
+                .context("cleanup accepted unreadable PID")?
+                .to_string()
+                .contains("reading Firecracker pid")
+        );
+        assert!(
+            new.iter()
+                .all(|disk| disk.detaches.load(Ordering::SeqCst) == 0)
+        );
+        assert_eq!(shell(&restored, "cat /workspace/proof").await?, "workspace");
         restored.stop().await?;
         assert!(
             new.iter()
@@ -390,7 +493,7 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
         assert!(
             references
                 .iter()
-                .all(|reference| store.join(&reference.id).is_file())
+                .all(|reference| snapshot_path(reference).is_file())
         );
         Ok(())
     }
@@ -424,11 +527,13 @@ fn external_capture_and_detach_flush_buffered_host_writes() -> Result<()> {
         )?],
     };
     device.write_all_at(b"last write", 4096)?;
-    let destination = root.path().join("captured");
+    let captured = root.path().join("captured");
+    fs::create_dir(&captured)?;
     assert_eq!(
-        attached.disks[0].capture(&destination)?,
-        FirecrackerDiskCapture::CompleteFile
+        attached.capture("attempt", &captured)?,
+        vec![FirecrackerDiskCapture::CompleteFile],
     );
+    let destination = captured.join("overlay.ext4");
     let mut bytes = [0; 10];
     File::open(destination)?.read_exact_at(&mut bytes, 4096)?;
     assert_eq!(&bytes, b"last write");
@@ -512,7 +617,7 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
         wrong.base_image_sha256 = "0".repeat(64);
         for lazy in [true, false] {
             let result = if lazy {
-                backend.import_lazy_filesystem_snapshot(wrong.payload()?, files.base_image.clone(), files.disks.clone()).await
+                backend.import_filesystem_snapshot_disks(wrong.payload()?, files.base_image.clone(), files.disks.iter().cloned().map(FirecrackerFilesystemImportDisk::CallerManagedFile).collect(), FirecrackerFilesystemBaseVerification::Verify).await
             } else {
                 backend.import_filesystem_snapshot(wrong.payload()?, files.base_image.clone(), files.disks.clone()).await
             };
@@ -621,6 +726,14 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
         let handle = backend
             .acquire_from_snapshot(request.clone(), partial)
             .await?;
+        let before = disk.captures.load(Ordering::SeqCst);
+        let template = handle
+            .snapshot_template(SnapshotKind::Filesystem)
+            .await
+            .err()
+            .context("external disk allowed a template")?;
+        assert!(template.to_string().contains("external disks"));
+        assert_eq!(disk.captures.load(Ordering::SeqCst), before);
         let record = restored_machine(&backend, handle.as_ref()).await?;
         let id = record.machine_id.clone();
         let mut resolved = request.clone();
@@ -784,7 +897,8 @@ fn cleanup_recognizes_an_exited_process_before_its_parent_reaps_it() -> Result<(
     let pid = Pid::from_raw(child.id().try_into()?).context("missing child PID")?;
     let descriptor = pidfd_open(pid, PidfdFlags::empty())?;
     let exited = wait_for_pidfd(&descriptor, Duration::from_secs(2))?;
-    let result = stop_machine_process_blocking("already-stopped", &pid_path, Duration::ZERO);
+    let result =
+        stop_machine_process_blocking("already-stopped", &pid_path, root.path(), Duration::ZERO);
     child.wait()?;
     assert!(exited);
     result

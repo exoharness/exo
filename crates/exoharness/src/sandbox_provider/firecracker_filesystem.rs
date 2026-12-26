@@ -2,6 +2,7 @@ use super::*;
 use futures::{StreamExt, TryStreamExt};
 
 const MAX_CAPTURE_MOUNTS: usize = 20;
+const CAPTURE_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +23,8 @@ pub struct FirecrackerProviderSnapshot {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FirecrackerDiskCapture {
     CompleteFile,
+    /// The caller tracks the parent and missing ranges in its own checkpoint metadata.
+    CallerManagedFile,
     PartialFile {
         dependencies: Vec<FirecrackerProviderSnapshot>,
     },
@@ -37,7 +40,7 @@ impl FirecrackerDiskCapture {
 
     fn references(&self) -> &[FirecrackerProviderSnapshot] {
         match self {
-            Self::CompleteFile => &[],
+            Self::CompleteFile | Self::CallerManagedFile => &[],
             Self::PartialFile { dependencies } => dependencies,
             Self::ProviderSnapshot { reference } => std::slice::from_ref(reference),
         }
@@ -71,9 +74,14 @@ pub trait FirecrackerFilesystemDisk: Send + Sync {
     fn restored_from(&self) -> Option<&FirecrackerProviderSnapshot> {
         None
     }
-    /// Capture while the guest is paused and the block device has been flushed.
-    /// File captures write to `destination`. Provider captures return a reference.
-    fn capture(&self, destination: &Path) -> Result<FirecrackerDiskCapture>;
+    /// Capture a flushed disk while the whole disk set is quiesced. Exo may
+    /// capture several disks concurrently with the same attempt ID. File
+    /// captures write to `destination`. Cross-worker references must be durable
+    /// when returned.
+    fn capture(&self, attempt_id: &str, destination: &Path) -> Result<FirecrackerDiskCapture>;
+    /// Discard provider state created for this attempt, including unpublished
+    /// snapshots. This is idempotent and must leave earlier captures usable.
+    fn abort_capture(&self, attempt_id: &str) -> Result<()>;
     /// Release this attachment after Firecracker exits and Exo closes its device.
     /// Previously captured snapshots must remain usable.
     fn detach(&self) {}
@@ -96,6 +104,35 @@ impl AttachedDisks {
         for disk in &self.disks {
             disk.detach(true);
         }
+    }
+
+    fn capture(&self, attempt_id: &str, directory: &Path) -> Result<Vec<FirecrackerDiskCapture>> {
+        for disk in &self.disks {
+            disk.flush()?;
+        }
+        let mut captures = Vec::with_capacity(self.disks.len());
+        for batch in self.disks.chunks(CAPTURE_CONCURRENCY) {
+            let results = std::thread::scope(|scope| {
+                let tasks: Vec<_> = batch
+                    .iter()
+                    .map(|disk| {
+                        let destination = directory.join(&disk.name);
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || disk.capture(attempt_id, &destination))
+                    })
+                    .collect();
+                tasks
+                    .into_iter()
+                    .map(|task| {
+                        task?
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("disk capture panicked"))?
+                    })
+                    .collect::<Vec<_>>()
+            });
+            captures.extend(results.into_iter().collect::<Result<Vec<_>>>()?);
+        }
+        Ok(captures)
     }
 }
 
@@ -193,14 +230,18 @@ impl AttachedDisk {
         Ok(())
     }
 
-    fn capture(&self, destination: &Path) -> Result<FirecrackerDiskCapture> {
-        let device = self.device.lock().expect("external disk poisoned");
-        device
+    fn flush(&self) -> Result<()> {
+        self.device
+            .lock()
+            .expect("external disk poisoned")
             .as_ref()
             .context("external block device was detached")?
             .sync_all()
-            .context("flushing external block device before filesystem capture")?;
-        let capture = self.owner.capture(destination)?;
+            .context("flushing external block device before filesystem capture")
+    }
+
+    fn capture(&self, attempt_id: &str, destination: &Path) -> Result<FirecrackerDiskCapture> {
+        let capture = self.owner.capture(attempt_id, destination)?;
         capture.validate()?;
         if capture.has_file() {
             let captured = fs::symlink_metadata(destination)?;
@@ -424,8 +465,6 @@ impl From<&fs::Metadata> for WorkspaceSource {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FilesystemManifest {
-    #[serde(default)]
-    partial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resource_grant: Option<SandboxResourceShape>,
     template: bool,
@@ -434,7 +473,7 @@ struct FilesystemManifest {
     base_image_sha256: String,
     layout: FilesystemLayout,
     disk_sizes: Vec<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     disk_captures: Vec<FirecrackerDiskCapture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_workspace: Option<WorkspaceSource>,
@@ -455,15 +494,15 @@ impl FilesystemManifest {
             is_format(&payload.format),
             "not a Firecracker filesystem snapshot"
         );
-        let manifest: Self = serde_json::from_slice(&payload.bytes)?;
+        let manifest = serde_json::from_slice::<Self>(&payload.bytes)?.validate()?;
         ensure!(
             manifest.format() == payload.format,
             "filesystem snapshot format does not match its manifest"
         );
-        manifest.validate()
+        Ok(manifest)
     }
 
-    fn validate(self) -> Result<Self> {
+    fn validate(mut self) -> Result<Self> {
         if let Some(grant) = self.resource_grant {
             validate_resource_shape(grant)?;
         }
@@ -477,40 +516,35 @@ impl FilesystemManifest {
             self.layout.workspaces.len() <= 1 && self.layout.mounts.len() <= MAX_CAPTURE_MOUNTS,
             "invalid filesystem snapshot disk layout"
         );
-        if !self.disk_captures.is_empty() {
-            ensure!(
-                self.disk_captures.len() == self.disk_sizes.len()
-                    && self.partial
-                        == self
-                            .disk_captures
-                            .iter()
-                            .any(|disk| *disk != FirecrackerDiskCapture::CompleteFile),
-                "filesystem snapshot disk types do not match the manifest"
-            );
-            for capture in &self.disk_captures {
-                capture.validate()?;
-            }
+        // Complete manifests on main recorded sizes without per-disk capture kinds.
+        if self.disk_captures.is_empty() {
+            self.disk_captures = vec![FirecrackerDiskCapture::CompleteFile; self.disk_sizes.len()];
         }
+        ensure!(
+            self.disk_captures.len() == self.disk_sizes.len(),
+            "filesystem snapshot disk types do not match the manifest"
+        );
+        for capture in &self.disk_captures {
+            capture.validate()?;
+        }
+        ensure!(
+            !self.template || self.complete(),
+            "filesystem templates require complete local disk captures"
+        );
         Ok(self)
     }
 
-    fn disk_capture(&self, index: usize) -> FirecrackerDiskCapture {
-        self.disk_captures.get(index).cloned().unwrap_or_else(|| {
-            if self.partial {
-                FirecrackerDiskCapture::PartialFile {
-                    dependencies: Vec::new(),
-                }
-            } else {
-                FirecrackerDiskCapture::CompleteFile
-            }
-        })
+    fn complete(&self) -> bool {
+        self.disk_captures
+            .iter()
+            .all(|disk| *disk == FirecrackerDiskCapture::CompleteFile)
     }
 
     fn format(&self) -> SnapshotFormat {
-        if self.partial {
-            SnapshotFormat::FirecrackerLazyFilesystemRef
-        } else {
+        if self.complete() {
             SnapshotFormat::FirecrackerFilesystemRef
+        } else {
+            SnapshotFormat::FirecrackerLazyFilesystemRef
         }
     }
 
@@ -564,25 +598,25 @@ pub struct FirecrackerFilesystemSnapshot {
     _lease: SnapshotLease,
 }
 
-fn open_capture(
-    config: &FirecrackerConfig,
-    payload: SnapshotPayload,
-) -> Result<FirecrackerFilesystemCapture> {
-    let manifest = FilesystemManifest::from_payload(&payload)?;
-    let snapshot = open_capture_manifest(config, &manifest)?;
-    Ok(FirecrackerFilesystemCapture {
-        complete: !manifest.partial,
-        base_image: snapshot.base_image,
-        disks: snapshot
-            .disks
-            .into_iter()
-            .map(|disk| {
-                disk.file
-                    .context("provider snapshot has no materialized disk file")
-            })
-            .collect::<Result<_>>()?,
-        _lease: snapshot._lease,
-    })
+impl FirecrackerFilesystemSnapshot {
+    fn into_files(self) -> Result<FirecrackerFilesystemCapture> {
+        Ok(FirecrackerFilesystemCapture {
+            complete: self
+                .disks
+                .iter()
+                .all(|disk| disk.capture == FirecrackerDiskCapture::CompleteFile),
+            base_image: self.base_image,
+            disks: self
+                .disks
+                .into_iter()
+                .map(|disk| {
+                    disk.file
+                        .context("provider snapshot has no materialized disk file")
+                })
+                .collect::<Result<_>>()?,
+            _lease: self._lease,
+        })
+    }
 }
 
 fn open_capture_manifest(
@@ -591,20 +625,19 @@ fn open_capture_manifest(
 ) -> Result<FirecrackerFilesystemSnapshot> {
     let directory = manifest.directory(config);
     let lease = capture_store::read_lease(&directory)?;
-    let stored: FilesystemManifest = capture_store::read_manifest(&directory)?;
+    let stored = capture_store::read_manifest::<FilesystemManifest>(&directory)?.validate()?;
     ensure!(
         stored == *manifest,
         "filesystem snapshot manifest does not match its reference"
     );
     let mut disks = Vec::with_capacity(manifest.disk_sizes.len());
-    for (index, (name, size)) in manifest
+    for ((name, size), capture) in manifest
         .layout
         .disk_names()
         .iter()
         .zip(&manifest.disk_sizes)
-        .enumerate()
+        .zip(&manifest.disk_captures)
     {
-        let capture = manifest.disk_capture(index);
         let file = if capture.has_file() {
             let path = directory.join(name);
             let metadata = fs::symlink_metadata(&path)
@@ -621,7 +654,7 @@ fn open_capture_manifest(
         disks.push(FirecrackerFilesystemSnapshotDisk {
             file,
             capacity_bytes: *size,
-            capture,
+            capture: capture.clone(),
         });
     }
     let base_image = directory.join("base.ext4");
@@ -650,14 +683,8 @@ fn publish_capture(
         .layout
         .disk_names()
         .into_iter()
-        .enumerate()
-        .filter(|(index, _)| {
-            manifest
-                .disk_captures
-                .get(*index)
-                .is_none_or(FirecrackerDiskCapture::has_file)
-        })
-        .map(|(_, name)| name)
+        .zip(&manifest.disk_captures)
+        .filter_map(|(name, capture)| capture.has_file().then_some(name))
         .collect();
     names.extend(["base.ext4".to_owned(), "manifest.json".to_owned()]);
     let names: Vec<_> = names.iter().map(String::as_str).collect();
@@ -680,44 +707,57 @@ fn capture_disks(
     let (temporary, staging_lease) = manifest.staging_directory(config)?;
     let root = jail_root(config, &source.machine_id);
     fs::hard_link(root.join("rootfs.ext4"), temporary.path().join("base.ext4"))?;
+    let mut attempted = false;
     let captured = with_paused_snapshot_source(config, &root, &source.machine_id, suspend, || {
-        for (index, name) in manifest.layout.disk_names().iter().enumerate() {
-            let destination = temporary.path().join(name);
-            let size = if let Some(attached) = attached {
-                let disk = &attached.disks[index];
-                let capture = disk.capture(&destination)?;
-                manifest.partial |= capture != FirecrackerDiskCapture::CompleteFile;
-                manifest.disk_captures.push(capture);
-                disk.capacity
-            } else {
-                copy_sparse_reflink(&root.join(name), &destination)
+        if let Some(attached) = attached {
+            attempted = true;
+            manifest.disk_captures = attached.capture(&manifest.key, temporary.path())?;
+            manifest.disk_sizes = attached.disks.iter().map(|disk| disk.capacity).collect();
+        } else {
+            for name in manifest.layout.disk_names() {
+                let destination = temporary.path().join(&name);
+                copy_sparse_reflink(&root.join(&name), &destination)
                     .with_context(|| format!("capturing required filesystem disk {name}"))?;
-                fs::metadata(&destination)?.len()
-            };
-            manifest.disk_sizes.push(size);
-        }
-        if suspend {
-            if attached.is_none() && !manifest.layout.workspaces.is_empty() {
-                manifest.source_workspace = Some(WorkspaceSource::from(&fs::metadata(
-                    root.join("workspace.ext4"),
-                )?));
+                manifest.disk_sizes.push(fs::metadata(&destination)?.len());
+                manifest
+                    .disk_captures
+                    .push(FirecrackerDiskCapture::CompleteFile);
             }
+        }
+        if suspend && attached.is_none() && !manifest.layout.workspaces.is_empty() {
+            manifest.source_workspace = Some(WorkspaceSource::from(&fs::metadata(
+                root.join("workspace.ext4"),
+            )?));
+        }
+        let payload = manifest.payload()?;
+        if suspend {
             publish_capture(config, temporary.path(), &manifest)?;
         }
-        Ok(())
-    });
-    if let Err(error) = captured {
-        drop(staging_lease);
-        let directory = manifest.directory(config);
-        if let Err(cleanup) = capture_store::delete(&directory) {
-            return Err(error.context(format!("deleting failed filesystem capture: {cleanup:#}")));
+        Ok(payload)
+    })
+    .and_then(|payload| {
+        if !suspend {
+            publish_capture(config, temporary.path(), &manifest)?;
         }
-        return Err(error);
-    }
-    if !suspend {
-        publish_capture(config, temporary.path(), &manifest)?;
-    }
-    Ok(manifest.payload()?)
+        Ok(payload)
+    });
+    captured.map_err(|mut error| {
+        if attempted && let Some(attached) = attached {
+            for disk in &attached.disks {
+                if let Err(abort) = disk.owner.abort_capture(&manifest.key) {
+                    error = error.context(format!(
+                        "aborting filesystem capture {} for {}: {abort:#}",
+                        manifest.key, disk.name
+                    ));
+                }
+            }
+        }
+        drop(staging_lease);
+        if let Err(cleanup) = capture_store::delete(&manifest.directory(config)) {
+            error = error.context(format!("deleting failed filesystem capture: {cleanup:#}"));
+        }
+        error
+    })
 }
 
 pub(super) fn delete_capture(config: &FirecrackerConfig, payload: SnapshotPayload) -> Result<()> {
@@ -833,45 +873,16 @@ impl FirecrackerSandboxBackend {
         })
     }
 
-    /// Import partial disks that can only boot with registered external disks.
-    /// The immutable base is verified before entering the shared cache.
-    pub async fn import_lazy_filesystem_snapshot(
-        &self,
-        payload: SnapshotPayload,
-        base_image: PathBuf,
-        disks: Vec<PathBuf>,
-    ) -> crate::SandboxResult<SnapshotPayload> {
-        self.import_filesystem_snapshot_inner(
-            payload,
-            base_image,
-            disks.into_iter().map(Some).collect(),
-            ImportMode::Lazy,
-        )
-        .await
-    }
-
     /// Opens the immutable files referenced by a filesystem snapshot for upload.
-    /// Used by the hosted sandbox service for durable checkpoint uploads.
     pub async fn filesystem_snapshot_files(
         &self,
         payload: SnapshotPayload,
     ) -> Result<FirecrackerFilesystemCapture> {
-        let config = self.shared.config.clone();
-        tokio::task::spawn_blocking(move || open_capture(&config, payload)).await?
+        self.filesystem_snapshot(payload).await?.into_files()
     }
 
-    /// Read disk capture descriptions from an authenticated snapshot payload.
-    pub fn filesystem_snapshot_disk_captures(
-        payload: &SnapshotPayload,
-    ) -> Result<Vec<FirecrackerDiskCapture>> {
-        let manifest = FilesystemManifest::from_payload(payload)?;
-        Ok((0..manifest.disk_sizes.len())
-            .map(|index| manifest.disk_capture(index))
-            .collect())
-    }
-
-    /// Pin the local files and expose the provider references for publication.
-    pub async fn filesystem_snapshot_storage(
+    /// Pin the local files and expose each disk's capture kind and provider references.
+    pub async fn filesystem_snapshot(
         &self,
         payload: SnapshotPayload,
     ) -> Result<FirecrackerFilesystemSnapshot> {
@@ -880,19 +891,6 @@ impl FirecrackerSandboxBackend {
             open_capture_manifest(&config, &FilesystemManifest::from_payload(&payload)?)
         })
         .await?
-    }
-
-    /// Import a portable external snapshot. Supply each captured file in layout
-    /// order and omit paths for disks captured directly by a provider. Resolve
-    /// those references and register the new block devices before restoring.
-    pub async fn import_external_filesystem_snapshot(
-        &self,
-        payload: SnapshotPayload,
-        base_image: PathBuf,
-        disks: Vec<Option<PathBuf>>,
-    ) -> crate::SandboxResult<SnapshotPayload> {
-        self.import_filesystem_snapshot_inner(payload, base_image, disks, ImportMode::External)
-            .await
     }
 
     /// Reclaims the detached workspace of a published suspension. Callers must first
@@ -941,49 +939,34 @@ impl FirecrackerSandboxBackend {
         .await?
     }
 
-    /// Imports verified, stable disk files, in capture order, onto this worker's XFS.
-    /// Used by the hosted sandbox service for durable checkpoint recovery.
+    /// Imports the materialized disk files in capture order and verifies the base.
     pub async fn import_filesystem_snapshot(
         &self,
         payload: SnapshotPayload,
         base_image: PathBuf,
         disks: Vec<PathBuf>,
     ) -> crate::SandboxResult<SnapshotPayload> {
-        self.import_filesystem_snapshot_inner(
+        self.import_filesystem_snapshot_disks(
             payload,
             base_image,
-            disks.into_iter().map(Some).collect(),
-            ImportMode::Verify,
+            disks
+                .into_iter()
+                .map(|path| FirecrackerFilesystemImportDisk::Captured(Some(path)))
+                .collect(),
+            FirecrackerFilesystemBaseVerification::Verify,
         )
         .await
     }
 
-    /// Imports files whose contents and identity have already been verified by the caller.
-    /// The caller must authenticate metadata and verify the base and every disk
-    /// against it. All ranges must be materialized, including those missing from
-    /// a partial parent. This trusted path deliberately skips redundant hashing.
-    /// Files must remain stable until import completes, as with ordinary filesystem import.
-    pub async fn import_verified_filesystem_snapshot(
+    /// Import the disks in capture order, then register the devices needed for restore.
+    /// Referenced snapshots must be portable. The caller authenticates the payload
+    /// and verifies its disk data. Input files must remain stable through import.
+    pub async fn import_filesystem_snapshot_disks(
         &self,
         payload: SnapshotPayload,
         base_image: PathBuf,
-        disks: Vec<PathBuf>,
-    ) -> crate::SandboxResult<SnapshotPayload> {
-        self.import_filesystem_snapshot_inner(
-            payload,
-            base_image,
-            disks.into_iter().map(Some).collect(),
-            ImportMode::VerifiedComplete,
-        )
-        .await
-    }
-
-    async fn import_filesystem_snapshot_inner(
-        &self,
-        payload: SnapshotPayload,
-        base_image: PathBuf,
-        disks: Vec<Option<PathBuf>>,
-        mode: ImportMode,
+        disks: Vec<FirecrackerFilesystemImportDisk>,
+        verification: FirecrackerFilesystemBaseVerification,
     ) -> crate::SandboxResult<SnapshotPayload> {
         let config = self.shared.config.clone();
         tokio::task::spawn_blocking(move || {
@@ -991,33 +974,7 @@ impl FirecrackerSandboxBackend {
             if disks.len() != manifest.disk_sizes.len() {
                 return Err(anyhow::anyhow!("filesystem import disk set is incomplete").into());
             }
-            match mode {
-                ImportMode::External => {
-                    if !manifest.partial || manifest.disk_captures.is_empty() {
-                        return Err(anyhow::anyhow!("external import requires typed capture dependencies").into());
-                    }
-                    if manifest.disk_captures.iter().flat_map(FirecrackerDiskCapture::references)
-                        .any(|reference| reference.durability == FirecrackerSnapshotDurability::WorkerLocal)
-                    {
-                        return Err(anyhow::anyhow!("worker-local disk snapshots cannot be imported on another worker").into());
-                    }
-                }
-                ImportMode::Verify | ImportMode::Lazy => {
-                    if manifest.disk_captures.iter().any(|capture| !capture.has_file()) {
-                        return Err(anyhow::anyhow!("provider snapshots require an external import or fully materialized files").into());
-                    }
-                }
-                ImportMode::VerifiedComplete => manifest.disk_captures.clear(),
-            }
-            if matches!(mode, ImportMode::Lazy) && !manifest.partial {
-                manifest.disk_captures.clear();
-            }
             manifest.key = new_capture_key();
-            manifest.partial = match mode {
-                ImportMode::Lazy => true,
-                ImportMode::Verify | ImportMode::External => manifest.partial,
-                ImportMode::VerifiedComplete => false,
-            };
             manifest.source_workspace = None;
             let (temporary, _staging_lease) = manifest.staging_directory(&config)?;
             prepare_imported_base(
@@ -1025,31 +982,55 @@ impl FirecrackerSandboxBackend {
                 &base_image,
                 &manifest.base_image_sha256,
                 &temporary.path().join("base.ext4"),
-                mode,
+                verification,
             )?;
-            for (index, ((name, source), size)) in manifest
+            for (((name, disk), size), capture) in manifest
                 .layout
                 .disk_names()
-                .iter()
-                .zip(&disks)
+                .into_iter()
+                .zip(disks)
                 .zip(&manifest.disk_sizes)
-                .enumerate()
+                .zip(&mut manifest.disk_captures)
             {
-                let capture = manifest.disk_capture(index);
-                if capture.has_file() != source.is_some() {
-                    return Err(anyhow::anyhow!("filesystem import file does not match its capture kind: {name}").into());
-                }
-                let Some(source) = source else { continue };
-                if fs::metadata(source)?.len() != *size {
+                let file = match disk {
+                    FirecrackerFilesystemImportDisk::Captured(file) => file,
+                    FirecrackerFilesystemImportDisk::CompleteFile(file) => {
+                        *capture = FirecrackerDiskCapture::CompleteFile;
+                        Some(file)
+                    }
+                    FirecrackerFilesystemImportDisk::CallerManagedFile(file) => {
+                        *capture = FirecrackerDiskCapture::CallerManagedFile;
+                        Some(file)
+                    }
+                };
+                if capture.references().iter().any(|reference| {
+                    reference.durability == FirecrackerSnapshotDurability::WorkerLocal
+                }) {
                     return Err(anyhow::anyhow!(
-                        "filesystem import disk size does not match: {name}"
+                        "worker-local disk snapshots cannot be imported on another worker"
                     )
                     .into());
                 }
-                copy_sparse_reflink(source, &temporary.path().join(name))?;
+                if capture.has_file() != file.is_some() {
+                    return Err(anyhow::anyhow!(
+                        "filesystem import file does not match its capture kind: {name}"
+                    )
+                    .into());
+                }
+                if let Some(file) = file {
+                    if fs::metadata(&file)?.len() != *size {
+                        return Err(anyhow::anyhow!(
+                            "filesystem import disk size does not match: {name}"
+                        )
+                        .into());
+                    }
+                    copy_sparse_reflink(&file, &temporary.path().join(name))?;
+                }
             }
+            let manifest = manifest.validate()?;
+            let payload = manifest.payload()?;
             publish_capture(&config, temporary.path(), &manifest)?;
-            Ok::<_, crate::SandboxError>(manifest.payload()?)
+            Ok::<_, crate::SandboxError>(payload)
         })
         .await
         .map_err(anyhow::Error::from)?
@@ -1117,7 +1098,7 @@ impl FirecrackerSandboxBackend {
             .expect("filesystem disks poisoned")
             .get(&request.sandbox_id)
             .cloned();
-        if manifest.partial && attached.is_none() {
+        if !manifest.complete() && attached.is_none() {
             return Err(
                 anyhow::anyhow!("partial filesystem snapshot requires external disks").into(),
             );
@@ -1327,6 +1308,9 @@ pub(super) async fn snapshot_filesystem(
         if sandbox_spec_hash(&request.spec) != source.spec_hash {
             return Err(anyhow::anyhow!("filesystem capture specification changed").into());
         }
+        if template && source.external_disks {
+            return Err(anyhow::anyhow!("external filesystem disks cannot be captured as a template").into());
+        }
         let attached = shared.attached_disks(&source).await?;
         let layout = FilesystemLayout::from_spec(&request.spec);
         if process_running(&shared.pid_path(&machine_id)) {
@@ -1349,7 +1333,6 @@ pub(super) async fn snapshot_filesystem(
         let source_for_capture = source.clone();
         let payload = tokio::task::spawn_blocking(move || {
             let manifest = FilesystemManifest {
-                partial: false,
                 resource_grant: source_for_capture.live_resource_grant()?,
                 template,
                 key: new_capture_key(),
@@ -1439,12 +1422,20 @@ fn base_image_cache_path(config: &FirecrackerConfig, digest: &str) -> PathBuf {
         .join(format!("{digest}.ext4"))
 }
 
+pub enum FirecrackerFilesystemImportDisk {
+    /// Preserve the capture kind in the payload. Supply the file when the capture has one.
+    Captured(Option<PathBuf>),
+    /// Supply a fully materialized disk, including ranges missing in the captured file.
+    CompleteFile(PathBuf),
+    /// Supply a partial file whose missing ranges are tracked by the caller.
+    CallerManagedFile(PathBuf),
+}
+
 #[derive(Clone, Copy)]
-enum ImportMode {
+pub enum FirecrackerFilesystemBaseVerification {
     Verify,
-    Lazy,
-    VerifiedComplete,
-    External,
+    /// The caller has verified the base image against the digest in the payload.
+    CallerVerified,
 }
 
 fn prepare_imported_base(
@@ -1452,7 +1443,7 @@ fn prepare_imported_base(
     source: &Path,
     digest: &str,
     target: &Path,
-    mode: ImportMode,
+    verification: FirecrackerFilesystemBaseVerification,
 ) -> Result<()> {
     let cached = base_image_cache_path(config, digest);
     match fs::hard_link(&cached, target) {
@@ -1461,7 +1452,7 @@ fn prepare_imported_base(
         Err(error) => return Err(error).context("linking cached filesystem base"),
     }
     copy_sparse_reflink(source, target)?;
-    if !matches!(mode, ImportMode::VerifiedComplete) {
+    if matches!(verification, FirecrackerFilesystemBaseVerification::Verify) {
         ensure!(
             super::super::firecracker_image::sha256_hex_of_file(target)? == digest,
             "filesystem import base image does not match"
