@@ -247,7 +247,7 @@ jobs:
             EXO_FIRECRACKER_JAILER="$EXO_FIRECRACKER_JAILER" \
             PATH=/usr/sbin:/usr/bin:/sbin:/bin \
             "$test_binary" --ignored --nocapture
-      - name: Run Firecracker resource recovery regressions
+      - name: Run Firecracker resource and external disk regressions
         if: matrix.sandbox-backend == 'firecracker'
         run: |
           cargo test --locked --package exoharness --features firecracker --lib \
@@ -262,7 +262,10 @@ jobs:
             PATH=/usr/sbin:/usr/bin:/sbin:/bin \
             "$test_binary" --ignored --exact --nocapture --test-threads=1 \
             sandbox_provider::firecracker::live_memory_tests::live_memory_capacity_changes_preserve_reattach_and_ram_restore \
-            sandbox_provider::firecracker::filesystem::tests::filesystem_snapshot_restore_grows_workspace
+            sandbox_provider::firecracker::filesystem::tests::filesystem_snapshot_restore_grows_workspace \
+            sandbox_provider::firecracker::filesystem::external_disk_tests::native_provider_snapshot_restores_without_backing_files \
+            sandbox_provider::firecracker::filesystem::external_disk_tests::native_external_disks_capture_and_recover \
+            sandbox_provider::firecracker::filesystem::external_disk_tests::native_external_restart_and_stale_registration
       - name: Run Firecracker clock regression
         if: matrix.sandbox-backend == 'firecracker'
         run: |

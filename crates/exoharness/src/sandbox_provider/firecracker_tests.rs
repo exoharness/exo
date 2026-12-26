@@ -469,6 +469,7 @@ fn capacity_scan_counts_processes_instead_of_manifests() {
         spec_hash: "live".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: false,
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -516,6 +517,7 @@ fn manifest_publish_does_not_replace_an_existing_machine() {
         spec_hash: "first".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: false,
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -548,6 +550,7 @@ fn persisted_lease_expires_machine_after_idle_ttl() {
         spec_hash: "spec".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: false,
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -640,6 +643,7 @@ fn snapshot_gc_reaps_only_unreferenced_fork_templates() {
             spec_hash: "spec".to_string(),
             runtime: test_runtime(),
             resource_grant: None,
+            external_disks: false,
             resolved_image: "/images/base.ext4".to_string(),
             slot: 1,
             network_enabled: false,
@@ -707,6 +711,7 @@ fn snapshot_gc_does_not_delete_fork_between_capture_and_manifest_publish() {
             spec_hash: "spec".to_string(),
             runtime: test_runtime(),
             resource_grant: None,
+            external_disks: false,
             resolved_image: "/images/base.ext4".to_string(),
             slot: 1,
             network_enabled: false,
@@ -755,6 +760,7 @@ fn fork_snapshots_are_unique_per_target() {
         spec_hash: "spec".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: false,
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -787,6 +793,7 @@ fn explicit_snapshots_are_unique_and_reusable() {
         spec_hash: "spec".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: false,
         resolved_image: "/images/base.ext4".to_string(),
         slot: 7,
         network_enabled: true,
@@ -816,6 +823,35 @@ fn explicit_snapshots_are_unique_and_reusable() {
     assert_eq!(decoded.format_version, SNAPSHOT_FORMAT_VERSION);
     assert_eq!(decoded.source_network_slot, 7);
     validate_snapshot_key(&decoded.template_key).unwrap();
+}
+
+#[tokio::test]
+async fn ram_capture_rejects_external_disks_before_touching_the_source() -> Result<()> {
+    let fixture = DurableStopFixture::new().await?;
+    let shared = &fixture.backend.shared;
+    let mut source = fixture.machine.record.clone();
+    source.external_disks = true;
+    replace_manifest(&shared.config.state_root, &source)?;
+    let error = FirecrackerSandboxBackend::capture_snapshot_locked(
+        shared,
+        &FirecrackerRequest {
+            sandbox: fixture.request.clone(),
+            egress_proxy: None,
+        },
+        &source.machine_id,
+        &source.spec_hash,
+        "a".repeat(64),
+        SnapshotTemplateLifecycle::Snapshot,
+    )
+    .await
+    .err()
+    .context("external RAM capture accepted")?;
+    assert_eq!(
+        error.to_string(),
+        "Firecracker RAM snapshots do not support external disks; use filesystem snapshots"
+    );
+    assert!(!shared.config.state_root.join("snapshots").exists());
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
@@ -1282,6 +1318,8 @@ pub(super) fn test_shared(
         capacity_gate: Mutex::new(()),
         starting_machines: Arc::new(StdMutex::new(HashSet::new())),
         base_image_digests: StdMutex::new(HashMap::new()),
+        filesystem_disks: StdMutex::new(HashMap::new()),
+        active_filesystem_disks: StdMutex::new(HashMap::new()),
     }))
 }
 
@@ -1310,6 +1348,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
             "spec",
             None,
             SandboxResourceShape::new(1, 8193),
+            false,
         )
         .await
         .unwrap_err();
@@ -1321,7 +1360,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
     oversized.spec.resources = SandboxResourceShape::new(1, 8193);
     assert!(
         shared
-            .new_machine_record(&oversized, "fc-oversized", "spec", None, None)
+            .new_machine_record(&oversized, "fc-oversized", "spec", None, None, false)
             .await
             .is_err()
     );
@@ -1334,6 +1373,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
             "spec",
             None,
             SandboxResourceShape::new(1, 8192),
+            false,
         )
         .await?;
     let persisted = shared
@@ -1395,7 +1435,7 @@ async fn reapers_skip_busy_families_and_revisit_them_after_release() -> Result<(
             let hash = sandbox_spec_hash(&request.spec);
             let id = machine_id(sandbox, &hash);
             shared
-                .new_machine_record(&request, &id, &hash, None, None)
+                .new_machine_record(&request, &id, &hash, None, None, false)
                 .await?;
             ids.push(id);
         }
@@ -1573,6 +1613,7 @@ async fn idle_reap_closes_egress_before_machine_cleanup_can_fail() -> Result<()>
         spec_hash: "test".into(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: false,
         resolved_image: "/images/test.ext4".into(),
         slot: 1,
         network_enabled: false,
@@ -1663,6 +1704,7 @@ impl DurableStopFixture {
             spec_hash: sandbox_spec_hash(&request.spec),
             runtime: test_runtime(),
             resource_grant: None,
+            external_disks: false,
             resolved_image: request.spec.image.clone(),
             slot: 1,
             network_enabled: false,
@@ -1989,6 +2031,7 @@ fn resource_disks_have_independent_guest_mounts_and_read_only_drives() -> Result
         spec_hash: "resources".into(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: false,
         resolved_image: "/base.ext4".into(),
         slot: 1,
         network_enabled: false,
@@ -2305,7 +2348,7 @@ async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
     let spec_hash = sandbox_spec_hash(&request.spec);
     let id = machine_id(&request.sandbox_id, &spec_hash);
     let record = shared
-        .new_machine_record(&request, &id, &spec_hash, None, None)
+        .new_machine_record(&request, &id, &spec_hash, None, None, false)
         .await?;
     let machine = machine_from_record(&shared.config, record);
     fs::create_dir_all(machine.vsock_path.parent().unwrap())?;
