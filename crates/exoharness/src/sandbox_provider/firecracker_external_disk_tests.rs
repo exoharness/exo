@@ -313,7 +313,12 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
                 let filler = tempfile::NamedTempFile::new_in(
                     source_config.state_root.join("filesystem-snapshots"),
                 )?;
-                run_checked("fallocate", &["-l", "2G", &filler.path().to_string_lossy()])?;
+                rustix::fs::fallocate(
+                    filler.as_file(),
+                    rustix::fs::FallocateFlags::empty(),
+                    0,
+                    source_config.snapshot_budget_bytes,
+                )?;
                 Some(filler)
             } else {
                 old.last()

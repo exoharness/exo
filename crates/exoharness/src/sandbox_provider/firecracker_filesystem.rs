@@ -2,7 +2,6 @@ use super::*;
 use futures::{StreamExt, TryStreamExt};
 
 const MAX_CAPTURE_MOUNTS: usize = 20;
-const CAPTURE_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,11 +106,12 @@ impl AttachedDisks {
     }
 
     fn capture(&self, attempt_id: &str, directory: &Path) -> Result<Vec<FirecrackerDiskCapture>> {
+        let concurrency = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
         for disk in &self.disks {
             disk.flush()?;
         }
         let mut captures = Vec::with_capacity(self.disks.len());
-        for batch in self.disks.chunks(CAPTURE_CONCURRENCY) {
+        for batch in self.disks.chunks(concurrency.get()) {
             let results = std::thread::scope(|scope| {
                 let tasks: Vec<_> = batch
                     .iter()
