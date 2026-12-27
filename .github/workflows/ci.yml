@@ -268,7 +268,9 @@ jobs:
             sandbox_provider::firecracker::filesystem::external_disk_tests::external_workspace_growth_uses_the_device_and_preserves_sparse_backing \
             sandbox_provider::firecracker::filesystem::external_disk_tests::native_provider_snapshot_restores_without_backing_files \
             sandbox_provider::firecracker::filesystem::external_disk_tests::native_external_disks_capture_and_recover \
-            sandbox_provider::firecracker::filesystem::external_disk_tests::native_external_restart_and_stale_registration
+            sandbox_provider::firecracker::filesystem::external_disk_tests::native_external_restart_and_stale_registration \
+            sandbox_provider::firecracker::filesystem::external_disk_tests::native_mixed_filesystem_restores_without_source_worker \
+            sandbox_provider::firecracker::filesystem::external_disk_tests::native_external_repo_clones_keep_local_workspaces
       - name: Run Firecracker clock regression
         if: matrix.sandbox-backend == 'firecracker'
         run: |

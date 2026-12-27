@@ -74,8 +74,9 @@ mod balloon;
 #[path = "firecracker_filesystem.rs"]
 mod filesystem;
 pub use filesystem::{
-    FirecrackerDiskCapture, FirecrackerFilesystemBaseVerification, FirecrackerFilesystemCapture,
-    FirecrackerFilesystemDisk, FirecrackerFilesystemDisks, FirecrackerFilesystemImportDisk,
+    DiskRole as FirecrackerFilesystemDiskRole, FirecrackerDiskCapture,
+    FirecrackerFilesystemBaseVerification, FirecrackerFilesystemCapture, FirecrackerFilesystemDisk,
+    FirecrackerFilesystemDiskBinding, FirecrackerFilesystemDisks, FirecrackerFilesystemImportDisk,
     FirecrackerFilesystemSnapshot, FirecrackerFilesystemSnapshotDisk, FirecrackerProviderSnapshot,
     FirecrackerSnapshotDurability,
 };
@@ -592,8 +593,8 @@ struct MachineRecord {
     runtime: FirecrackerRuntimeFingerprint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resource_grant: Option<SandboxResourceShape>,
-    #[serde(default)]
-    external_disks: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    external_disks: Vec<filesystem::DiskRole>,
     resolved_image: String,
     slot: u32,
     network_enabled: bool,
@@ -976,7 +977,7 @@ impl FirecrackerSandboxBackend {
             });
         if matches!(mode, ShutdownMode::FailedAcquire)
             && let Some(record) = self.shared.load_machine_record(&machine_id).await?
-            && record.external_disks
+            && record.has_external_disks()
         {
             return Ok(());
         }
@@ -1342,7 +1343,7 @@ impl FirecrackerSandboxBackend {
                 continue;
             }
             if let Some(record) = self.shared.load_machine_record(&machine_id).await?
-                && record.external_disks
+                && record.has_external_disks()
             {
                 if self.shared.has_active_filesystem_disks(&machine_id)
                     || process_running(&self.shared.pid_path(&machine_id))
@@ -1405,7 +1406,7 @@ impl FirecrackerSandboxBackend {
             .load_machine_record(source_machine_id)
             .await?
             .context("Firecracker snapshot source manifest is missing")?;
-        if source.external_disks {
+        if source.has_external_disks() {
             return Err(anyhow::anyhow!(
                 "Firecracker RAM snapshots do not support external disks; use filesystem snapshots"
             )
@@ -1625,7 +1626,7 @@ impl FirecrackerSandboxBackend {
                         manifest.runtime.clone(),
                     )),
                     manifest.resource_grant,
-                    false,
+                    Vec::new(),
                 )
                 .await?;
             drop(snapshot_lease);
@@ -1726,6 +1727,11 @@ impl FirecrackerSandboxBackend {
                 record.validate_replacement()?;
             }
         }
+        let fresh_disks = if existing.is_none() && !pre_staged {
+            self.shared.fresh_disk_bindings(&request.sandbox)?
+        } else {
+            None
+        };
         if existing.as_ref().is_none_or(|record| {
             record.spec_hash != spec_hash
                 || !self
@@ -1745,27 +1751,38 @@ impl FirecrackerSandboxBackend {
             && let Some(workspace) = request.spec.durable_file_systems.first()
             && let Some(size) = workspace.size_bytes
         {
-            let capacity =
-                if let Some(record) = existing.as_ref().filter(|record| record.external_disks) {
+            let attached_capacity = if let Some(record) = existing
+                .as_ref()
+                .filter(|record| record.is_external_disk(filesystem::DiskRole::Workspace))
+            {
+                Some(
                     self.shared
                         .disk_owners(record)?
                         .and_then(|disks| disks.workspace_capacity())
-                        .context("external workspace disk is missing")?
-                } else {
-                    let path = workspace_disk(
-                        &self.shared.config,
-                        &workspace_id(&request.sandbox_id, &workspace.name),
-                    );
-                    match tokio::fs::metadata(&path).await {
-                        Ok(metadata) => metadata.len(),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => size.get(),
-                        Err(error) => {
-                            return Err(anyhow::Error::new(error)
-                                .context(format!("checking workspace disk {}", path.display()))
-                                .into());
-                        }
+                        .context("external workspace disk is missing")?,
+                )
+            } else {
+                fresh_disks
+                    .as_ref()
+                    .and_then(|disks| disks.workspace_capacity())
+            };
+            let capacity = if let Some(capacity) = attached_capacity {
+                capacity
+            } else {
+                let path = workspace_disk(
+                    &self.shared.config,
+                    &workspace_id(&request.sandbox_id, &workspace.name),
+                );
+                match tokio::fs::metadata(&path).await {
+                    Ok(metadata) => metadata.len(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => size.get(),
+                    Err(error) => {
+                        return Err(anyhow::Error::new(error)
+                            .context(format!("checking workspace disk {}", path.display()))
+                            .into());
                     }
-                };
+                }
+            };
             if capacity < size.get() {
                 return Err(crate::SandboxFailure::InvalidRequest {
                     message: "growing an existing Firecracker workspace requires a filesystem checkpoint restore".into(),
@@ -1822,7 +1839,13 @@ impl FirecrackerSandboxBackend {
         };
         let machine = self
             .shared
-            .ensure_machine(&request, &target_machine_id, &spec_hash, pre_staged)
+            .ensure_machine(
+                &request,
+                &target_machine_id,
+                &spec_hash,
+                pre_staged,
+                fresh_disks,
+            )
             .await?;
         if !one_shot {
             self.shared.touch_machine_lease(&target_machine_id).await?;
@@ -2615,7 +2638,7 @@ impl Shared {
         let Some(record) = self.load_machine_record(machine_id).await? else {
             return Ok(());
         };
-        if record.external_disks || self.filesystem_teardown_pending(machine_id) {
+        if record.has_external_disks() || self.filesystem_teardown_pending(machine_id) {
             return Ok(());
         }
         self.warm_machines
@@ -2641,6 +2664,7 @@ impl Shared {
         machine_id: &str,
         spec_hash: &str,
         pre_staged: bool,
+        fresh_disks: Option<Arc<filesystem::AttachedDisks>>,
     ) -> SandboxResult<Machine> {
         let resources = request.spec.resources.unwrap_or_default();
         let existing = self.load_machine_record(machine_id).await?;
@@ -2708,14 +2732,29 @@ impl Shared {
             }
         }
 
+        let install_external = !reusing_existing_machine && fresh_disks.is_some();
         let record = match existing {
             Some(record) if record.spec_hash == spec_hash && record.runtime == runtime => record,
             _ => {
-                self.new_machine_record(request, machine_id, spec_hash, None, None, false)
-                    .await?
+                let external = fresh_disks
+                    .as_ref()
+                    .map_or_else(Vec::new, |disks| disks.roles());
+                let record = self
+                    .new_machine_record(request, machine_id, spec_hash, None, None, external)
+                    .await?;
+                if let Some(disks) = fresh_disks {
+                    self.active_filesystem_disks
+                        .lock()
+                        .unwrap()
+                        .insert(machine_id.to_owned(), disks);
+                }
+                record
             }
         };
-        let readiness = match self.prepare_and_launch(request, &record, pre_staged).await {
+        let readiness = match self
+            .prepare_and_launch(request, &record, pre_staged, install_external)
+            .await
+        {
             Ok(readiness) => readiness,
             Err(error) => {
                 if let Err(cleanup_error) = self
@@ -2905,7 +2944,7 @@ impl Shared {
         spec_hash: &str,
         snapshot: Option<(SnapshotMachineRecord, FirecrackerRuntimeFingerprint)>,
         resource_grant: Option<SandboxResourceShape>,
-        external_disks: bool,
+        external_disks: Vec<filesystem::DiskRole>,
     ) -> Result<MachineRecord> {
         let state_root = self.config.state_root.clone();
         let machine_id = machine_id.to_string();
@@ -2997,6 +3036,7 @@ impl Shared {
         request: &FirecrackerRequest,
         record: &MachineRecord,
         pre_staged: bool,
+        install_external: bool,
     ) -> Result<GuestReadiness> {
         let attached = self.disk_owners(record)?;
         let config = self.config.clone();
@@ -3008,7 +3048,22 @@ impl Shared {
             let network = record.network();
             let result = (|| {
                 if let Some(attached) = attached {
-                    attached.validate(&jail_root(&config, &record.machine_id))?;
+                    let root = jail_root(&config, &record.machine_id);
+                    if install_external {
+                        attached.install(&root, jailer_uid(&config, &record)?)?;
+                    } else {
+                        attached.validate(&root)?;
+                        for role in filesystem::disk_roles(record.workspace_id.is_some(), record.resource_paths.len()) {
+                            if !record.is_external_disk(role) {
+                                let path = root.join(role.file_name(false));
+                                ensure!(
+                                    path.is_file(),
+                                    "local disk {} is missing; restore the external-disk VM from a checkpoint",
+                                    path.display()
+                                );
+                            }
+                        }
+                    }
                 }
                 if record.network_enabled {
                     prepare_network(
@@ -3880,8 +3935,16 @@ fn machine_from_record(config: &FirecrackerConfig, record: MachineRecord) -> Mac
 }
 
 impl MachineRecord {
+    fn has_external_disks(&self) -> bool {
+        !self.external_disks.is_empty()
+    }
+
+    fn is_external_disk(&self, role: filesystem::DiskRole) -> bool {
+        self.external_disks.contains(&role)
+    }
+
     fn validate_replacement(&self) -> std::result::Result<(), crate::SandboxFailure> {
-        if self.external_disks {
+        if self.has_external_disks() {
             return Err(crate::SandboxFailure::InvalidRequest {
                 message: "external disks require filesystem suspend and restore before changing the VM specification".into(),
             });
@@ -5016,9 +5079,7 @@ fn prepare_and_launch_blocking(
     replace_hard_link(&config.initramfs, &initramfs)?;
     let host_uid = jailer_uid(config, record)?;
     prepare_api_run_dir(&root, host_uid)?;
-    if !record.external_disks {
-        prepare_local_drives(config, request, record, &root, host_uid, pre_staged)?;
-    }
+    prepare_local_drives(config, request, record, &root, host_uid, pre_staged)?;
     let vm_config = firecracker_vm_configuration(config, request, record)?;
     let vm_config_path = root.join("vm-config.json");
     fs::write(&vm_config_path, serde_json::to_vec(&vm_config)?)?;
@@ -5040,29 +5101,33 @@ fn prepare_local_drives(
     host_uid: u32,
     pre_staged: bool,
 ) -> Result<()> {
-    let overlay = root.join("overlay.ext4");
-    let created_overlay = !overlay.try_exists()?;
-    if created_overlay {
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&overlay)?;
-        file.set_len(gib_bytes(config.image_size_gib, "image")?)?;
-        run_checked(
-            "mkfs.ext4",
-            &[
-                "-q",
-                "-F",
-                "-E",
-                "lazy_itable_init=1,lazy_journal_init=1",
-                &overlay.to_string_lossy(),
-            ],
-        )?;
+    if !record.is_external_disk(filesystem::DiskRole::Overlay) {
+        let overlay = root.join("overlay.ext4");
+        let created_overlay = !overlay.try_exists()?;
+        if created_overlay {
+            ensure!(!pre_staged, "missing staged overlay disk");
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&overlay)?;
+            file.set_len(gib_bytes(config.image_size_gib, "image")?)?;
+            run_checked(
+                "mkfs.ext4",
+                &[
+                    "-q",
+                    "-F",
+                    "-E",
+                    "lazy_itable_init=1,lazy_journal_init=1",
+                    &overlay.to_string_lossy(),
+                ],
+            )?;
+        }
+        chown(&overlay, Some(host_uid), Some(host_uid))?;
+        fs::set_permissions(&overlay, Permissions::from_mode(0o600))?;
     }
-    chown(&overlay, Some(host_uid), Some(host_uid))?;
-    fs::set_permissions(&overlay, Permissions::from_mode(0o600))?;
-
-    if let Some(workspace_id) = record.workspace_id.as_ref() {
+    if let Some(workspace_id) = record.workspace_id.as_ref()
+        && !record.is_external_disk(filesystem::DiskRole::Workspace)
+    {
         let workspace = workspace_disk(config, workspace_id);
         let jailed_workspace = root.join("workspace.ext4");
         if !pre_staged && !workspace.try_exists()? {
@@ -5106,8 +5171,12 @@ fn prepare_resource_drives(
 ) -> Result<()> {
     let host_uid = jailer_uid(config, record)?;
     for (index, mount) in request.spec.mounts.iter().enumerate() {
+        let role = filesystem::DiskRole::Resource(index);
+        if record.is_external_disk(role) {
+            continue;
+        }
         let source = resource_disk(config, request.scope, &mount.host_path)?;
-        let target = root.join(format!("resource-{index}.ext4"));
+        let target = root.join(role.file_name(false));
         let _lock = if pre_staged {
             None
         } else {
@@ -5125,8 +5194,13 @@ fn prepare_resource_drives(
         chown(&target, Some(host_uid), Some(host_uid))?;
         fs::set_permissions(&target, Permissions::from_mode(0o600))?;
     }
-    for index in request.spec.mounts.len()..usize::from(config.template_resource_slots) {
-        let path = root.join(format!("resource-{index}.ext4"));
+    let slots = if record.has_external_disks() {
+        0
+    } else {
+        usize::from(config.template_resource_slots)
+    };
+    for index in request.spec.mounts.len()..slots {
+        let path = root.join(filesystem::DiskRole::Resource(index).file_name(false));
         if !path.try_exists()? {
             let file = File::create(&path)?;
             file.set_len(1024 * 1024)?;
@@ -5316,7 +5390,7 @@ fn firecracker_vm_configuration(
         io_engine: "Sync",
     }];
     let mut resource_mounts = Vec::new();
-    let resource_slots = if record.external_disks {
+    let resource_slots = if record.has_external_disks() {
         request.spec.mounts.len()
     } else {
         request
@@ -5346,7 +5420,7 @@ fn firecracker_vm_configuration(
         };
         drives.push(FirecrackerDrive {
             drive_id,
-            path_on_host: format!("/{}", role.file_name(record.external_disks)),
+            path_on_host: format!("/{}", role.file_name(record.is_external_disk(role))),
             is_root_device: false,
             is_read_only: read_only,
             cache_type: "Writeback",

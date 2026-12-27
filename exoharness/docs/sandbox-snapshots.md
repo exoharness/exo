@@ -388,22 +388,27 @@ files, caller-managed sparse files, or provider references. `CallerVerified`
 skips base hashing when the caller has already verified the base against trusted
 metadata. The caller verifies disk data and keeps files stable during import.
 
-For on-demand storage, register block devices with `register_filesystem_disks`
-before restore. V1 requires a device for every disk in the capture,
-including the overlay, workspace, and resource disks. The immutable base stays
-a local file. Each attached device may supply a backing file. Exo checks device
-generations and backing-file identities before reuse or capture. Dropping the
-registration blocks future restores. Running VMs keep their owners until termination.
-Call `shutdown_external_filesystems` before dropping the controller. If device
-ownership is lost, recover the VM from a filesystem checkpoint. Changing VM
-specifications requires filesystem suspend and restore.
+Use `register_filesystem_disk_bindings` to attach block devices to any subset of
+the overlay, workspace, and indexed resource mounts. Pass no snapshot for a fresh
+sandbox. The caller supplies an initialized, isolated device for each bound role.
+Pass the snapshot for a restore. Every incomplete disk needs a binding. A complete
+disk can use a local file or a device. The immutable base stays a cached local file.
+The leased snapshot view identifies each disk by role.
 
-Capture flushes all attached disks, then runs hooks while the guest is paused.
-Capture hooks share one concurrency limit based on the CPUs available to Exo.
-The limit defaults to one if CPU availability cannot be read. Incomplete captures use
-`firecracker-lazy-filesystem-ref-v1` and require registered disks to boot.
-`FirecrackerFilesystemCapture::complete` reports whether every range was
-materialized. Sparse ranges may refer to data in the authenticated parent.
+Exo checks device capacity, generation, and optional backing-file identity.
+Dropping the registration prevents future allocations from using it. Running
+VMs keep their owners until termination. Call `shutdown_external_filesystems`
+before dropping the controller. If device ownership is lost, recover the VM
+from a filesystem checkpoint. Changing an external VM's specification requires
+filesystem suspend and restore.
+
+Capture syncs the guest and flushes all attached disks. While the guest is paused,
+Exo reflinks local disks and runs provider hooks under one attempt ID. The hooks
+share a CPU-based concurrency limit. Exo publishes after all disks succeed and
+aborts provider work if any disk fails. The caller publishes a durable checkpoint
+once every dependency is available on another worker. Incomplete captures use
+`firecracker-lazy-filesystem-ref-v1`. Sparse ranges may refer to data in the
+authenticated parent.
 RAM capture and forks reject external disks. `link_cached_filesystem_base`
 pins an immutable cached base into private staging.
 

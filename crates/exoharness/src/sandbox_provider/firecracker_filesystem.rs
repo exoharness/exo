@@ -40,6 +40,10 @@ pub enum FirecrackerDiskCapture {
 }
 
 impl FirecrackerDiskCapture {
+    fn is_complete(&self) -> bool {
+        matches!(self, Self::CompleteFile)
+    }
+
     fn has_file(&self) -> bool {
         !matches!(self, Self::ProviderSnapshot { .. })
     }
@@ -94,17 +98,62 @@ pub trait FirecrackerFilesystemDisk: Send + Sync {
 }
 
 pub(super) struct AttachedDisks {
-    key: String,
+    snapshot_key: Option<String>,
     disks: Vec<AttachedDisk>,
-    claimed: bool,
 }
 
 impl AttachedDisks {
-    pub(super) fn workspace_capacity(&self) -> Option<u64> {
-        self.disks
+    fn claim(snapshot_key: Option<String>, mut disks: Vec<AttachedDisk>) -> Result<Self> {
+        ensure!(!disks.is_empty(), "no external filesystem disks were bound");
+        disks.sort_unstable_by_key(|disk| disk.role);
+        ensure!(
+            disks.windows(2).all(|pair| pair[0].role != pair[1].role),
+            "duplicate external filesystem disk role"
+        );
+        let identities: HashSet<_> = disks
             .iter()
-            .find(|disk| disk.role == DiskRole::Workspace)
-            .map(|disk| disk.capacity)
+            .map(|disk| (disk.device_number, disk.sequence))
+            .collect();
+        ensure!(
+            identities.len() == disks.len(),
+            "external filesystem disk set contains duplicate devices"
+        );
+        let mut claimed = CLAIMED_DEVICES.lock().unwrap();
+        ensure!(
+            claimed.is_disjoint(&identities),
+            "external filesystem device is already attached or registered"
+        );
+        claimed.extend(identities);
+        Ok(Self {
+            snapshot_key,
+            disks,
+        })
+    }
+
+    fn disk(&self, role: DiskRole) -> Option<&AttachedDisk> {
+        self.disks.iter().find(|disk| disk.role == role)
+    }
+
+    pub(super) fn roles(&self) -> Vec<DiskRole> {
+        self.disks.iter().map(|disk| disk.role).collect()
+    }
+
+    pub(super) fn workspace_capacity(&self) -> Option<u64> {
+        self.disk(DiskRole::Workspace).map(|disk| disk.capacity)
+    }
+
+    pub(super) fn install(&self, root: &Path, uid: u32) -> Result<()> {
+        fs::create_dir_all(root)?;
+        for disk in &self.disks {
+            disk.install(root, uid)?;
+        }
+        Ok(())
+    }
+
+    async fn flush(self: &Arc<Self>) -> Result<()> {
+        let disks = Arc::clone(self);
+        tokio::task::spawn_blocking(move || disks.disks.iter().try_for_each(AttachedDisk::flush))
+            .await?
     }
 
     pub(super) fn validate(&self, root: &Path) -> Result<()> {
@@ -125,9 +174,6 @@ impl AttachedDisks {
         attempt_id: &str,
         directory: &Path,
     ) -> Result<Vec<DiskManifest>> {
-        let disks = Arc::clone(self);
-        tokio::task::spawn_blocking(move || disks.disks.iter().try_for_each(AttachedDisk::flush))
-            .await??;
         let jobs = self.disks.iter().enumerate().map(|(index, disk)| {
             let disks = Arc::clone(self);
             let attempt = attempt_id.to_owned();
@@ -156,11 +202,9 @@ impl Drop for AttachedDisks {
         for disk in &self.disks {
             disk.detach(false);
         }
-        if self.claimed {
-            let mut claims = CLAIMED_DEVICES.lock().unwrap();
-            for disk in &self.disks {
-                claims.remove(&(disk.device_number, disk.sequence));
-            }
+        let mut claims = CLAIMED_DEVICES.lock().unwrap();
+        for disk in &self.disks {
+            claims.remove(&(disk.device_number, disk.sequence));
         }
     }
 }
@@ -193,11 +237,17 @@ fn disk_sequence(_device: &File) -> Result<u64> {
 }
 
 impl AttachedDisk {
-    fn open(owner: Arc<dyn FirecrackerFilesystemDisk>, role: DiskRole, size: u64) -> Result<Self> {
+    fn open(
+        owner: Arc<dyn FirecrackerFilesystemDisk>,
+        role: DiskRole,
+        saved_size: Option<u64>,
+    ) -> Result<Self> {
         use std::os::unix::fs::FileTypeExt;
         let capacity = owner.capacity_bytes();
         ensure!(
-            capacity == size || (role == DiskRole::Workspace && capacity > size),
+            saved_size.is_none_or(
+                |size| capacity == size || (role == DiskRole::Workspace && capacity > size)
+            ),
             "external filesystem capacity differs from the snapshot"
         );
         let backing = owner
@@ -231,6 +281,20 @@ impl AttachedDisk {
             capacity,
             backing,
         })
+    }
+
+    fn install(&self, root: &Path, uid: u32) -> Result<()> {
+        let jailed = root.join(self.role.file_name(false));
+        if let Some((backing, _, _)) = &self.backing {
+            fs::hard_link(backing, &jailed)?;
+            fs::set_permissions(&jailed, Permissions::from_mode(0o600))?;
+        }
+        install_block_device(
+            self.owner.device_path(),
+            &root.join(self.role.file_name(true)),
+            uid,
+        )?;
+        self.validate(&jailed)
     }
 
     fn validate_device(&self, mut device: &File) -> Result<()> {
@@ -313,8 +377,32 @@ impl AttachedDisk {
 }
 
 impl Shared {
+    pub(super) fn fresh_disk_bindings(
+        &self,
+        request: &SandboxRequest,
+    ) -> Result<Option<Arc<AttachedDisks>>> {
+        let attached = self
+            .filesystem_disks
+            .lock()
+            .unwrap()
+            .get(&request.sandbox_id)
+            .filter(|disks| disks.snapshot_key.is_none())
+            .cloned();
+        if let Some(disks) = &attached {
+            ensure!(
+                disks.disks.iter().all(|disk| disk_roles(
+                    !request.spec.durable_file_systems.is_empty(),
+                    request.spec.mounts.len(),
+                )
+                .any(|role| role == disk.role)),
+                "external filesystem disk role is absent from the sandbox layout"
+            );
+        }
+        Ok(attached)
+    }
+
     pub(super) fn disk_owners(&self, record: &MachineRecord) -> Result<Option<Arc<AttachedDisks>>> {
-        if !record.external_disks {
+        if !record.has_external_disks() {
             return Ok(None);
         }
         let attached = self
@@ -326,6 +414,14 @@ impl Shared {
             .context(
                 "external filesystem disk ownership is unavailable; restore with registered disks",
             )?;
+        ensure!(
+            attached
+                .disks
+                .iter()
+                .map(|disk| disk.role)
+                .eq(record.external_disks.iter().copied()),
+            "external filesystem disk ownership does not match the allocation"
+        );
         Ok(Some(attached))
     }
 
@@ -345,7 +441,13 @@ impl Shared {
     }
 }
 
-/// Controls registration for future restores. Running VMs retain their own
+/// Assigns a caller-owned block device to one drive in a sandbox.
+pub struct FirecrackerFilesystemDiskBinding {
+    pub role: DiskRole,
+    pub device: Arc<dyn FirecrackerFilesystemDisk>,
+}
+
+/// Controls registration for future allocations. Running VMs retain their own
 /// disk owners until termination, even after this guard is dropped.
 #[must_use]
 pub struct FirecrackerFilesystemDisks {
@@ -478,8 +580,10 @@ impl From<&fs::Metadata> for WorkspaceSource {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DiskRole {
+/// Identifies a writable drive or an indexed resource mount in a sandbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskRole {
     Overlay,
     Workspace,
     Resource(usize),
@@ -600,7 +704,7 @@ impl FilesystemManifest {
         for ((role, capacity), capture) in roles.zip(disk_sizes).zip(disk_captures) {
             capture.validate()?;
             ensure!(
-                !metadata.template || capture == FirecrackerDiskCapture::CompleteFile,
+                !metadata.template || capture.is_complete(),
                 "filesystem templates require complete local disk captures"
             );
             disks.push(DiskManifest {
@@ -613,9 +717,7 @@ impl FilesystemManifest {
     }
 
     fn complete(&self) -> bool {
-        self.disks
-            .iter()
-            .all(|disk| disk.capture == FirecrackerDiskCapture::CompleteFile)
+        self.disks.iter().all(|disk| disk.capture.is_complete())
     }
 
     fn format(&self) -> SnapshotFormat {
@@ -678,7 +780,7 @@ pub struct FirecrackerFilesystemCapture {
 }
 
 pub struct FirecrackerFilesystemSnapshotDisk {
-    role: DiskRole,
+    pub role: DiskRole,
     pub file: Option<PathBuf>,
     pub capacity_bytes: u64,
     pub capture: FirecrackerDiskCapture,
@@ -694,10 +796,7 @@ pub struct FirecrackerFilesystemSnapshot {
 impl FirecrackerFilesystemSnapshot {
     fn into_files(self) -> Result<FirecrackerFilesystemCapture> {
         Ok(FirecrackerFilesystemCapture {
-            complete: self
-                .disks
-                .iter()
-                .all(|disk| disk.capture == FirecrackerDiskCapture::CompleteFile),
+            complete: self.disks.iter().all(|disk| disk.capture.is_complete()),
             base_image: self.base_image,
             disks: self
                 .disks
@@ -803,25 +902,31 @@ async fn capture_disks(
         })
         .await
         .map_err(anyhow::Error::from)??;
-    let external = match &attached {
-        Some(disks) => disks
-            .capture(&manifest.metadata.key, temporary.path())
-            .await
-            .map(Some),
-        None => Ok(None),
-    };
-    tokio::task::spawn_blocking(move || {
-        let captured = (|| {
-            manifest.disks = match external? {
-                Some(disks) => disks,
-                None => manifest
-                    .metadata
-                    .layout
-                    .disk_roles()
+    let captured_disks = async {
+        if let Some(disks) = &attached {
+            disks.flush().await?;
+        }
+        let local_roles = manifest
+            .metadata
+            .layout
+            .disk_roles()
+            .filter(|role| !source.is_external_disk(*role))
+            .collect::<Vec<_>>();
+        let from = root.clone();
+        let to = temporary.path().to_owned();
+        let local = async {
+            if local_roles.is_empty() {
+                return Ok(Vec::new());
+            }
+            let permit = Arc::clone(&CAPTURE_SLOTS).acquire_owned().await?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                local_roles
+                    .into_iter()
                     .map(|role| {
                         let name = role.file_name(false);
-                        let destination = temporary.path().join(&name);
-                        copy_sparse_reflink(&root.join(&name), &destination).with_context(
+                        let destination = to.join(&name);
+                        copy_sparse_reflink(&from.join(&name), &destination).with_context(
                             || format!("capturing required filesystem disk {name}"),
                         )?;
                         Ok(DiskManifest {
@@ -830,9 +935,33 @@ async fn capture_disks(
                             capture: FirecrackerDiskCapture::CompleteFile,
                         })
                     })
-                    .collect::<Result<Vec<_>>>()?,
-            };
-            if suspend && attached.is_none() && !manifest.metadata.layout.workspaces.is_empty() {
+                    .collect::<Result<Vec<_>>>()
+            })
+            .await?
+        };
+        let external = async {
+            match &attached {
+                Some(disks) => {
+                    disks
+                        .capture(&manifest.metadata.key, temporary.path())
+                        .await
+                }
+                None => Ok(Vec::new()),
+            }
+        };
+        let (local, external) = tokio::join!(local, external);
+        let mut disks = local?;
+        disks.extend(external?);
+        disks.sort_unstable_by_key(|disk| disk.role);
+        Ok::<_, anyhow::Error>(disks)
+    }
+    .await;
+    let local_workspace =
+        source.workspace_id.is_some() && !source.is_external_disk(DiskRole::Workspace);
+    tokio::task::spawn_blocking(move || {
+        let captured = (|| {
+            manifest.disks = captured_disks?;
+            if suspend && local_workspace {
                 manifest.metadata.source_workspace = Some(WorkspaceSource::from(&fs::metadata(
                     root.join(DiskRole::Workspace.file_name(false)),
                 )?));
@@ -937,6 +1066,7 @@ impl FirecrackerSandboxBackend {
         .await?
     }
 
+    /// Registers a complete ordered set of devices for a filesystem restore.
     pub async fn register_filesystem_disks(
         &self,
         sandbox_id: SandboxId,
@@ -945,63 +1075,103 @@ impl FirecrackerSandboxBackend {
     ) -> Result<FirecrackerFilesystemDisks> {
         let manifest = FilesystemManifest::from_payload(&payload)?;
         ensure!(
-            manifest.metadata.sandbox_id == sandbox_id && !manifest.metadata.template,
-            "external filesystem disks belong to another sandbox"
-        );
-        ensure!(
             disks.len() == manifest.disks.len(),
             "external filesystem disk set is incomplete"
         );
-        for (disk, saved) in disks.iter().zip(&manifest.disks) {
-            if let FirecrackerDiskCapture::ProviderSnapshot { reference } = &saved.capture {
-                ensure!(
-                    disk.restored_from() == Some(reference),
-                    "external disk was restored from a different provider snapshot"
-                );
-            }
+        let bindings = manifest
+            .disks
+            .iter()
+            .map(|disk| disk.role)
+            .zip(disks)
+            .map(|(role, device)| FirecrackerFilesystemDiskBinding { role, device })
+            .collect();
+        self.register_disk_bindings(sandbox_id, Some(manifest), bindings)
+            .await
+    }
+
+    /// Binds external drives by role. Pass a snapshot for restore, or no snapshot
+    /// to attach provider-prepared drives on the sandbox's first boot.
+    /// Unbound roles use local files. Incomplete snapshot disks require a binding.
+    pub async fn register_filesystem_disk_bindings(
+        &self,
+        sandbox_id: SandboxId,
+        snapshot: Option<SnapshotPayload>,
+        bindings: Vec<FirecrackerFilesystemDiskBinding>,
+    ) -> Result<FirecrackerFilesystemDisks> {
+        let manifest = snapshot
+            .as_ref()
+            .map(FilesystemManifest::from_payload)
+            .transpose()?;
+        self.register_disk_bindings(sandbox_id, manifest, bindings)
+            .await
+    }
+
+    async fn register_disk_bindings(
+        &self,
+        sandbox_id: SandboxId,
+        manifest: Option<FilesystemManifest>,
+        bindings: Vec<FirecrackerFilesystemDiskBinding>,
+    ) -> Result<FirecrackerFilesystemDisks> {
+        if let Some(manifest) = &manifest {
+            ensure!(
+                manifest.metadata.sandbox_id == sandbox_id && !manifest.metadata.template,
+                "external filesystem disks belong to another sandbox"
+            );
+            ensure!(
+                manifest.disks.iter().all(|disk| disk.capture.is_complete()
+                    || bindings.iter().any(|binding| binding.role == disk.role)),
+                "incomplete filesystem snapshot disk requires an external binding"
+            );
         }
         // Opening a block device may wait on a partition scan served by this runtime.
-        let disks = tokio::task::spawn_blocking(move || {
-            disks
+        let (snapshot_key, disks) = tokio::task::spawn_blocking(move || {
+            let disks = bindings
                 .into_iter()
-                .zip(manifest.disks)
-                .map(|(disk, saved)| AttachedDisk::open(disk, saved.role, saved.capacity))
-                .collect::<Result<Vec<_>>>()
+                .map(|binding| {
+                    let saved = manifest
+                        .as_ref()
+                        .map(|manifest| {
+                            manifest.disks.iter().find(|disk| disk.role == binding.role)
+                        .context("external filesystem disk role is absent from the snapshot layout")
+                        })
+                        .transpose()?;
+                    if let Some(DiskManifest {
+                        capture: FirecrackerDiskCapture::ProviderSnapshot { reference },
+                        ..
+                    }) = saved
+                    {
+                        ensure!(
+                            binding.device.restored_from() == Some(reference),
+                            "external disk was restored from a different provider snapshot"
+                        );
+                    }
+                    AttachedDisk::open(
+                        binding.device,
+                        binding.role,
+                        saved.map(|disk| disk.capacity),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok::<_, anyhow::Error>((manifest.map(|manifest| manifest.metadata.key), disks))
         })
         .await??;
-        let mut attached = self
-            .shared
-            .filesystem_disks
-            .lock()
-            .expect("filesystem disks poisoned");
+        let _creation_guard = if snapshot_key.is_none() {
+            let guard = self.shared.lifecycle_locks.lock_sandbox(&sandbox_id).await;
+            ensure!(
+                self.shared.machine_family(&sandbox_id).await?.is_empty(),
+                "fresh external filesystem disks require a sandbox without an allocation"
+            );
+            Some(guard)
+        } else {
+            None
+        };
+        let mut registered = self.shared.filesystem_disks.lock().unwrap();
         ensure!(
-            !attached.contains_key(&sandbox_id),
+            !registered.contains_key(&sandbox_id),
             "sandbox already has external filesystem disks"
         );
-        let identities: HashSet<_> = disks
-            .iter()
-            .map(|disk| (disk.device_number, disk.sequence))
-            .collect();
-        ensure!(
-            identities.len() == disks.len(),
-            "external filesystem disk set contains duplicate devices"
-        );
-        {
-            let mut claimed = CLAIMED_DEVICES.lock().unwrap();
-            ensure!(
-                claimed.is_disjoint(&identities),
-                "external filesystem device is already attached or registered"
-            );
-            claimed.extend(identities);
-        }
-        attached.insert(
-            sandbox_id.clone(),
-            Arc::new(AttachedDisks {
-                key: manifest.metadata.key,
-                disks,
-                claimed: true,
-            }),
-        );
+        let disks = AttachedDisks::claim(snapshot_key, disks)?;
+        registered.insert(sandbox_id.clone(), Arc::new(disks));
         Ok(FirecrackerFilesystemDisks {
             shared: Arc::clone(&self.shared),
             sandbox_id,
@@ -1233,14 +1403,19 @@ impl FirecrackerSandboxBackend {
             .expect("filesystem disks poisoned")
             .get(&request.sandbox_id)
             .cloned();
-        if !manifest.complete() && attached.is_none() {
+        if manifest.disks.iter().any(|disk| {
+            !disk.capture.is_complete()
+                && attached
+                    .as_ref()
+                    .is_none_or(|bound| bound.disk(disk.role).is_none())
+        }) {
             return Err(
                 anyhow::anyhow!("partial filesystem snapshot requires external disks").into(),
             );
         }
         if attached
             .as_ref()
-            .is_some_and(|disks| disks.key != manifest.metadata.key)
+            .is_some_and(|disks| disks.snapshot_key.as_deref() != Some(&manifest.metadata.key))
         {
             return Err(
                 anyhow::anyhow!("external disks belong to another filesystem snapshot").into(),
@@ -1287,7 +1462,7 @@ impl FirecrackerSandboxBackend {
                 .await,
         );
         for record in self.shared.machine_family(&resolved.sandbox_id).await? {
-            if record.external_disks
+            if record.has_external_disks()
                 && !self.shared.has_active_filesystem_disks(&record.machine_id)
                 && observe_machine_process(&self.shared.pid_path(&record.machine_id))?
                     == Some(false)
@@ -1308,7 +1483,9 @@ impl FirecrackerSandboxBackend {
                 &spec_hash,
                 None,
                 resource_grant,
-                attached.is_some(),
+                attached
+                    .as_ref()
+                    .map_or_else(Vec::new, |disks| disks.roles()),
             )
             .await?;
         if let Some(attached) = &attached {
@@ -1443,7 +1620,7 @@ pub(super) async fn snapshot_filesystem(
         if sandbox_spec_hash(&request.spec) != source.spec_hash {
             return Err(anyhow::anyhow!("filesystem capture specification changed").into());
         }
-        if template && source.external_disks {
+        if template && source.has_external_disks() {
             return Err(anyhow::anyhow!(
                 "external filesystem disks cannot be captured as a template"
             )
@@ -1835,15 +2012,14 @@ fn install_disks(
         },
     );
     ensure!(
-        capture.disks.iter().map(|disk| disk.role).eq(roles)
-            && attached.is_none_or(|disks| disks.disks.len() == capture.disks.len()),
+        capture.disks.iter().map(|disk| disk.role).eq(roles),
         "capture disks differ from restore layout"
     );
     let targets = capture
         .disks
         .iter()
         .map(|disk| {
-            let target = if attached.is_some() {
+            let target = if record.is_external_disk(disk.role) {
                 None
             } else {
                 match disk.role {
@@ -1867,34 +2043,25 @@ fn install_disks(
         targets: Vec::new(),
         _locks: locks,
     };
-    for (index, (source, (jailed, target))) in capture.disks.iter().zip(targets).enumerate() {
+    let host_uid = jailer_uid(config, record)?;
+    for (source, (jailed, target)) in capture.disks.iter().zip(targets) {
         if jailed.try_exists()? {
             fs::remove_file(&jailed)?;
         }
-        let external = attached.map(|set| &set.disks[index]);
+        let external = attached.and_then(|set| set.disk(source.role));
         let has_file = external.is_none_or(|disk| disk.backing.is_some());
         if let Some(disk) = external {
-            ensure!(
-                source.role == disk.role,
-                "external disk layout differs from filesystem capture"
-            );
-            if let Some((backing, _, _)) = &disk.backing {
-                fs::hard_link(backing, &jailed)?;
-            }
-            install_block_device(
-                disk.owner.device_path(),
-                &root.join(source.role.file_name(true)),
-                jailer_uid(config, record)?,
-            )?;
-            disk.validate(&jailed)?;
+            disk.install(&root, host_uid)?;
         } else {
+            ensure!(
+                source.capture.is_complete(),
+                "incomplete disk requires an external binding"
+            );
             let file = source
                 .file
                 .as_ref()
-                .context("external disk must be registered before restore")?;
+                .context("complete snapshot disk file is missing")?;
             copy_sparse_reflink(file, &jailed)?;
-        }
-        if has_file {
             fs::set_permissions(&jailed, Permissions::from_mode(0o600))?;
         }
         if source.role == DiskRole::Workspace
@@ -1903,7 +2070,7 @@ fn install_disks(
             grow_workspace(
                 &jailed,
                 size.get(),
-                jailer_uid(config, record)?,
+                host_uid,
                 external.map(|disk| (source.capacity_bytes, disk)),
             )?;
         }

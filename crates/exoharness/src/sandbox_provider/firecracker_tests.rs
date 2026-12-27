@@ -469,7 +469,7 @@ fn capacity_scan_counts_processes_instead_of_manifests() {
         spec_hash: "live".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
-        external_disks: false,
+        external_disks: Vec::new(),
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -517,7 +517,7 @@ fn manifest_publish_does_not_replace_an_existing_machine() {
         spec_hash: "first".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
-        external_disks: false,
+        external_disks: Vec::new(),
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -550,7 +550,7 @@ fn persisted_lease_expires_machine_after_idle_ttl() {
         spec_hash: "spec".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
-        external_disks: false,
+        external_disks: Vec::new(),
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -643,7 +643,7 @@ fn snapshot_gc_reaps_only_unreferenced_fork_templates() {
             spec_hash: "spec".to_string(),
             runtime: test_runtime(),
             resource_grant: None,
-            external_disks: false,
+            external_disks: Vec::new(),
             resolved_image: "/images/base.ext4".to_string(),
             slot: 1,
             network_enabled: false,
@@ -711,7 +711,7 @@ fn snapshot_gc_does_not_delete_fork_between_capture_and_manifest_publish() {
             spec_hash: "spec".to_string(),
             runtime: test_runtime(),
             resource_grant: None,
-            external_disks: false,
+            external_disks: Vec::new(),
             resolved_image: "/images/base.ext4".to_string(),
             slot: 1,
             network_enabled: false,
@@ -760,7 +760,7 @@ fn fork_snapshots_are_unique_per_target() {
         spec_hash: "spec".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
-        external_disks: false,
+        external_disks: Vec::new(),
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -793,7 +793,7 @@ fn explicit_snapshots_are_unique_and_reusable() {
         spec_hash: "spec".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
-        external_disks: false,
+        external_disks: Vec::new(),
         resolved_image: "/images/base.ext4".to_string(),
         slot: 7,
         network_enabled: true,
@@ -830,7 +830,7 @@ async fn ram_capture_rejects_external_disks_before_touching_the_source() -> Resu
     let fixture = DurableStopFixture::new().await?;
     let shared = &fixture.backend.shared;
     let mut source = fixture.machine.record.clone();
-    source.external_disks = true;
+    source.external_disks = vec![filesystem::DiskRole::Overlay];
     replace_manifest(&shared.config.state_root, &source)?;
     let error = FirecrackerSandboxBackend::capture_snapshot_locked(
         shared,
@@ -1353,7 +1353,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
             "spec",
             None,
             SandboxResourceShape::new(1, 8193),
-            false,
+            Vec::new(),
         )
         .await
         .unwrap_err();
@@ -1365,7 +1365,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
     oversized.spec.resources = SandboxResourceShape::new(1, 8193);
     assert!(
         shared
-            .new_machine_record(&oversized, "fc-oversized", "spec", None, None, false)
+            .new_machine_record(&oversized, "fc-oversized", "spec", None, None, Vec::new())
             .await
             .is_err()
     );
@@ -1378,7 +1378,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
             "spec",
             None,
             SandboxResourceShape::new(1, 8192),
-            false,
+            Vec::new(),
         )
         .await?;
     let persisted = shared
@@ -1440,7 +1440,7 @@ async fn reapers_skip_busy_families_and_revisit_them_after_release() -> Result<(
             let hash = sandbox_spec_hash(&request.spec);
             let id = machine_id(sandbox, &hash);
             shared
-                .new_machine_record(&request, &id, &hash, None, None, false)
+                .new_machine_record(&request, &id, &hash, None, None, Vec::new())
                 .await?;
             ids.push(id);
         }
@@ -1618,7 +1618,7 @@ async fn idle_reap_closes_egress_before_machine_cleanup_can_fail() -> Result<()>
         spec_hash: "test".into(),
         runtime: test_runtime(),
         resource_grant: None,
-        external_disks: false,
+        external_disks: Vec::new(),
         resolved_image: "/images/test.ext4".into(),
         slot: 1,
         network_enabled: false,
@@ -1709,7 +1709,7 @@ impl DurableStopFixture {
             spec_hash: sandbox_spec_hash(&request.spec),
             runtime: test_runtime(),
             resource_grant: None,
-            external_disks: false,
+            external_disks: Vec::new(),
             resolved_image: request.spec.image.clone(),
             slot: 1,
             network_enabled: false,
@@ -2036,7 +2036,7 @@ fn resource_disks_have_independent_guest_mounts_and_read_only_drives() -> Result
         spec_hash: "resources".into(),
         runtime: test_runtime(),
         resource_grant: None,
-        external_disks: false,
+        external_disks: Vec::new(),
         resolved_image: "/base.ext4".into(),
         slot: 1,
         network_enabled: false,
@@ -2353,7 +2353,7 @@ async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
     let spec_hash = sandbox_spec_hash(&request.spec);
     let id = machine_id(&request.sandbox_id, &spec_hash);
     let record = shared
-        .new_machine_record(&request, &id, &spec_hash, None, None, false)
+        .new_machine_record(&request, &id, &spec_hash, None, None, Vec::new())
         .await?;
     let machine = machine_from_record(&shared.config, record);
     fs::create_dir_all(machine.vsock_path.parent().unwrap())?;

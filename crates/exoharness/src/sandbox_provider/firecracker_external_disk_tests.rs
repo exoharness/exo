@@ -61,6 +61,8 @@ struct SnapshotOnlyDisk {
     fail: AtomicBool,
     oversized: AtomicBool,
     attempts: StdMutex<Vec<String>>,
+    staged_overlay: StdMutex<Option<PathBuf>>,
+    copied_overlay_on_abort: AtomicBool,
 }
 
 impl SnapshotOnlyDisk {
@@ -86,6 +88,8 @@ impl SnapshotOnlyDisk {
             fail: AtomicBool::new(false),
             oversized: AtomicBool::new(false),
             attempts: StdMutex::new(Vec::new()),
+            staged_overlay: StdMutex::default(),
+            copied_overlay_on_abort: AtomicBool::new(false),
         });
         std::os::unix::fs::symlink(&disk.device, &disk.alias)?;
         Ok(disk)
@@ -105,8 +109,9 @@ impl FirecrackerFilesystemDisk for SnapshotOnlyDisk {
         self.source.as_ref()
     }
 
-    fn capture(&self, attempt_id: &str, _destination: &Path) -> Result<FirecrackerDiskCapture> {
+    fn capture(&self, attempt_id: &str, destination: &Path) -> Result<FirecrackerDiskCapture> {
         self.attempts.lock().unwrap().push(attempt_id.to_owned());
+        *self.staged_overlay.lock().unwrap() = Some(destination.with_file_name("overlay.ext4"));
         let mut id = format!("{attempt_id}/{}", new_capture_key());
         let snapshot = self.store.join("captures").join(&id);
         fs::create_dir_all(snapshot.parent().context("provider attempt directory")?)?;
@@ -129,6 +134,14 @@ impl FirecrackerFilesystemDisk for SnapshotOnlyDisk {
     }
 
     fn abort_capture(&self, attempt_id: &str) -> Result<()> {
+        self.copied_overlay_on_abort.store(
+            self.staged_overlay
+                .lock()
+                .unwrap()
+                .take()
+                .is_some_and(|path| path.is_file()),
+            Ordering::SeqCst,
+        );
         remove_directory_if_present(&self.store.join("captures").join(attempt_id))
     }
 
@@ -231,6 +244,27 @@ impl Drop for LoopDisk {
 
 fn config(root: &Path, image: &str) -> FirecrackerConfig {
     native_config(root.join("s"), image)
+}
+
+fn binding(role: DiskRole, device: &Arc<SnapshotOnlyDisk>) -> FirecrackerFilesystemDiskBinding {
+    FirecrackerFilesystemDiskBinding {
+        role,
+        device: device.clone(),
+    }
+}
+
+fn add_local_resource(request: &mut SandboxRequest) -> Result<()> {
+    let mut mount = request.spec.mounts[0].clone();
+    let directory = mount.host_path.with_file_name("local");
+    fs::create_dir(&directory)?;
+    copy_sparse_reflink(
+        &mount.host_path.join("volume.ext4"),
+        &directory.join("volume.ext4"),
+    )?;
+    mount.host_path = directory;
+    mount.guest_path = "/local".into();
+    request.spec.mounts.push(mount);
+    Ok(())
 }
 
 async fn register_loop_disks(
@@ -630,14 +664,18 @@ async fn external_capture_and_detach_flush_buffered_host_writes() -> Result<()> 
     let disk = LoopDisk::new(root.path(), 0, &source)?;
     disk.complete.store(true, Ordering::SeqCst);
     let device = OpenOptions::new().write(true).open(&disk.device)?;
-    let attached = Arc::new(AttachedDisks {
-        key: new_capture_key(),
-        disks: vec![AttachedDisk::open(disk.clone(), DiskRole::Overlay, size)?],
-        claimed: false,
-    });
+    let attached = Arc::new(AttachedDisks::claim(
+        None,
+        vec![AttachedDisk::open(
+            disk.clone(),
+            DiskRole::Overlay,
+            Some(size),
+        )?],
+    )?);
     device.write_all_at(b"last write", 4096)?;
     let captured = root.path().join("captured");
     fs::create_dir(&captured)?;
+    attached.flush().await?;
     assert_eq!(
         attached.capture("attempt", &captured).await?,
         vec![DiskManifest {
@@ -669,7 +707,7 @@ fn external_disk_rejects_a_device_larger_than_its_backing() -> Result<()> {
         .write(true)
         .open(&disk.backing)?
         .set_len(size)?;
-    assert!(AttachedDisk::open(disk.clone(), DiskRole::Overlay, size).is_err());
+    assert!(AttachedDisk::open(disk.clone(), DiskRole::Overlay, Some(size)).is_err());
     Ok(())
 }
 
@@ -692,8 +730,8 @@ fn external_workspace_growth_uses_the_device_and_preserves_sparse_backing() -> R
     copy_sparse_reflink(&source, &image)?;
     File::options().write(true).open(&image)?.set_len(size)?;
     let disk = LoopDisk::new(root.path(), 0, &image)?;
-    assert!(AttachedDisk::open(disk.clone(), DiskRole::Overlay, size / 2).is_err());
-    let identity = AttachedDisk::open(disk.clone(), DiskRole::Workspace, size / 2)?;
+    assert!(AttachedDisk::open(disk.clone(), DiskRole::Overlay, Some(size / 2)).is_err());
+    let identity = AttachedDisk::open(disk.clone(), DiskRole::Workspace, Some(size / 2))?;
     let other = LoopDisk::new(root.path(), 1, &image)?;
     let node = disk.backing.with_extension("block");
     install_block_device(&other.device, &node, 65534)?;
@@ -1029,9 +1067,270 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
             .load_machine_record(&id)
             .await?
             .context("allocation lost")?
-            .external_disks
+            .has_external_disks()
     );
     backend.terminate_all().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
+async fn native_mixed_filesystem_restores_without_source_worker() -> Result<()> {
+    let temp = tempfile::Builder::new().prefix("m").tempdir()?;
+    let image = std::env::var("FIRECRACKER_IMAGE")?;
+    let source_config = config(&temp.path().join("a"), &image);
+    let destination_config = config(&temp.path().join("b"), &image);
+    let store = temp.path().join("provider");
+    let transfer = temp.path().join("transfer");
+    fs::create_dir(&store)?;
+    fs::create_dir(&transfer)?;
+    let source = FirecrackerSandboxBackend::new(source_config.clone()).await?;
+    let mut request = native_request(&source_config, "mixed", &image)?;
+    add_local_resource(&mut request)?;
+    let seed = request.spec.mounts[0].host_path.join("volume.ext4");
+    fs::set_permissions(&seed, Permissions::from_mode(0o444))?;
+    let workspace = SnapshotOnlyDisk::new(&seed, &store, None)?;
+    let repo = SnapshotOnlyDisk::new(&seed, &store, None)?;
+
+    let exported = async {
+        let registration = source.register_filesystem_disk_bindings(
+            request.sandbox_id.clone(),
+            None,
+            vec![binding(DiskRole::Resource(0), &repo), binding(DiskRole::Workspace, &workspace)],
+        ).await?;
+        let running = source.acquire(request.clone()).await?;
+        drop(registration);
+        shell(&running, "printf overlay > /tmp/proof; printf workspace > /workspace/proof; printf repo > /repo/proof; printf local > /local/proof").await?;
+        let record = restored_machine(&source, running.as_ref()).await?;
+        assert_eq!(record.external_disks, [DiskRole::Workspace, DiskRole::Resource(0)]);
+        let proof = "cat /tmp/proof /workspace/proof /repo/proof /local/proof";
+        let previous = running.snapshot(SnapshotKind::Filesystem).await?;
+        let saved = source.filesystem_snapshot(previous.clone()).await?;
+        let previous_refs = saved.disks.iter().filter_map(|disk| {
+            match &disk.capture {
+                FirecrackerDiskCapture::ProviderSnapshot { reference } => Some(reference.clone()),
+                _ => None,
+            }
+        }).collect::<Vec<_>>();
+        drop(saved);
+
+        let overlay = jail_root(&source_config, &record.machine_id).join(DiskRole::Overlay.file_name(false));
+        let hidden = overlay.with_extension("hidden");
+        fs::rename(&overlay, &hidden)?;
+        let failed = source.suspend(request.clone(), SnapshotKind::Filesystem).await;
+        fs::rename(hidden, &overlay)?;
+        let error = failed.err().context("missing local disk was captured")?;
+        assert!(error.to_string().contains("capturing required filesystem disk overlay.ext4"));
+        let last_attempt = |disk: &SnapshotOnlyDisk| {
+            disk.attempts.lock().unwrap().last().cloned().context("missing provider capture attempt")
+        };
+        let local_failure = last_attempt(&workspace)?;
+        assert_eq!(last_attempt(&repo)?, local_failure);
+        assert!(!store.join("captures").join(&local_failure).exists());
+        assert_eq!(shell(&running, proof).await?, "overlayworkspacerepolocal");
+
+        repo.fail.store(true, Ordering::SeqCst);
+        let error = source.suspend(request.clone(), SnapshotKind::Filesystem)
+            .await.err().context("provider failure was accepted")?;
+        assert!(error.to_string().contains("injected provider capture failure"));
+        let provider_failure = last_attempt(&repo)?;
+        assert_ne!(provider_failure, local_failure);
+        assert_eq!(last_attempt(&workspace)?, provider_failure);
+        assert!(repo.copied_overlay_on_abort.load(Ordering::SeqCst));
+        assert!(!store.join("captures").join(provider_failure).exists());
+        assert_eq!(shell(&running, proof).await?, "overlayworkspacerepolocal");
+        assert!(source.filesystem_snapshot(previous).await.is_ok());
+        assert!(previous_refs.iter().all(|reference| store.join("captures").join(&reference.id).is_file()));
+
+        let snapshot = source.suspend(request.clone(), SnapshotKind::Filesystem).await?;
+        let capture = source.filesystem_snapshot(snapshot.clone()).await?;
+        let base = transfer.join("base.ext4");
+        copy_sparse_reflink(&capture.base_image, &base)?;
+        let mut disks = Vec::new();
+        let mut refs = Vec::new();
+        for disk in &capture.disks {
+            match (disk.role, &disk.capture) {
+                (DiskRole::Overlay | DiskRole::Resource(1), FirecrackerDiskCapture::CompleteFile) => {
+                    let path = transfer.join(disk.role.file_name(false));
+                    copy_sparse_reflink(disk.file.as_deref().context("captured local file")?, &path)?;
+                    disks.push(FirecrackerFilesystemImportDisk::CapturedFile(path));
+                }
+                (DiskRole::Workspace | DiskRole::Resource(0), FirecrackerDiskCapture::ProviderSnapshot { reference }) => {
+                    assert!(disk.file.is_none());
+                    refs.push((disk.role, reference.clone()));
+                    disks.push(FirecrackerFilesystemImportDisk::ProviderReference);
+                }
+                _ => bail!("unexpected capture for {:?}", disk.role),
+            }
+        }
+        Ok::<_, anyhow::Error>((snapshot, base, disks, refs))
+    }.await;
+    let cleanup = source.terminate_all().await;
+    let (snapshot, base, disks, refs) = exported?;
+    cleanup?;
+    drop(source);
+    fs::remove_dir_all(&source_config.state_root)?;
+
+    let destination = FirecrackerSandboxBackend::new(destination_config.clone()).await?;
+    let restored = async {
+        let mut request = native_request(&destination_config, "mixed", &image)?;
+        add_local_resource(&mut request)?;
+        let imported = destination
+            .import_filesystem_snapshot_disks(
+                snapshot,
+                base,
+                disks,
+                FirecrackerFilesystemBaseVerification::Verify,
+            )
+            .await?;
+        assert!(
+            destination
+                .acquire_from_snapshot(request.clone(), imported.clone())
+                .await
+                .err()
+                .context("unbound partial restore succeeded")?
+                .to_string()
+                .contains("requires external disks")
+        );
+        let devices = refs
+            .into_iter()
+            .map(|(role, reference)| {
+                let file = store.join("captures").join(&reference.id);
+                let device = SnapshotOnlyDisk::new(&file, &store, Some(reference))?;
+                Ok((role, device))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bindings = || {
+            devices
+                .iter()
+                .map(|(role, device)| binding(*role, device))
+                .collect::<Vec<_>>()
+        };
+        let error = destination
+            .register_filesystem_disk_bindings(
+                request.sandbox_id.clone(),
+                Some(imported.clone()),
+                vec![binding(devices[0].0, &devices[0].1)],
+            )
+            .await
+            .err()
+            .context("missing incomplete disk binding was accepted")?;
+        assert!(error.to_string().contains("requires an external binding"));
+        let mut unknown = bindings();
+        unknown.push(binding(
+            DiskRole::Resource(request.spec.mounts.len()),
+            &devices[0].1,
+        ));
+        let error = destination
+            .register_filesystem_disk_bindings(
+                request.sandbox_id.clone(),
+                Some(imported.clone()),
+                unknown,
+            )
+            .await
+            .err()
+            .context("unknown role was accepted")?;
+        assert!(
+            error
+                .to_string()
+                .contains("absent from the snapshot layout")
+        );
+        let registration = destination
+            .register_filesystem_disk_bindings(
+                request.sandbox_id.clone(),
+                Some(imported.clone()),
+                bindings(),
+            )
+            .await?;
+        let running = destination.acquire_from_snapshot(request, imported).await?;
+        assert_eq!(
+            shell(
+                &running,
+                "cat /tmp/proof /workspace/proof /repo/proof /local/proof"
+            )
+            .await?,
+            "overlayworkspacerepolocal"
+        );
+        drop(registration);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = destination.terminate_all().await;
+    restored?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
+async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
+    use std::num::NonZeroU64;
+
+    let temp = tempfile::Builder::new().prefix("r").tempdir()?;
+    let image = std::env::var("FIRECRACKER_IMAGE")?;
+    let mut config = config(temp.path(), &image);
+    config.max_machines = NonZeroUsize::new(2);
+    let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
+    let store = temp.path().join("provider");
+    fs::create_dir(&store)?;
+    let result = async {
+        let mut first = native_request(&config, "repo-first", &image)?;
+        let second = native_request(&config, "repo-second", &image)?;
+        let size = gib_bytes(config.workspace_size_gib, "workspace")?;
+        first.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(size);
+        let seed = first.spec.mounts[0].host_path.join("volume.ext4");
+        fs::set_permissions(&seed, Permissions::from_mode(0o444))?;
+        let repo_a = SnapshotOnlyDisk::new(&seed, &store, None)?;
+        let repo_b = SnapshotOnlyDisk::new(&seed, &store, None)?;
+        let error = backend.register_filesystem_disk_bindings(
+            first.sandbox_id.clone(), None, vec![binding(DiskRole::Resource(0), &repo_a), binding(DiskRole::Resource(0), &repo_b)],
+        ).await.err().context("duplicate role was accepted")?;
+        assert!(error.to_string().contains("duplicate external filesystem disk role"));
+        let unknown = backend.register_filesystem_disk_bindings(
+            first.sandbox_id.clone(), None, vec![binding(DiskRole::Resource(first.spec.mounts.len()), &repo_a)],
+        ).await?;
+        let error = backend.acquire(first.clone()).await.err().context("unknown fresh role was accepted")?;
+        assert!(error.to_string().contains("absent from the sandbox layout"));
+        // Drop the rejected registration before binding the real device.
+        drop(unknown);
+        let repo_a = SnapshotOnlyDisk::new(&seed, &store, None)?;
+        let first_binding = backend.register_filesystem_disk_bindings(
+            first.sandbox_id.clone(), None, vec![binding(DiskRole::Resource(0), &repo_a)],
+        ).await?;
+        let second_binding = backend.register_filesystem_disk_bindings(
+            second.sandbox_id.clone(), None, vec![binding(DiskRole::Resource(0), &repo_b)],
+        ).await?;
+        let a = backend.acquire(first.clone()).await?;
+        let b = backend.acquire(second).await?;
+        drop((first_binding, second_binding));
+        shell(&a, "test ! -e /repo/proof && printf first > /repo/proof && printf local > /workspace/proof").await?;
+        shell(&b, "test ! -e /repo/proof && printf second > /repo/proof").await?;
+        assert_eq!(shell(&a, "cat /repo/proof").await?, "first");
+        assert_eq!(shell(&b, "cat /repo/proof").await?, "second");
+
+        let record = restored_machine(&backend, a.as_ref()).await?;
+        let disk = workspace_disk(&config, record.workspace_id.as_deref().context("local workspace ID")?);
+        assert_eq!(fs::metadata(&disk)?.len(), size);
+        first.spec.image = a.effective_image().context("effective image")?;
+        first.provider_state = a.provider_state();
+        let a = backend.acquire(first.clone()).await?;
+        assert_eq!(shell(&a, "cat /workspace/proof").await?, "local");
+        let snapshot = backend.suspend(first.clone(), SnapshotKind::Filesystem).await?;
+        let view = backend.filesystem_snapshot(snapshot.clone()).await?;
+        let local = view.disks.iter().find(|disk| disk.role == DiskRole::Workspace).context("workspace capture")?;
+        assert!(local.file.is_some() && local.capture.is_complete());
+        let committed = temp.path().join("committed-checkpoint");
+        fs::write(&committed, &snapshot.bytes)?;
+        File::open(committed)?.sync_all()?;
+        assert!(disk.is_file());
+        assert!(backend.reclaim_suspended_workspace(&first.sandbox_id, snapshot).await?);
+        assert!(!disk.exists());
+        assert_eq!(shell(&b, "cat /repo/proof").await?, "second");
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    let cleanup = backend.terminate_all().await;
+    result?;
+    cleanup?;
     Ok(())
 }
 
