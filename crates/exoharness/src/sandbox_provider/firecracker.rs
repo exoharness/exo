@@ -744,9 +744,15 @@ struct NewAllocation {
     claim: tokio::fs::File,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+struct EgressInitFault {
+    stop_pid_override: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 struct WarmMachineEntry {
     egress_proxy: Option<crate::SandboxEgressProxy>,
+    networking: SandboxNetworkPolicy,
     machine_id: String,
     spec_hash: String,
     idle_ttl: Option<Duration>,
@@ -895,7 +901,7 @@ struct Shared {
     #[cfg(all(test, target_os = "linux"))]
     stop_pid_override: StdMutex<Option<PathBuf>>,
     #[cfg(all(test, target_os = "linux"))]
-    egress_source_override: StdMutex<Option<Ipv4Addr>>,
+    egress_init_fault: StdMutex<Option<EgressInitFault>>,
 }
 
 impl Drop for Shared {
@@ -1087,23 +1093,9 @@ impl FirecrackerSandboxBackend {
             .lifecycle_locks
             .lock_machine(&state.machine_id)
             .await;
-        ensure!(
-            self.shared.is_running(&state.machine_id).await? == Some(true),
-            "egress VM is no longer running"
-        );
-        ensure!(!transport.is_closed(), "egress listener is closed");
-        let previous = self
-            .shared
-            .egress_transports
-            .lock()
-            .expect("Firecracker egress map poisoned")
-            .insert(state.machine_id, transport.clone());
-        if let Some(previous) = previous
-            && !Arc::ptr_eq(&previous, &transport)
-        {
-            previous.close();
-        }
-        Ok(())
+        self.shared
+            .track_egress_locked(&state.machine_id, transport)
+            .await
     }
 
     async fn egress_transport(
@@ -1253,7 +1245,7 @@ impl FirecrackerSandboxBackend {
                 #[cfg(all(test, target_os = "linux"))]
                 stop_pid_override: StdMutex::default(),
                 #[cfg(all(test, target_os = "linux"))]
-                egress_source_override: StdMutex::default(),
+                egress_init_fault: StdMutex::default(),
             }),
         })
     }
@@ -1652,7 +1644,7 @@ impl FirecrackerSandboxBackend {
             }
             .await;
             if acquired.is_err()
-                && let Err(cleanup_error) = self.shared.cleanup_machine(&machine_id, true).await
+                && let Err(cleanup_error) = self.shared.teardown_machine(&machine_id).await
             {
                 tracing::warn!(%machine_id, %cleanup_error, "failed cleaning up unsuccessful Firecracker snapshot restore");
             }
@@ -1876,6 +1868,7 @@ impl FirecrackerSandboxBackend {
                 request.sandbox_id.clone(),
                 WarmMachineEntry {
                     egress_proxy: request.egress_proxy,
+                    networking: request.policy.networking.clone(),
                     machine_id: target_machine_id.clone(),
                     spec_hash: spec_hash.clone(),
                     idle_ttl: request.lifecycle.idle_ttl,
@@ -1907,13 +1900,6 @@ impl FirecrackerSandboxBackend {
         snapshot: Option<FirecrackerSnapshotManifest>,
     ) -> crate::SandboxResult<Arc<dyn ManagedSandboxHandle>> {
         let new_allocation = &StdMutex::new(None);
-        let terminate = async {
-            let allocation = new_allocation.lock().unwrap().take();
-            if let Some(allocation) = allocation {
-                self.shared.rollback_acquire(allocation).await?;
-            }
-            Ok(())
-        };
         self.egress
             .acquire(
                 crate::egress::AcquisitionMode::Acquire,
@@ -1939,21 +1925,18 @@ impl FirecrackerSandboxBackend {
                     };
                     if let Some(egress) = egress {
                         *new_allocation.lock().unwrap() = handle.new_allocation.take();
-                        let source = handle.machine.record.network().guest_ip;
-                        self.track_egress(&handle, egress.transport()).await?;
-                        #[cfg(all(test, target_os = "linux"))]
-                        let source = self
+                        let _guard = self
                             .shared
-                            .egress_source_override
-                            .lock()
-                            .unwrap()
-                            .unwrap_or(source);
-                        egress.initialize(&handle, source).await?;
-                        handle.egress = Some(egress);
+                            .lifecycle_locks
+                            .lock_machine(&handle.machine.record.machine_id)
+                            .await;
+                        self.shared
+                            .initialize_egress_locked(&mut handle, egress)
+                            .await?;
                     }
                     Ok(handle)
                 },
-                terminate,
+                self.shared.rollback_acquire(new_allocation),
             )
             .await
             .map(|handle| handle as Arc<dyn crate::ManagedSandboxHandle>)
@@ -2541,6 +2524,52 @@ impl FirecrackerSandboxHandle {
 }
 
 impl Shared {
+    async fn track_egress_locked(
+        &self,
+        machine_id: &str,
+        transport: Arc<dyn crate::egress::EgressTransport>,
+    ) -> Result<()> {
+        ensure!(
+            self.is_running(machine_id).await? == Some(true),
+            "egress VM is no longer running"
+        );
+        ensure!(!transport.is_closed(), "egress listener is closed");
+        let previous = self
+            .egress_transports
+            .lock()
+            .expect("Firecracker egress map poisoned")
+            .insert(machine_id.to_owned(), transport.clone());
+        if let Some(previous) = previous
+            && !Arc::ptr_eq(&previous, &transport)
+        {
+            previous.close();
+        }
+        Ok(())
+    }
+
+    async fn initialize_egress_locked(
+        &self,
+        handle: &mut FirecrackerSandboxHandle,
+        egress: Arc<SandboxEgress>,
+    ) -> Result<()> {
+        let record = &handle.machine.record;
+        self.track_egress_locked(&record.machine_id, egress.transport())
+            .await?;
+        let source = record.network().guest_ip;
+        #[cfg(all(test, target_os = "linux"))]
+        let source = if let Some(fault) = self.egress_init_fault.lock().unwrap().take() {
+            if let Some(path) = fault.stop_pid_override {
+                *self.stop_pid_override.lock().unwrap() = Some(path);
+            }
+            Ipv4Addr::UNSPECIFIED
+        } else {
+            source
+        };
+        egress.initialize(handle, source).await?;
+        handle.egress = Some(egress);
+        Ok(())
+    }
+
     async fn is_running(&self, machine_id: &str) -> Result<Option<bool>> {
         if !valid_machine_id(machine_id) {
             bail!("invalid Firecracker machine id");
@@ -2737,33 +2766,53 @@ impl Shared {
                         .await
                         .is_ok()
                 {
-                    if let Some(proxy) = request.egress_proxy
-                        && self
-                            .warm_machines
-                            .lock()
-                            .await
-                            .get(&request.sandbox_id)
-                            .is_none_or(|entry| entry.egress_proxy != Some(proxy))
-                    {
-                        let network = machine.record.network();
-                        let policy = request.policy.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let rules = format!(
-                                "delete table inet {}\n{}",
-                                network.nft_table,
-                                proxy_network_firewall_rules(&network, &policy, proxy)?
-                            );
-                            run_checked_input("nft", &["-f", "-"], rules.as_bytes())
-                        })
-                        .await
-                        .context("joining Firecracker firewall update")??;
+                    if !record.network_enabled && request.egress_proxy.is_some() {
+                        return Err(
+                            anyhow!("the running Firecracker VM has no network device").into()
+                        );
                     }
-
                     // TODO: Reapply memory limits on warm adoption even when nothing grew.
                     // Changing memory_overhead_percent across restarts can leave memory.max
                     // inconsistent with host_resource_reservation.
                     self.initialize_resources(&machine.record, Some(resources.cpu_millis()))
                         .await?;
+
+                    if record.network_enabled
+                        && self
+                            .warm_machines
+                            .lock()
+                            .await
+                            .get(&request.sandbox_id)
+                            .is_none_or(|entry| {
+                                entry.machine_id != machine_id
+                                    || entry.egress_proxy != request.egress_proxy
+                                    || entry.networking != request.policy.networking
+                            })
+                    {
+                        let network = machine.record.network();
+                        let config = self.config.clone();
+                        let policy = request.policy.clone();
+                        let proxy = request.egress_proxy;
+                        tokio::task::spawn_blocking(move || {
+                            let rules = format!(
+                                "delete table inet {}\n{}",
+                                network.nft_table,
+                                network_firewall_rules(&config, &network, &policy, proxy)?
+                            );
+                            run_checked_input("nft", &["-f", "-"], rules.as_bytes())
+                        })
+                        .await
+                        .context("joining Firecracker firewall update")??;
+                        // Track the rules that were installed even if a later
+                        // acquisition step (such as proxy setup) fails.
+                        if let Some(entry) =
+                            self.warm_machines.lock().await.get_mut(&request.sandbox_id)
+                            && entry.machine_id == machine_id
+                        {
+                            entry.egress_proxy = proxy;
+                            entry.networking = request.policy.networking.clone();
+                        }
+                    }
                     return Ok((machine, false));
                 }
                 self.host_fingerprint
@@ -2791,23 +2840,11 @@ impl Shared {
                 record
             }
         };
-        let readiness = match self
-            .prepare_and_launch(request, &record, pre_staged, install_external)
-            .await
-        {
-            Ok(readiness) => readiness,
-            Err(error) => {
-                if let Err(cleanup_error) = self
-                    .cleanup_machine(machine_id, !reusing_existing_machine)
-                    .await
-                {
-                    tracing::warn!(%cleanup_error, machine_id, "failed cleaning up unsuccessful Firecracker launch");
-                }
-                return Err(error.into());
-            }
-        };
         let machine = machine_from_record(&self.config, record);
         let ready = async {
+            let readiness = self
+                .prepare_and_launch(request, &machine.record, pre_staged, install_external)
+                .await?;
             match readiness {
                 GuestReadiness::Signal(listener) => {
                     wait_for_guest(self, machine_id, listener).await?
@@ -2818,52 +2855,46 @@ impl Shared {
                 .sync_clock()
                 .await?;
             self.initialize_resources(&machine.record, None).await?;
+            if machine.record.network_enabled
+                && machine
+                    .record
+                    .snapshot_network_slot
+                    .is_some_and(|slot| slot != machine.record.slot)
+            {
+                // A clone must use its own address, including after resuming guest memory.
+                self.reconfigure_restored_network(&machine).await?;
+            }
+            if machine.record.snapshot_template.is_some() && !request.spec.mounts.is_empty() {
+                let mounts = request
+                    .spec
+                    .mounts
+                    .iter()
+                    .enumerate()
+                    .map(
+                        |(index, mount)| exo_firecracker_protocol::GuestResourceMount {
+                            device: format!("/dev/vd{}", char::from(b'c' + index as u8)),
+                            path: mount.guest_path.clone(),
+                            read_only: mount.access == crate::SandboxMountAccess::ReadOnly,
+                        },
+                    )
+                    .collect();
+                GuestClient::new(Arc::clone(self), machine.vsock_path.clone())
+                    .mount_resources(mounts)
+                    .await?;
+            }
             Ok::<_, anyhow::Error>(())
         }
         .await;
         if let Err(error) = ready {
-            if let Err(cleanup_error) = self
-                .cleanup_machine(machine_id, !reusing_existing_machine)
-                .await
-            {
-                tracing::warn!(%cleanup_error, machine_id, "failed cleaning up unsuccessful Firecracker guest boot");
+            let cleanup = if reusing_existing_machine {
+                self.cleanup_machine(machine_id, false).await
+            } else {
+                self.teardown_machine(machine_id).await
+            };
+            if let Err(cleanup_error) = cleanup {
+                tracing::warn!(%cleanup_error, machine_id, "failed cleaning up unsuccessful Firecracker launch");
             }
             return Err(error.into());
-        }
-        if machine.record.network_enabled
-            && machine
-                .record
-                .snapshot_network_slot
-                .is_some_and(|slot| slot != machine.record.slot)
-        {
-            // A clone that keeps the source's in-memory IP would be unreachable
-            // at its own address and could impersonate the source's inside its
-            // own namespace. Tear the machine down on failure like every other
-            // launch step rather than leaving a half-configured VM running.
-            if let Err(error) = self.reconfigure_restored_network(&machine).await {
-                if let Err(cleanup_error) = self.cleanup_machine(machine_id, true).await {
-                    tracing::warn!(%cleanup_error, machine_id, "failed cleaning up Firecracker clone after network reconfiguration failure");
-                }
-                return Err(error.into());
-            }
-        }
-        if machine.record.snapshot_template.is_some() && !request.spec.mounts.is_empty() {
-            let mounts = request
-                .spec
-                .mounts
-                .iter()
-                .enumerate()
-                .map(
-                    |(index, mount)| exo_firecracker_protocol::GuestResourceMount {
-                        device: format!("/dev/vd{}", char::from(b'c' + index as u8)),
-                        path: mount.guest_path.clone(),
-                        read_only: mount.access == crate::SandboxMountAccess::ReadOnly,
-                    },
-                )
-                .collect();
-            GuestClient::new(Arc::clone(self), machine.vsock_path.clone())
-                .mount_resources(mounts)
-                .await?;
         }
         Ok((machine, !reusing_existing_machine))
     }
@@ -2988,7 +3019,14 @@ impl Shared {
         })
     }
 
-    async fn rollback_acquire(self: &Arc<Self>, allocation: NewAllocation) -> Result<()> {
+    async fn rollback_acquire(
+        self: &Arc<Self>,
+        new_allocation: &StdMutex<Option<NewAllocation>>,
+    ) -> Result<()> {
+        let allocation = new_allocation.lock().unwrap().take();
+        let Some(allocation) = allocation else {
+            return Ok(());
+        };
         let _guard = self
             .lifecycle_locks
             .lock_machine(&allocation.machine_id)

@@ -1326,7 +1326,7 @@ pub(super) fn test_shared(
         #[cfg(target_os = "linux")]
         stop_pid_override: StdMutex::default(),
         #[cfg(target_os = "linux")]
-        egress_source_override: StdMutex::default(),
+        egress_init_fault: StdMutex::default(),
     }))
 }
 
@@ -1728,6 +1728,7 @@ impl DurableStopFixture {
                 request.sandbox_id.clone(),
                 WarmMachineEntry {
                     egress_proxy: None,
+                    networking: SandboxNetworkPolicy::Disabled,
                     machine_id: record.machine_id.clone(),
                     spec_hash: record.spec_hash.clone(),
                     idle_ttl: None,
@@ -2473,6 +2474,7 @@ async fn lease_renewal_does_not_wait_for_growth_or_recreate_deleted_leases() -> 
                 machine_id: id.into(),
                 spec_hash: "spec".into(),
                 egress_proxy: None,
+                networking: SandboxNetworkPolicy::Disabled,
                 idle_ttl: Some(Duration::from_secs(60)),
                 last_used_at: Instant::now(),
             },

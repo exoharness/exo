@@ -1352,7 +1352,7 @@ impl FirecrackerSandboxBackend {
         request: SandboxRequest,
         payload: SnapshotPayload,
     ) -> crate::SandboxResult<Arc<dyn ManagedSandboxHandle>> {
-        let terminate = self.shutdown_request(request.clone(), ShutdownMode::Terminate);
+        let new_allocation = &StdMutex::new(None);
         self.egress
             .acquire(
                 crate::egress::AcquisitionMode::Restore,
@@ -1362,7 +1362,7 @@ impl FirecrackerSandboxBackend {
                 |egress| {
                     let backend = self.clone();
                     async move {
-                        tokio::spawn(async move {
+                        let mut handle = tokio::spawn(async move {
                             backend
                                 .acquire_filesystem_request(
                                     FirecrackerRequest {
@@ -1377,10 +1377,12 @@ impl FirecrackerSandboxBackend {
                                 .await
                         })
                         .await
-                        .map_err(anyhow::Error::from)?
+                        .map_err(anyhow::Error::from)??;
+                        *new_allocation.lock().unwrap() = handle.new_allocation.take();
+                        Ok(handle)
                     }
                 },
-                terminate,
+                self.shared.rollback_acquire(new_allocation),
             )
             .await
             .map(|handle| handle as Arc<dyn crate::ManagedSandboxHandle>)
@@ -1455,14 +1457,17 @@ impl FirecrackerSandboxBackend {
             .to_owned();
         let spec_hash = sandbox_spec_hash(&resolved.spec);
         let id = machine_id(&resolved.sandbox_id, &spec_hash);
-        let mut lifecycle_guard = Some(
-            self.shared
-                .lifecycle_locks
-                .lock_sandbox(&resolved.sandbox_id)
-                .await,
-        );
+        let _lifecycle_guard = self
+            .shared
+            .lifecycle_locks
+            .lock_sandbox(&resolved.sandbox_id)
+            .await;
         for record in self.shared.machine_family(&resolved.sandbox_id).await? {
-            if record.has_external_disks()
+            if self.shared.machine_teardown_pending(&record.machine_id) {
+                self.shared
+                    .finish_machine_teardown(&record.machine_id)
+                    .await?;
+            } else if record.has_external_disks()
                 && !self.shared.has_active_filesystem_disks(&record.machine_id)
                 && observe_machine_process(&self.shared.pid_path(&record.machine_id))?
                     == Some(false)
@@ -1522,12 +1527,11 @@ impl FirecrackerSandboxBackend {
                 )
                 .await?;
             if let Some(egress) = egress {
-                drop(lifecycle_guard.take());
-                self.track_egress(&handle, egress.transport()).await?;
-                egress
-                    .initialize(&handle, handle.machine.record.network().guest_ip)
+                handle.new_allocation =
+                    Some(self.shared.allocation_claim(&handle.machine.record).await?);
+                self.shared
+                    .initialize_egress_locked(&mut handle, egress)
                     .await?;
-                handle.egress = Some(egress);
             }
             if !disks.targets.is_empty() {
                 tokio::task::spawn_blocking(move || disks.commit())
@@ -1539,24 +1543,12 @@ impl FirecrackerSandboxBackend {
         .await;
         match result {
             Ok(handle) => Ok(handle),
-            Err(error) => {
-                let _guard = match lifecycle_guard {
-                    Some(guard) => guard,
-                    None => self.shared.lifecycle_locks.lock_machine(&id).await,
-                };
-                self.shared
-                    .warm_machines
-                    .lock()
-                    .await
-                    .retain(|_, entry| entry.machine_id != id);
-                match self.shared.cleanup_machine(&id, true).await {
-                    Ok(()) => Err(error),
-                    Err(cleanup) => {
-                        Err(error
-                            .context(format!("filesystem restore cleanup failed: {cleanup:#}")))
-                    }
+            Err(error) => match self.shared.teardown_machine(&id).await {
+                Ok(()) => Err(error),
+                Err(cleanup) => {
+                    Err(error.context(format!("filesystem restore cleanup failed: {cleanup:#}")))
                 }
-            }
+            },
         }
     }
 }

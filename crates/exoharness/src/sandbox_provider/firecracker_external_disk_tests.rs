@@ -1269,43 +1269,14 @@ async fn native_external_acquire_rolls_back_failed_egress() -> Result<()> {
         allowed_hosts: vec!["example.com".into()],
     };
     let result = async {
-        let mut failed = native_request(&config, "failed-egress", &image)?;
-        failed.policy = proxy_policy.clone().into();
+        let failed = native_request(&config, "failed-egress", &image)?;
         let disk = SnapshotOnlyDisk::new(
             &failed.spec.mounts[0].host_path.join("volume.ext4"),
             temp.path(),
             None,
         )?;
-        let _binding = backend
-            .register_filesystem_disk_bindings(
-                failed.sandbox_id.clone(),
-                None,
-                vec![binding(DiskRole::Resource(0), &disk)],
-            )
-            .await?;
-        *backend.shared.egress_source_override.lock().unwrap() = Some(Ipv4Addr::UNSPECIFIED);
-        // A directory in place of the PID file prevents the first stop from
-        // confirming exit. The provider must keep serving the disk until retry.
-        *backend.shared.stop_pid_override.lock().unwrap() = Some(temp.path().into());
-        let id = failed.sandbox_id.clone();
-        let error = backend
-            .acquire(failed)
-            .await
-            .err()
-            .context("egress initialization succeeded")?;
-        assert!(
-            error.to_string().contains("invalid proxy source address"),
-            "{error:#}"
-        );
-        let allocated = backend.shared.machine_family(&id).await?;
-        let [record] = allocated.as_slice() else {
-            bail!("expected one pending allocation");
-        };
-        assert!(backend.shared.machine_teardown_pending(&record.machine_id));
-        assert!(process_running(
-            &backend.shared.pid_path(&record.machine_id)
-        ));
-        assert_eq!(disk.detaches.load(Ordering::SeqCst), 0);
+        let failed_id =
+            fail_egress_with_unreadable_pid(&backend, failed, None, &disk, temp.path()).await?;
 
         let mut next = native_request(&config, "after-egress-failure", &image)?;
         next.policy = SandboxNetworkPolicy::Unrestricted.into();
@@ -1322,11 +1293,11 @@ async fn native_external_acquire_rolls_back_failed_egress() -> Result<()> {
             )
             .await?;
         let running = backend.acquire(next.clone()).await?;
-        assert!(!backend.shared.machine_teardown_pending(&record.machine_id));
+        assert!(!backend.shared.machine_teardown_pending(&failed_id));
         assert!(
             backend
                 .shared
-                .load_machine_record(&record.machine_id)
+                .load_machine_record(&failed_id)
                 .await?
                 .is_none()
         );
@@ -1335,9 +1306,16 @@ async fn native_external_acquire_rolls_back_failed_egress() -> Result<()> {
         shell(&running, "printf kept > /repo/proof; sync").await?;
         next.spec.image = running.effective_image().context("effective image")?;
         next.provider_state = running.provider_state();
-        next.policy = proxy_policy.into();
+        let machine = restored_machine(&backend, running.as_ref()).await?;
+        let pid_path = backend.shared.pid_path(&machine.machine_id);
+        let pid = fs::read_to_string(&pid_path)?;
+        let mut limited = next.clone();
+        limited.policy = proxy_policy.into();
+        *backend.shared.egress_init_fault.lock().unwrap() = Some(EgressInitFault {
+            stop_pid_override: None,
+        });
         let error = backend
-            .acquire(next)
+            .acquire(limited)
             .await
             .err()
             .context("egress reinitialization succeeded")?;
@@ -1347,9 +1325,128 @@ async fn native_external_acquire_rolls_back_failed_egress() -> Result<()> {
         );
         assert_eq!(shell(&running, "cat /repo/proof").await?, "kept");
         assert_eq!(next_disk.detaches.load(Ordering::SeqCst), 0);
-        running.stop().await?;
+        let recovered = backend.acquire(next).await?;
+        assert_eq!(recovered.id(), running.id());
+        assert_eq!(fs::read_to_string(&pid_path)?, pid);
+        shell(
+            &recovered,
+            r#"python3 - <<'PY'
+import socket
+import urllib.request
+
+assert socket.getaddrinfo("example.com", 443, socket.AF_INET, socket.SOCK_STREAM)
+with urllib.request.urlopen("https://example.com/", timeout=10) as response:
+    assert response.status == 200
+PY"#,
+        )
+        .await?;
+        recovered.stop().await?;
         assert_eq!(disk.detaches.load(Ordering::SeqCst), 1);
         assert_eq!(next_disk.detaches.load(Ordering::SeqCst), 1);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = backend.terminate_all().await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+async fn fail_egress_with_unreadable_pid(
+    backend: &FirecrackerSandboxBackend,
+    mut request: SandboxRequest,
+    snapshot: Option<SnapshotPayload>,
+    disk: &Arc<SnapshotOnlyDisk>,
+    bad_pid: &Path,
+) -> Result<String> {
+    request.policy = SandboxNetworkPolicy::Limited {
+        allowed_hosts: vec!["example.com".into()],
+    }
+    .into();
+    let sandbox_id = request.sandbox_id.clone();
+    let _binding = backend
+        .register_filesystem_disk_bindings(
+            sandbox_id.clone(),
+            snapshot.clone(),
+            vec![binding(DiskRole::Resource(0), disk)],
+        )
+        .await?;
+    // A directory in place of the PID file prevents the first stop from
+    // confirming exit. The provider must keep serving the disk until retry.
+    *backend.shared.egress_init_fault.lock().unwrap() = Some(EgressInitFault {
+        stop_pid_override: Some(bad_pid.into()),
+    });
+    let result = match snapshot {
+        Some(snapshot) => backend.acquire_from_snapshot(request, snapshot).await,
+        None => backend.acquire(request).await,
+    };
+    let error = result.err().context("egress initialization succeeded")?;
+    assert!(
+        format!("{error:#}").contains("invalid proxy source address"),
+        "{error:#}"
+    );
+    let allocated = backend.shared.machine_family(&sandbox_id).await?;
+    let [record] = allocated.as_slice() else {
+        bail!("expected one pending allocation");
+    };
+    assert!(backend.shared.machine_teardown_pending(&record.machine_id));
+    assert!(process_running(
+        &backend.shared.pid_path(&record.machine_id)
+    ));
+    assert_eq!(disk.detaches.load(Ordering::SeqCst), 0);
+    Ok(record.machine_id.clone())
+}
+
+#[tokio::test]
+#[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
+async fn native_external_restore_rolls_back_failed_egress() -> Result<()> {
+    let temp = tempfile::Builder::new().prefix("f").tempdir()?;
+    let image = std::env::var("FIRECRACKER_IMAGE")?;
+    let config = config(temp.path(), &image);
+    let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
+    let result = async {
+        let request = native_request(&config, "failed-restore-egress", &image)?;
+        let source = backend.acquire(request.clone()).await?;
+        shell(&source, "printf checkpoint > /repo/proof").await?;
+        let snapshot = backend
+            .suspend(request.clone(), SnapshotKind::Filesystem)
+            .await?;
+        let view = backend.filesystem_snapshot(snapshot.clone()).await?;
+        let resource = view
+            .disks
+            .iter()
+            .find(|disk| disk.role == DiskRole::Resource(0))
+            .and_then(|disk| disk.file.as_deref())
+            .context("missing captured resource file")?;
+        let disk = SnapshotOnlyDisk::new(resource, temp.path(), None)?;
+        let failed_id = fail_egress_with_unreadable_pid(
+            &backend,
+            request.clone(),
+            Some(snapshot.clone()),
+            &disk,
+            temp.path(),
+        )
+        .await?;
+
+        let mut next = request.clone();
+        next.sandbox_id = "after-restore-failure".into();
+        next.spec.mounts.clear();
+        let running = backend.acquire(next).await?;
+        assert!(!backend.shared.machine_teardown_pending(&failed_id));
+        assert!(
+            backend
+                .shared
+                .load_machine_record(&failed_id)
+                .await?
+                .is_none()
+        );
+        assert_eq!(disk.detaches.load(Ordering::SeqCst), 1);
+        running.stop().await?;
+
+        let restored = backend.acquire_from_snapshot(request, snapshot).await?;
+        assert_eq!(shell(&restored, "cat /repo/proof").await?, "checkpoint");
+        restored.stop().await?;
+        assert_eq!(disk.detaches.load(Ordering::SeqCst), 1);
         Ok::<_, anyhow::Error>(())
     }
     .await;
