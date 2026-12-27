@@ -1671,14 +1671,8 @@ pub(super) async fn snapshot_filesystem(
             // The capture is published and the source is paused. Cleanup can
             // be retried independently if exit cannot be confirmed.
             let machine_id = source.machine_id;
-            shared
-                .pending_filesystem_teardowns
-                .lock()
-                .unwrap()
-                .insert(machine_id.clone());
-            if let Err(error) = shared.finish_filesystem_teardown(&machine_id).await {
+            if let Err(error) = shared.teardown_machine(&machine_id).await {
                 tracing::warn!(%machine_id, %error, "cleanup after filesystem suspension failed");
-                shared.retry_filesystem_teardown(machine_id);
             }
         }
         Ok(payload)

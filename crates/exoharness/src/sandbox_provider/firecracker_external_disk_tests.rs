@@ -480,12 +480,12 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
             observe_machine_process(&source.shared.pid_path(&record.machine_id))?,
             Some(true)
         );
-        assert!(source.shared.filesystem_teardown_pending(&record.machine_id));
+        assert!(source.shared.machine_teardown_pending(&record.machine_id));
         assert!(old.iter().all(|disk| disk.detaches.load(Ordering::SeqCst) == 0));
         {
             let _guard = source.shared.lifecycle_locks.lock_machine(&record.machine_id).await;
             *source.shared.stop_cgroup_override.lock().unwrap() = Some(broken_cgroup);
-            let error = source.shared.finish_filesystem_teardown(&record.machine_id)
+            let error = source.shared.finish_machine_teardown(&record.machine_id)
                 .await.unwrap_err();
             assert!(error.to_string().contains("checking Firecracker cgroup"));
         }
@@ -504,7 +504,7 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
         next_request.spec.durable_file_systems.clear();
         next_request.spec.default_workdir = "/".into();
         let next = source.acquire(next_request).await?;
-        assert!(!source.shared.filesystem_teardown_pending(&record.machine_id));
+        assert!(!source.shared.machine_teardown_pending(&record.machine_id));
         next.stop().await?;
         drop(running);
         assert!(
@@ -949,9 +949,6 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
                 .to_string()
                 .contains("external disks require filesystem suspend")
         );
-        backend
-            .shutdown_request(resolved.clone(), ShutdownMode::FailedAcquire)
-            .await?;
         assert!(backend.shared.load_machine_record(&id).await?.is_some());
         assert!(!process_running(&backend.shared.pid_path(&id)));
         backend
@@ -1263,6 +1260,107 @@ async fn native_mixed_filesystem_restores_without_source_worker() -> Result<()> 
 
 #[tokio::test]
 #[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
+async fn native_external_acquire_rolls_back_failed_egress() -> Result<()> {
+    let temp = tempfile::Builder::new().prefix("e").tempdir()?;
+    let image = std::env::var("FIRECRACKER_IMAGE")?;
+    let config = config(temp.path(), &image);
+    let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
+    let proxy_policy = SandboxNetworkPolicy::Limited {
+        allowed_hosts: vec!["example.com".into()],
+    };
+    let result = async {
+        let mut failed = native_request(&config, "failed-egress", &image)?;
+        failed.policy = proxy_policy.clone().into();
+        let disk = SnapshotOnlyDisk::new(
+            &failed.spec.mounts[0].host_path.join("volume.ext4"),
+            temp.path(),
+            None,
+        )?;
+        let _binding = backend
+            .register_filesystem_disk_bindings(
+                failed.sandbox_id.clone(),
+                None,
+                vec![binding(DiskRole::Resource(0), &disk)],
+            )
+            .await?;
+        *backend.shared.egress_source_override.lock().unwrap() = Some(Ipv4Addr::UNSPECIFIED);
+        // A directory in place of the PID file prevents the first stop from
+        // confirming exit. The provider must keep serving the disk until retry.
+        *backend.shared.stop_pid_override.lock().unwrap() = Some(temp.path().into());
+        let id = failed.sandbox_id.clone();
+        let error = backend
+            .acquire(failed)
+            .await
+            .err()
+            .context("egress initialization succeeded")?;
+        assert!(
+            error.to_string().contains("invalid proxy source address"),
+            "{error:#}"
+        );
+        let allocated = backend.shared.machine_family(&id).await?;
+        let [record] = allocated.as_slice() else {
+            bail!("expected one pending allocation");
+        };
+        assert!(backend.shared.machine_teardown_pending(&record.machine_id));
+        assert!(process_running(
+            &backend.shared.pid_path(&record.machine_id)
+        ));
+        assert_eq!(disk.detaches.load(Ordering::SeqCst), 0);
+
+        let mut next = native_request(&config, "after-egress-failure", &image)?;
+        next.policy = SandboxNetworkPolicy::Unrestricted.into();
+        let next_disk = SnapshotOnlyDisk::new(
+            &next.spec.mounts[0].host_path.join("volume.ext4"),
+            temp.path(),
+            None,
+        )?;
+        let _binding = backend
+            .register_filesystem_disk_bindings(
+                next.sandbox_id.clone(),
+                None,
+                vec![binding(DiskRole::Resource(0), &next_disk)],
+            )
+            .await?;
+        let running = backend.acquire(next.clone()).await?;
+        assert!(!backend.shared.machine_teardown_pending(&record.machine_id));
+        assert!(
+            backend
+                .shared
+                .load_machine_record(&record.machine_id)
+                .await?
+                .is_none()
+        );
+        assert_eq!(disk.detaches.load(Ordering::SeqCst), 1);
+
+        shell(&running, "printf kept > /repo/proof; sync").await?;
+        next.spec.image = running.effective_image().context("effective image")?;
+        next.provider_state = running.provider_state();
+        next.policy = proxy_policy.into();
+        let error = backend
+            .acquire(next)
+            .await
+            .err()
+            .context("egress reinitialization succeeded")?;
+        assert!(
+            error.to_string().contains("invalid proxy source address"),
+            "{error:#}"
+        );
+        assert_eq!(shell(&running, "cat /repo/proof").await?, "kept");
+        assert_eq!(next_disk.detaches.load(Ordering::SeqCst), 0);
+        running.stop().await?;
+        assert_eq!(disk.detaches.load(Ordering::SeqCst), 1);
+        assert_eq!(next_disk.detaches.load(Ordering::SeqCst), 1);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = backend.terminate_all().await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
 async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
     use std::num::NonZeroU64;
 
@@ -1275,6 +1373,7 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
     fs::create_dir(&store)?;
     let result = async {
         let mut first = native_request(&config, "repo-first", &image)?;
+        add_local_resource(&mut first)?;
         let second = native_request(&config, "repo-second", &image)?;
         let size = gib_bytes(config.workspace_size_gib, "workspace")?;
         first.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(size);
@@ -1303,7 +1402,7 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         let a = backend.acquire(first.clone()).await?;
         let b = backend.acquire(second).await?;
         drop((first_binding, second_binding));
-        shell(&a, "test ! -e /repo/proof && printf first > /repo/proof && printf local > /workspace/proof").await?;
+        shell(&a, "test ! -e /repo/proof && printf first > /repo/proof && printf local > /workspace/proof && printf resource > /local/proof && sync").await?;
         shell(&b, "test ! -e /repo/proof && printf second > /repo/proof").await?;
         assert_eq!(shell(&a, "cat /repo/proof").await?, "first");
         assert_eq!(shell(&b, "cat /repo/proof").await?, "second");
@@ -1313,8 +1412,33 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         assert_eq!(fs::metadata(&disk)?.len(), size);
         first.spec.image = a.effective_image().context("effective image")?;
         first.provider_state = a.provider_state();
+        backend.shared.stop_machine_process(&record.machine_id).await?;
+        let jail = jail_root(&config, &record.machine_id);
+        let jailed_workspace = jail.join(DiskRole::Workspace.file_name(false));
+        let workspace_inode = fs::metadata(&jailed_workspace)?.ino();
+        fs::remove_file(&disk)?;
+        let error = backend.acquire(first.clone()).await.err().context("missing workspace was accepted")?;
+        assert!(error.to_string().contains("restore the external-disk VM from a checkpoint"));
+        assert!(!disk.exists());
+        assert_eq!(fs::metadata(&jailed_workspace)?.ino(), workspace_inode);
+        fs::hard_link(&jailed_workspace, &disk)?;
+
+        let resource = first.spec.mounts[1].host_path.join("volume.ext4");
+        let jailed_resource = jail.join(DiskRole::Resource(1).file_name(false));
+        let resource_inode = fs::metadata(&jailed_resource)?.ino();
+        let saved_resource = resource.with_extension("original");
+        fs::rename(&resource, &saved_resource)?;
+        copy_sparse_reflink(&seed, &resource)?;
+        let replacement_inode = fs::metadata(&resource)?.ino();
+        let error = backend.acquire(first.clone()).await.err().context("replaced resource was accepted")?;
+        assert!(error.to_string().contains("restore the external-disk VM from a checkpoint"));
+        assert_eq!(fs::metadata(&jailed_resource)?.ino(), resource_inode);
+        assert_eq!(fs::metadata(&resource)?.ino(), replacement_inode);
+        fs::rename(&saved_resource, &resource)?;
+
         let a = backend.acquire(first.clone()).await?;
         assert_eq!(shell(&a, "cat /workspace/proof").await?, "local");
+        assert_eq!(shell(&a, "cat /local/proof").await?, "resource");
         let snapshot = backend.suspend(first.clone(), SnapshotKind::Filesystem).await?;
         let view = backend.filesystem_snapshot(snapshot.clone()).await?;
         let local = view.disks.iter().find(|disk| disk.role == DiskRole::Workspace).context("workspace capture")?;

@@ -1320,11 +1320,13 @@ pub(super) fn test_shared(
         base_image_digests: StdMutex::new(HashMap::new()),
         filesystem_disks: StdMutex::new(HashMap::new()),
         active_filesystem_disks: StdMutex::new(HashMap::new()),
-        pending_filesystem_teardowns: StdMutex::default(),
+        pending_machine_teardowns: StdMutex::default(),
         #[cfg(target_os = "linux")]
         stop_cgroup_override: StdMutex::default(),
         #[cfg(target_os = "linux")]
         stop_pid_override: StdMutex::default(),
+        #[cfg(target_os = "linux")]
+        egress_source_override: StdMutex::default(),
     }))
 }
 
@@ -1765,6 +1767,7 @@ impl DurableStopFixture {
                 |egress| async {
                     Ok(FirecrackerSandboxHandle {
                         egress,
+                        new_allocation: None,
                         id: request.sandbox_id.clone(),
                         machine: machine.clone(),
                         request: request.clone().into(),
