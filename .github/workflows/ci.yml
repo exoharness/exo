@@ -260,19 +260,10 @@ jobs:
             EXO_FIRECRACKER_BINARY="$EXO_FIRECRACKER_BINARY" \
             EXO_FIRECRACKER_JAILER="$EXO_FIRECRACKER_JAILER" \
             PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-            "$test_binary" --ignored --exact --nocapture --test-threads=1 \
+            "$test_binary" --ignored --nocapture --test-threads=1 \
             sandbox_provider::firecracker::live_memory_tests::live_memory_capacity_changes_preserve_reattach_and_ram_restore \
             sandbox_provider::firecracker::filesystem::tests::filesystem_snapshot_restore_grows_workspace \
-            sandbox_provider::firecracker::filesystem::external_disk_tests::external_capture_and_detach_flush_buffered_host_writes \
-            sandbox_provider::firecracker::filesystem::external_disk_tests::external_disk_rejects_a_device_larger_than_its_backing \
-            sandbox_provider::firecracker::filesystem::external_disk_tests::external_workspace_growth_uses_the_device_and_preserves_sparse_backing \
-            sandbox_provider::firecracker::filesystem::external_disk_tests::native_provider_snapshot_restores_without_backing_files \
-            sandbox_provider::firecracker::filesystem::external_disk_tests::native_external_disks_capture_and_recover \
-            sandbox_provider::firecracker::filesystem::external_disk_tests::native_external_restart_and_stale_registration \
-            sandbox_provider::firecracker::filesystem::external_disk_tests::native_mixed_filesystem_restores_without_source_worker \
-            sandbox_provider::firecracker::filesystem::external_disk_tests::native_external_acquire_rolls_back_failed_egress \
-            sandbox_provider::firecracker::filesystem::external_disk_tests::native_external_restore_rolls_back_failed_egress \
-            sandbox_provider::firecracker::filesystem::external_disk_tests::native_external_repo_clones_keep_local_workspaces
+            sandbox_provider::firecracker::filesystem::external_disk_tests::
       - name: Run Firecracker clock regression
         if: matrix.sandbox-backend == 'firecracker'
         run: |

@@ -368,8 +368,8 @@ fn validates_ext4_magic() {
 fn resource_slot_claims_are_atomic_and_owner_checked() {
     let directory = tempfile::tempdir().unwrap();
     fs::create_dir(directory.path().join("slots")).unwrap();
-    let first = allocate_resource_slot(directory.path(), "fc-first").unwrap();
-    let second = allocate_resource_slot(directory.path(), "fc-second").unwrap();
+    let (first, _) = allocate_resource_slot(directory.path(), "fc-first").unwrap();
+    let (second, _) = allocate_resource_slot(directory.path(), "fc-second").unwrap();
     assert_ne!(first, second);
     assert!(release_resource_slot(directory.path(), first, "fc-second").is_err());
     release_resource_slot(directory.path(), first, "fc-first").unwrap();
@@ -499,12 +499,12 @@ fn capacity_scan_counts_processes_instead_of_manifests() {
 fn snapshot_resource_slots_form_a_reusable_dense_pool() {
     let directory = tempfile::tempdir().unwrap();
     fs::create_dir(directory.path().join("slots")).unwrap();
-    let first = allocate_resource_slot_from(directory.path(), "fc-first", 0).unwrap();
-    let second = allocate_resource_slot_from(directory.path(), "fc-second", 0).unwrap();
+    let (first, _) = allocate_resource_slot_from(directory.path(), "fc-first", 0).unwrap();
+    let (second, _) = allocate_resource_slot_from(directory.path(), "fc-second", 0).unwrap();
     assert_eq!(first, 0);
     assert_eq!(second, 1);
     release_resource_slot(directory.path(), first, "fc-first").unwrap();
-    let reused = allocate_resource_slot_from(directory.path(), "fc-third", 0).unwrap();
+    let (reused, _) = allocate_resource_slot_from(directory.path(), "fc-third", 0).unwrap();
     assert_eq!(reused, 0);
 }
 
@@ -1373,7 +1373,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
     );
     assert_eq!(fs::read_dir(directory.path().join("manifests"))?.count(), 0);
     assert_eq!(fs::read_dir(directory.path().join("slots"))?.count(), 0);
-    let record = shared
+    let (record, _) = shared
         .new_machine_record(
             &request,
             "fc-grant",
@@ -1768,7 +1768,6 @@ impl DurableStopFixture {
                 |egress| async {
                     Ok(FirecrackerSandboxHandle {
                         egress,
-                        new_allocation: None,
                         id: request.sandbox_id.clone(),
                         machine: machine.clone(),
                         request: request.clone().into(),
@@ -2356,7 +2355,7 @@ async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
     request.lifecycle.idle_ttl = Some(Duration::from_secs(600));
     let spec_hash = sandbox_spec_hash(&request.spec);
     let id = machine_id(&request.sandbox_id, &spec_hash);
-    let record = shared
+    let (record, _) = shared
         .new_machine_record(&request, &id, &spec_hash, None, None, Vec::new())
         .await?;
     let machine = machine_from_record(&shared.config, record);

@@ -1,7 +1,7 @@
 use super::*;
 use futures::{StreamExt, TryStreamExt};
+use std::collections::BTreeMap;
 
-const MAX_CAPTURE_MOUNTS: usize = 20;
 static CLAIMED_DEVICES: std::sync::LazyLock<StdMutex<HashSet<(u64, u64)>>> =
     std::sync::LazyLock::new(StdMutex::default);
 static CAPTURE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
@@ -635,17 +635,20 @@ struct FilesystemManifest {
     disks: Vec<DiskManifest>,
 }
 
+fn captures_complete<'a>(mut captures: impl Iterator<Item = &'a FirecrackerDiskCapture>) -> bool {
+    captures.all(FirecrackerDiskCapture::is_complete)
+}
+
 #[derive(Serialize, Deserialize)]
-struct FilesystemManifestV1<M, C> {
+struct FilesystemManifestV1<C> {
     #[serde(flatten)]
-    metadata: M,
+    metadata: FilesystemManifestMetadata,
     disk_sizes: Vec<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     disk_captures: Option<C>,
 }
 
-type StoredFilesystemManifest =
-    FilesystemManifestV1<FilesystemManifestMetadata, Vec<FirecrackerDiskCapture>>;
+type StoredFilesystemManifest = FilesystemManifestV1<Vec<FirecrackerDiskCapture>>;
 
 pub(super) fn resource_grant(payload: &SnapshotPayload) -> Result<Option<SandboxResourceShape>> {
     Ok(FilesystemManifest::from_payload(payload)?
@@ -653,7 +656,7 @@ pub(super) fn resource_grant(payload: &SnapshotPayload) -> Result<Option<Sandbox
         .resource_grant)
 }
 
-pub(super) fn is_format(format: &SnapshotFormat) -> bool {
+pub(in crate::sandbox_provider) fn is_format(format: &SnapshotFormat) -> bool {
     *format == SnapshotFormat::FirecrackerFilesystemRef
         || *format == SnapshotFormat::FirecrackerLazyFilesystemRef
 }
@@ -685,7 +688,7 @@ impl FilesystemManifest {
         validate_snapshot_key(&metadata.base_image_sha256)?;
         let layout = &metadata.layout;
         ensure!(
-            layout.workspaces.len() <= 1 && layout.mounts.len() <= MAX_CAPTURE_MOUNTS,
+            layout.workspaces.len() <= 1 && layout.mounts.len() <= MAX_RESOURCE_MOUNTS,
             "invalid filesystem snapshot disk layout"
         );
         let roles = layout.disk_roles();
@@ -717,7 +720,7 @@ impl FilesystemManifest {
     }
 
     fn complete(&self) -> bool {
-        self.disks.iter().all(|disk| disk.capture.is_complete())
+        captures_complete(self.disks.iter().map(|disk| &disk.capture))
     }
 
     fn format(&self) -> SnapshotFormat {
@@ -730,7 +733,7 @@ impl FilesystemManifest {
 
     fn payload(&self) -> Result<SnapshotPayload> {
         let bytes = serde_json::to_vec(&FilesystemManifestV1 {
-            metadata: &self.metadata,
+            metadata: self.metadata.clone(),
             disk_sizes: self.disks.iter().map(|disk| disk.capacity).collect(),
             disk_captures: (!self.complete()).then(|| {
                 self.disks
@@ -796,7 +799,7 @@ pub struct FirecrackerFilesystemSnapshot {
 impl FirecrackerFilesystemSnapshot {
     fn into_files(self) -> Result<FirecrackerFilesystemCapture> {
         Ok(FirecrackerFilesystemCapture {
-            complete: self.disks.iter().all(|disk| disk.capture.is_complete()),
+            complete: captures_complete(self.disks.iter().map(|disk| &disk.capture)),
             base_image: self.base_image,
             disks: self
                 .disks
@@ -1066,29 +1069,6 @@ impl FirecrackerSandboxBackend {
         .await?
     }
 
-    /// Registers a complete ordered set of devices for a filesystem restore.
-    pub async fn register_filesystem_disks(
-        &self,
-        sandbox_id: SandboxId,
-        payload: SnapshotPayload,
-        disks: Vec<Arc<dyn FirecrackerFilesystemDisk>>,
-    ) -> Result<FirecrackerFilesystemDisks> {
-        let manifest = FilesystemManifest::from_payload(&payload)?;
-        ensure!(
-            disks.len() == manifest.disks.len(),
-            "external filesystem disk set is incomplete"
-        );
-        let bindings = manifest
-            .disks
-            .iter()
-            .map(|disk| disk.role)
-            .zip(disks)
-            .map(|(role, device)| FirecrackerFilesystemDiskBinding { role, device })
-            .collect();
-        self.register_disk_bindings(sandbox_id, Some(manifest), bindings)
-            .await
-    }
-
     /// Binds external drives by role. Pass a snapshot for restore, or no snapshot
     /// to attach provider-prepared drives on the sandbox's first boot.
     /// Unbound roles use local files. Incomplete snapshot disks require a binding.
@@ -1157,10 +1137,6 @@ impl FirecrackerSandboxBackend {
         .await??;
         let _creation_guard = if snapshot_key.is_none() {
             let guard = self.shared.lifecycle_locks.lock_sandbox(&sandbox_id).await;
-            ensure!(
-                self.shared.machine_family(&sandbox_id).await?.is_empty(),
-                "fresh external filesystem disks require a sandbox without an allocation"
-            );
             Some(guard)
         } else {
             None
@@ -1251,34 +1227,72 @@ impl FirecrackerSandboxBackend {
         base_image: PathBuf,
         disks: Vec<PathBuf>,
     ) -> crate::SandboxResult<SnapshotPayload> {
-        self.import_filesystem_snapshot_disks(
-            payload,
+        let manifest = FilesystemManifest::from_payload(&payload)?;
+        if manifest.disks.len() != disks.len() {
+            return Err(anyhow!("filesystem import disk set is incomplete").into());
+        }
+        let disks = manifest
+            .disks
+            .iter()
+            .zip(disks)
+            .map(|(saved, path)| {
+                (
+                    saved.role,
+                    FirecrackerFilesystemImportDisk::CapturedFile(path),
+                )
+            })
+            .collect();
+        self.import_filesystem_manifest(
+            manifest,
             base_image,
-            disks
-                .into_iter()
-                .map(|path| FirecrackerFilesystemImportDisk::CapturedFile(path))
-                .collect(),
+            disks,
             FirecrackerFilesystemBaseVerification::Verify,
         )
         .await
     }
 
-    /// Import the disks in capture order, then register the devices needed for restore.
+    /// Import one disk per captured role, then register the devices needed for restore.
     /// Referenced snapshots must be portable. The caller authenticates the payload
     /// and verifies its disk data. Input files must remain stable through import.
     pub async fn import_filesystem_snapshot_disks(
         &self,
         payload: SnapshotPayload,
         base_image: PathBuf,
-        disks: Vec<FirecrackerFilesystemImportDisk>,
+        disks: Vec<(DiskRole, FirecrackerFilesystemImportDisk)>,
         verification: FirecrackerFilesystemBaseVerification,
     ) -> crate::SandboxResult<SnapshotPayload> {
+        let manifest = FilesystemManifest::from_payload(&payload)?;
+        self.import_filesystem_manifest(manifest, base_image, disks, verification)
+            .await
+    }
+
+    async fn import_filesystem_manifest(
+        &self,
+        mut manifest: FilesystemManifest,
+        base_image: PathBuf,
+        disks: Vec<(DiskRole, FirecrackerFilesystemImportDisk)>,
+        verification: FirecrackerFilesystemBaseVerification,
+    ) -> crate::SandboxResult<SnapshotPayload> {
+        let mut by_role = BTreeMap::new();
+        for (role, disk) in disks {
+            if by_role.insert(role, disk).is_some() {
+                return Err(anyhow!("duplicate filesystem import role: {role:?}").into());
+            }
+        }
+        let ordered = manifest
+            .disks
+            .iter()
+            .map(|saved| {
+                by_role
+                    .remove(&saved.role)
+                    .with_context(|| format!("missing filesystem import role: {:?}", saved.role))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(role) = by_role.keys().next() {
+            return Err(anyhow!("unknown filesystem import role: {role:?}").into());
+        }
         let config = self.shared.config.clone();
         tokio::task::spawn_blocking(move || {
-            let mut manifest = FilesystemManifest::from_payload(&payload)?;
-            if disks.len() != manifest.disks.len() {
-                return Err(anyhow::anyhow!("filesystem import disk set is incomplete").into());
-            }
             manifest.metadata.key = new_capture_key();
             manifest.metadata.source_workspace = None;
             let (temporary, _staging_lease) = manifest.staging_directory(&config)?;
@@ -1289,7 +1303,7 @@ impl FirecrackerSandboxBackend {
                 &temporary.path().join("base.ext4"),
                 verification,
             )?;
-            for (disk, saved) in disks.into_iter().zip(&mut manifest.disks) {
+            for (disk, saved) in ordered.into_iter().zip(&mut manifest.disks) {
                 let name = saved.role.file_name(false);
                 let capture = &mut saved.capture;
                 let file = match disk {
@@ -1352,40 +1366,30 @@ impl FirecrackerSandboxBackend {
         request: SandboxRequest,
         payload: SnapshotPayload,
     ) -> crate::SandboxResult<Arc<dyn ManagedSandboxHandle>> {
-        let new_allocation = &StdMutex::new(None);
-        self.egress
-            .acquire(
-                crate::egress::AcquisitionMode::Restore,
-                request.clone(),
-                self.external_proxy.as_ref(),
-                |policy| async move { self.egress_transport(&policy).await },
-                |egress| {
-                    let backend = self.clone();
-                    async move {
-                        let mut handle = tokio::spawn(async move {
-                            backend
-                                .acquire_filesystem_request(
-                                    FirecrackerRequest {
-                                        sandbox: request,
-                                        egress_proxy: egress
-                                            .as_ref()
-                                            .map(|egress| egress.endpoints()),
-                                    },
-                                    payload,
-                                    egress,
-                                )
-                                .await
-                        })
-                        .await
-                        .map_err(anyhow::Error::from)??;
-                        *new_allocation.lock().unwrap() = handle.new_allocation.take();
-                        Ok(handle)
-                    }
-                },
-                self.shared.rollback_acquire(new_allocation),
-            )
-            .await
-            .map(|handle| handle as Arc<dyn crate::ManagedSandboxHandle>)
+        self.with_acquisition(async |acquisition| {
+            self.egress
+                .acquire(
+                    crate::egress::AcquisitionMode::Restore,
+                    request.clone(),
+                    self.external_proxy.as_ref(),
+                    |policy| async move { self.egress_transport(&policy).await },
+                    |egress| {
+                        self.acquire_filesystem_request(
+                            FirecrackerRequest {
+                                sandbox: request,
+                                egress_proxy: egress.as_ref().map(|egress| egress.endpoints()),
+                            },
+                            payload,
+                            egress,
+                            acquisition,
+                        )
+                    },
+                    std::future::ready(Ok(())),
+                )
+                .await
+                .map(|handle| handle as Arc<dyn ManagedSandboxHandle>)
+        })
+        .await
     }
 
     pub(in crate::sandbox_provider) async fn acquire_filesystem_request(
@@ -1393,7 +1397,28 @@ impl FirecrackerSandboxBackend {
         request: FirecrackerRequest,
         payload: SnapshotPayload,
         egress: Option<Arc<SandboxEgress>>,
-    ) -> crate::SandboxResult<FirecrackerSandboxHandle> {
+        acquisition: Arc<AcquisitionGuard>,
+    ) -> SandboxResult<FirecrackerSandboxHandle> {
+        let backend = self.clone();
+        tokio::spawn(
+            async move {
+                backend
+                    .restore_filesystem(request, payload, egress, &acquisition)
+                    .await
+            }
+            .in_current_span(),
+        )
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+
+    async fn restore_filesystem(
+        &self,
+        request: FirecrackerRequest,
+        payload: SnapshotPayload,
+        egress: Option<Arc<SandboxEgress>>,
+        acquisition: &AcquisitionGuard,
+    ) -> SandboxResult<FirecrackerSandboxHandle> {
         let manifest = FilesystemManifest::from_payload(&payload)?;
         if request.lifecycle.idle_ttl.is_none() {
             return Err(anyhow::anyhow!("filesystem restore requires a warm sandbox").into());
@@ -1462,6 +1487,7 @@ impl FirecrackerSandboxBackend {
             .lifecycle_locks
             .lock_sandbox(&resolved.sandbox_id)
             .await;
+        self.shared.finish_machine_teardown(&id).await?;
         for record in self.shared.machine_family(&resolved.sandbox_id).await? {
             if self.shared.machine_teardown_pending(&record.machine_id) {
                 self.shared
@@ -1480,7 +1506,7 @@ impl FirecrackerSandboxBackend {
             }
         }
         let reservation = self.shared.reserve_machine_capacity(&id).await?;
-        let record = self
+        let (record, claim) = self
             .shared
             .new_machine_record(
                 &resolved,
@@ -1493,6 +1519,7 @@ impl FirecrackerSandboxBackend {
                     .map_or_else(Vec::new, |disks| disks.roles()),
             )
             .await?;
+        acquisition.arm(&record, claim);
         if let Some(attached) = &attached {
             self.shared
                 .active_filesystem_disks
@@ -1503,53 +1530,44 @@ impl FirecrackerSandboxBackend {
         let config = self.shared.config.clone();
         let request_for_disks = resolved.clone();
         let capture_for_disks = Arc::clone(&capture);
-        let result = async {
-            let disks = tokio::task::spawn_blocking(move || {
-                install_disks(
-                    &config,
-                    &record,
-                    &request_for_disks,
-                    &capture_for_disks,
-                    template,
-                    attached.as_deref(),
-                )
-            })
-            .await
-            .map_err(anyhow::Error::from)??;
-            let mut handle = self
-                .acquire_resolved_locked(
-                    resolved,
-                    spec_hash,
-                    id.clone(),
-                    false,
-                    Some(reservation),
-                    !template,
-                )
+        let disks = tokio::task::spawn_blocking(move || {
+            install_disks(
+                &config,
+                &record,
+                &request_for_disks,
+                &capture_for_disks,
+                template,
+                attached.as_deref(),
+            )
+        })
+        .await
+        .map_err(anyhow::Error::from)??;
+        let preparation = if template {
+            DiskPreparation::Fresh
+        } else {
+            DiskPreparation::Staged
+        };
+        let mut handle = self
+            .acquire_resolved_locked(
+                resolved,
+                spec_hash,
+                id,
+                Some(reservation),
+                preparation,
+                acquisition,
+            )
+            .await?;
+        if let Some(egress) = egress {
+            self.shared
+                .initialize_egress_locked(&mut handle, egress)
                 .await?;
-            if let Some(egress) = egress {
-                handle.new_allocation =
-                    Some(self.shared.allocation_claim(&handle.machine.record).await?);
-                self.shared
-                    .initialize_egress_locked(&mut handle, egress)
-                    .await?;
-            }
-            if !disks.targets.is_empty() {
-                tokio::task::spawn_blocking(move || disks.commit())
-                    .await
-                    .map_err(anyhow::Error::from)??;
-            }
-            Ok(handle)
         }
-        .await;
-        match result {
-            Ok(handle) => Ok(handle),
-            Err(error) => match self.shared.teardown_machine(&id).await {
-                Ok(()) => Err(error),
-                Err(cleanup) => {
-                    Err(error.context(format!("filesystem restore cleanup failed: {cleanup:#}")))
-                }
-            },
+        if !disks.targets.is_empty() {
+            tokio::task::spawn_blocking(move || disks.commit())
+                .await
+                .map_err(anyhow::Error::from)??;
         }
+        Ok(handle)
     }
 }
 

@@ -73,6 +73,7 @@ pub(super) mod lima_storage;
 mod balloon;
 #[path = "firecracker_filesystem.rs"]
 mod filesystem;
+pub(super) use filesystem::is_format as is_filesystem_snapshot;
 pub use filesystem::{
     DiskRole as FirecrackerFilesystemDiskRole, FirecrackerDiskCapture,
     FirecrackerFilesystemBaseVerification, FirecrackerFilesystemCapture, FirecrackerFilesystemDisk,
@@ -100,6 +101,7 @@ const GUEST_AGENT_PORT: u32 = 10_052;
 // https://github.com/firecracker-microvm/firecracker/blob/main/docs/vsock.md#guest-initiated-connections
 const GUEST_READY_HOST_PORT: u32 = 10_053;
 const MAX_RESOURCE_SLOTS: u32 = 32_768;
+const MAX_RESOURCE_MOUNTS: usize = 20;
 const NETWORK_BASE: Ipv4Addr = Ipv4Addr::new(10, 240, 0, 0);
 const EXO_NETWORK_CIDR: &str = "10.240.0.0/14";
 pub const DEFAULT_FIRECRACKER_BINARY: &str = "/usr/local/bin/firecracker";
@@ -738,10 +740,55 @@ struct Machine {
     vsock_path: PathBuf,
 }
 
-struct NewAllocation {
+struct AllocationClaim {
     machine_id: String,
     slot: u32,
-    claim: tokio::fs::File,
+    file: File,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskPreparation {
+    Fresh,
+    Staged,
+    Restart,
+}
+
+pub(super) struct AcquisitionGuard {
+    shared: Arc<Shared>,
+    claim: StdMutex<Option<AllocationClaim>>,
+}
+
+impl AcquisitionGuard {
+    fn arm(&self, record: &MachineRecord, file: File) {
+        let mut claim = self.claim.lock().unwrap();
+        assert!(claim.is_none(), "acquisition already owns an allocation");
+        *claim = Some(AllocationClaim {
+            machine_id: record.machine_id.clone(),
+            slot: record.slot,
+            file,
+        });
+    }
+
+    fn is_armed(&self) -> bool {
+        self.claim.lock().unwrap().is_some()
+    }
+
+    fn rollback(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let claim = self.claim.lock().unwrap().take()?;
+        let shared = Arc::clone(&self.shared);
+        Some(tokio::spawn(async move {
+            if let Err(error) = shared.rollback_acquire(&claim).await {
+                tracing::warn!(machine_id = %claim.machine_id, %error, "Firecracker acquisition cleanup failed");
+            }
+        }))
+    }
+}
+
+impl Drop for AcquisitionGuard {
+    fn drop(&mut self) {
+        // An in-flight worker keeps the guard alive if its caller is cancelled.
+        drop(self.rollback());
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -895,7 +942,7 @@ struct Shared {
     base_image_digests: StdMutex<HashMap<ImageIdentity, String>>,
     filesystem_disks: StdMutex<HashMap<SandboxId, Arc<filesystem::AttachedDisks>>>,
     active_filesystem_disks: StdMutex<HashMap<String, Arc<filesystem::AttachedDisks>>>,
-    pending_machine_teardowns: StdMutex<HashSet<String>>,
+    pending_machine_teardowns: StdMutex<HashMap<String, Option<MachineRecord>>>,
     #[cfg(all(test, target_os = "linux"))]
     stop_cgroup_override: StdMutex<Option<PathBuf>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -1035,19 +1082,42 @@ impl FirecrackerSandboxBackend {
         &self,
         request: FirecrackerRequest,
     ) -> crate::SandboxResult<Arc<dyn ManagedSandboxHandle>> {
-        Ok(Arc::new(self.acquire_raw(request).await?))
+        self.with_acquisition(|guard| async move {
+            Ok(Arc::new(self.acquire_raw(request, guard).await?) as Arc<dyn ManagedSandboxHandle>)
+        })
+        .await
+    }
+
+    pub(super) async fn with_acquisition<T>(
+        &self,
+        build: impl AsyncFnOnce(Arc<AcquisitionGuard>) -> SandboxResult<T>,
+    ) -> SandboxResult<T> {
+        let guard = Arc::new(AcquisitionGuard {
+            shared: Arc::clone(&self.shared),
+            claim: StdMutex::default(),
+        });
+        let result = build(Arc::clone(&guard)).await;
+        if result.is_ok() {
+            drop(guard.claim.lock().unwrap().take());
+        } else if let Some(rollback) = guard.rollback()
+            && let Err(error) = rollback.await
+        {
+            tracing::warn!(%error, "joining Firecracker acquisition rollback failed");
+        }
+        result
     }
 
     #[tracing::instrument(name = "firecracker.acquire", skip_all)]
-    async fn acquire_raw(
+    pub(super) async fn acquire_raw(
         &self,
         request: FirecrackerRequest,
+        acquisition: Arc<AcquisitionGuard>,
     ) -> crate::SandboxResult<FirecrackerSandboxHandle> {
         self.reap_stale_machines().await?;
         self.reap_expired_machines().await?;
         self.shared.reap_orphaned_fork_snapshot_templates().await;
         let request = self.resolve_request(request).await?;
-        self.acquire_resolved(request).await
+        self.acquire_resolved_guarded(request, acquisition).await
     }
 
     pub async fn egress_source(
@@ -1265,7 +1335,7 @@ impl FirecrackerSandboxBackend {
             .pending_machine_teardowns
             .lock()
             .unwrap()
-            .iter()
+            .keys()
             .cloned()
             .collect::<Vec<_>>();
         for machine_id in pending {
@@ -1474,6 +1544,7 @@ impl FirecrackerSandboxBackend {
         manifest: FirecrackerSnapshotManifest,
         lifecycle: SnapshotTemplateLifecycle,
         captured_lease: Option<File>,
+        acquisition: Arc<AcquisitionGuard>,
     ) -> crate::SandboxResult<FirecrackerSandboxHandle> {
         let spec_hash = sandbox_spec_hash(&request.spec);
         let machine_id = machine_id(request.sandbox_id.as_str(), &spec_hash);
@@ -1493,8 +1564,8 @@ impl FirecrackerSandboxBackend {
                         manifest,
                         lifecycle,
                         captured_lease,
-                        spec_hash,
-                        machine_id,
+                        (spec_hash, machine_id),
+                        &acquisition,
                     )
                     .await
             }
@@ -1513,12 +1584,13 @@ impl FirecrackerSandboxBackend {
         manifest: FirecrackerSnapshotManifest,
         lifecycle: SnapshotTemplateLifecycle,
         captured_lease: Option<File>,
-        spec_hash: String,
-        machine_id: String,
+        identity: (String, String),
+        acquisition: &AcquisitionGuard,
     ) -> crate::SandboxResult<FirecrackerSandboxHandle> {
         if request.egress_proxy.is_some() && !manifest.template {
             return Err(anyhow::anyhow!(PROXIED_SNAPSHOT_UNSUPPORTED).into());
         }
+        let (spec_hash, machine_id) = identity;
         let template_key = manifest.template_key.clone();
         let restore = async {
             manifest.validate()?;
@@ -1576,6 +1648,7 @@ impl FirecrackerSandboxBackend {
                 .into());
             }
 
+            self.shared.finish_machine_teardown(&machine_id).await?;
             let capacity_reservation = self.shared.reserve_machine_capacity(&machine_id).await?;
             let config = self.shared.config.clone();
             let key = template_key.clone();
@@ -1605,7 +1678,8 @@ impl FirecrackerSandboxBackend {
                     .context("joining Firecracker snapshot lease acquisition")??
                 }
             };
-            self.shared
+            let (record, claim) = self
+                .shared
                 .new_machine_record(
                     &request,
                     &machine_id,
@@ -1624,36 +1698,24 @@ impl FirecrackerSandboxBackend {
                     Vec::new(),
                 )
                 .await?;
+            acquisition.arm(&record, claim);
             drop(snapshot_lease);
-            let acquired: SandboxResult<_> = async {
-                let mut handle = self
-                    .acquire_resolved_locked(
-                        request,
-                        spec_hash,
-                        machine_id.clone(),
-                        false,
-                        Some(capacity_reservation),
-                        false,
-                    )
-                    .await?;
-                if handle.request.egress_proxy.is_some() {
-                    handle.new_allocation =
-                        Some(self.shared.allocation_claim(&handle.machine.record).await?);
-                }
-                Ok(handle)
-            }
-            .await;
-            if acquired.is_err()
-                && let Err(cleanup_error) = self.shared.teardown_machine(&machine_id).await
-            {
-                tracing::warn!(%machine_id, %cleanup_error, "failed cleaning up unsuccessful Firecracker snapshot restore");
-            }
-            acquired
+            self.acquire_resolved_locked(
+                request,
+                spec_hash,
+                machine_id.clone(),
+                Some(capacity_reservation),
+                DiskPreparation::Fresh,
+                acquisition,
+            )
+            .await
         }
         .await;
 
         match restore {
-            Err(error) if lifecycle == SnapshotTemplateLifecycle::Machine => {
+            Err(error)
+                if lifecycle == SnapshotTemplateLifecycle::Machine && !acquisition.is_armed() =>
+            {
                 if let Err(cleanup_error) =
                     self.shared.remove_snapshot_template(&template_key).await
                 {
@@ -1667,10 +1729,20 @@ impl FirecrackerSandboxBackend {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
     async fn acquire_resolved(
         &self,
         request: FirecrackerRequest,
-    ) -> crate::SandboxResult<FirecrackerSandboxHandle> {
+    ) -> SandboxResult<FirecrackerSandboxHandle> {
+        self.with_acquisition(async |guard| self.acquire_resolved_guarded(request, guard).await)
+            .await
+    }
+
+    async fn acquire_resolved_guarded(
+        &self,
+        request: FirecrackerRequest,
+        acquisition: Arc<AcquisitionGuard>,
+    ) -> SandboxResult<FirecrackerSandboxHandle> {
         let spec_hash = sandbox_spec_hash(&request.spec);
         let one_shot = request.lifecycle.idle_ttl.is_none();
         let machine_id = if one_shot {
@@ -1689,7 +1761,14 @@ impl FirecrackerSandboxBackend {
             async move {
                 let _lifecycle_guard = lifecycle_guard;
                 backend
-                    .acquire_resolved_locked(request, spec_hash, machine_id, one_shot, None, false)
+                    .acquire_resolved_locked(
+                        request,
+                        spec_hash,
+                        machine_id,
+                        None,
+                        DiskPreparation::Fresh,
+                        &acquisition,
+                    )
                     .await
             }
             .in_current_span(),
@@ -1706,10 +1785,11 @@ impl FirecrackerSandboxBackend {
         request: FirecrackerRequest,
         spec_hash: String,
         target_machine_id: String,
-        one_shot: bool,
         capacity_reservation: Option<MachineCapacityReservation>,
-        pre_staged: bool,
+        preparation: DiskPreparation,
+        acquisition: &AcquisitionGuard,
     ) -> crate::SandboxResult<FirecrackerSandboxHandle> {
+        let one_shot = request.lifecycle.idle_ttl.is_none();
         let stable_machine_id = machine_id(request.sandbox_id.as_str(), &spec_hash);
         let machine_key_prefix = format!("fc-{}-", stable_id(request.sandbox_id.as_str()));
         let resources = request.spec.resources.unwrap_or_default();
@@ -1717,16 +1797,35 @@ impl FirecrackerSandboxBackend {
         if self.shared.machine_teardown_pending(&target_machine_id) {
             return Err(anyhow!("Firecracker machine teardown is pending").into());
         }
-        if existing.is_none() {
-            for record in self.shared.machine_family(&request.sandbox_id).await? {
-                record.validate_replacement()?;
-            }
-        }
-        let fresh_disks = if existing.is_none() && !pre_staged {
+        let mut fresh_disks = if capacity_reservation.is_none() {
             self.shared.fresh_disk_bindings(&request.sandbox)?
         } else {
             None
         };
+        if let Some(record) = &existing {
+            if let Some(disks) = fresh_disks.take()
+                && self
+                    .shared
+                    .disk_owners(record)?
+                    .is_none_or(|active| !Arc::ptr_eq(&active, &disks))
+            {
+                return Err(anyhow!(
+                    "fresh external filesystem disks require a sandbox without an allocation"
+                )
+                .into());
+            }
+        } else {
+            let family = self.shared.machine_family(&request.sandbox_id).await?;
+            if fresh_disks.is_some() && !family.is_empty() {
+                return Err(anyhow!(
+                    "fresh external filesystem disks require a sandbox without an allocation"
+                )
+                .into());
+            }
+            for record in family {
+                record.validate_replacement()?;
+            }
+        }
         if existing.as_ref().is_none_or(|record| {
             record.spec_hash != spec_hash
                 || !self
@@ -1742,7 +1841,7 @@ impl FirecrackerSandboxBackend {
                 })?;
         }
 
-        if !pre_staged
+        if preparation != DiskPreparation::Staged
             && let Some(workspace) = request.spec.durable_file_systems.first()
             && let Some(size) = workspace.size_bytes
         {
@@ -1832,38 +1931,19 @@ impl FirecrackerSandboxBackend {
                     .await?
             }
         };
-        let (machine, created) = self
+        let machine = self
             .shared
             .ensure_machine(
                 &request,
                 &target_machine_id,
                 &spec_hash,
-                pre_staged,
+                preparation,
                 fresh_disks,
+                acquisition,
             )
             .await?;
-        let finish_acquire = async {
-            if !one_shot {
-                self.shared.touch_machine_lease(&target_machine_id).await?;
-            }
-            if created && request.egress_proxy.is_some() {
-                return Ok(Some(self.shared.allocation_claim(&machine.record).await?));
-            }
-            Ok::<_, anyhow::Error>(None)
-        };
-        let new_allocation = match finish_acquire.await {
-            Ok(claim) => claim,
-            Err(error) => {
-                if created
-                    && let Err(cleanup_error) =
-                        self.shared.teardown_machine(&target_machine_id).await
-                {
-                    tracing::warn!(machine_id = %target_machine_id, %cleanup_error, "failed cleaning up unsuccessful Firecracker acquire");
-                }
-                return Err(error.into());
-            }
-        };
         if !one_shot {
+            self.shared.touch_machine_lease(&target_machine_id).await?;
             self.shared.warm_machines.lock().await.insert(
                 request.sandbox_id.clone(),
                 WarmMachineEntry {
@@ -1884,7 +1964,6 @@ impl FirecrackerSandboxBackend {
         };
         Ok(FirecrackerSandboxHandle {
             egress: None,
-            new_allocation,
             id,
             machine,
             request,
@@ -1899,47 +1978,49 @@ impl FirecrackerSandboxBackend {
         request: SandboxRequest,
         snapshot: Option<FirecrackerSnapshotManifest>,
     ) -> crate::SandboxResult<Arc<dyn ManagedSandboxHandle>> {
-        let new_allocation = &StdMutex::new(None);
-        self.egress
-            .acquire(
-                crate::egress::AcquisitionMode::Acquire,
-                request.clone(),
-                self.external_proxy.as_ref(),
-                |policy| async move { self.egress_transport(&policy).await },
-                |egress| async move {
-                    let request = FirecrackerRequest {
-                        sandbox: request,
-                        egress_proxy: egress.as_ref().map(|egress| egress.endpoints()),
-                    };
-                    let mut handle = match snapshot {
-                        Some(snapshot) => {
-                            self.restore_snapshot(
-                                self.resolve_request(request).await?,
-                                snapshot,
-                                SnapshotTemplateLifecycle::Snapshot,
-                                None,
-                            )
-                            .await?
+        self.with_acquisition(async |acquisition| {
+            self.egress
+                .acquire(
+                    crate::egress::AcquisitionMode::Acquire,
+                    request.clone(),
+                    self.external_proxy.as_ref(),
+                    |policy| async move { self.egress_transport(&policy).await },
+                    |egress| async move {
+                        let request = FirecrackerRequest {
+                            sandbox: request,
+                            egress_proxy: egress.as_ref().map(|egress| egress.endpoints()),
+                        };
+                        let mut handle = match snapshot {
+                            Some(snapshot) => {
+                                self.restore_snapshot(
+                                    self.resolve_request(request).await?,
+                                    snapshot,
+                                    SnapshotTemplateLifecycle::Snapshot,
+                                    None,
+                                    acquisition,
+                                )
+                                .await?
+                            }
+                            None => self.acquire_raw(request, acquisition).await?,
+                        };
+                        if let Some(egress) = egress {
+                            let _guard = self
+                                .shared
+                                .lifecycle_locks
+                                .lock_machine(&handle.machine.record.machine_id)
+                                .await;
+                            self.shared
+                                .initialize_egress_locked(&mut handle, egress)
+                                .await?;
                         }
-                        None => self.acquire_raw(request).await?,
-                    };
-                    if let Some(egress) = egress {
-                        *new_allocation.lock().unwrap() = handle.new_allocation.take();
-                        let _guard = self
-                            .shared
-                            .lifecycle_locks
-                            .lock_machine(&handle.machine.record.machine_id)
-                            .await;
-                        self.shared
-                            .initialize_egress_locked(&mut handle, egress)
-                            .await?;
-                    }
-                    Ok(handle)
-                },
-                self.shared.rollback_acquire(new_allocation),
-            )
-            .await
-            .map(|handle| handle as Arc<dyn crate::ManagedSandboxHandle>)
+                        Ok(handle)
+                    },
+                    std::future::ready(Ok(())),
+                )
+                .await
+                .map(|handle| handle as Arc<dyn crate::ManagedSandboxHandle>)
+        })
+        .await
     }
 }
 
@@ -2152,25 +2233,30 @@ impl ManagedSandboxBackend for FirecrackerSandboxBackend {
         )
         .await?;
         let backend = self.clone();
-        tokio::spawn(
-            async move {
-                let _lifecycle_guards = lifecycle_guards;
-                Ok(Arc::new(
-                    backend
-                        .restore_snapshot_locked(
-                            target,
-                            captured.manifest,
-                            SnapshotTemplateLifecycle::Machine,
-                            Some(captured.lease),
-                            target_spec_hash,
-                            target_machine_id,
-                        )
-                        .await?,
-                ) as Arc<dyn ManagedSandboxHandle>)
-            }
-            .in_current_span(),
-        )
-        .await?
+        self.with_acquisition(async |acquisition| {
+            tokio::spawn(
+                async move {
+                    let _lifecycle_guards = lifecycle_guards;
+                    Ok(Arc::new(
+                        backend
+                            .restore_snapshot_locked(
+                                target,
+                                captured.manifest,
+                                SnapshotTemplateLifecycle::Machine,
+                                Some(captured.lease),
+                                (target_spec_hash, target_machine_id),
+                                &acquisition,
+                            )
+                            .await?,
+                    ) as Arc<dyn ManagedSandboxHandle>)
+                }
+                .in_current_span(),
+            )
+            .await
+            .map_err(anyhow::Error::from)?
+        })
+        .await
+        .map_err(anyhow::Error::from)
     }
 
     #[tracing::instrument(name = "firecracker.restore", skip_all)]
@@ -2192,7 +2278,6 @@ impl ManagedSandboxBackend for FirecrackerSandboxBackend {
 
 pub(super) struct FirecrackerSandboxHandle {
     egress: Option<Arc<SandboxEgress>>,
-    new_allocation: Option<NewAllocation>,
     id: String,
     machine: Machine,
     request: FirecrackerRequest,
@@ -2674,7 +2759,7 @@ impl Shared {
             self.pending_machine_teardowns
                 .lock()
                 .unwrap()
-                .iter()
+                .keys()
                 .cloned(),
         );
 
@@ -2732,9 +2817,10 @@ impl Shared {
         request: &FirecrackerRequest,
         machine_id: &str,
         spec_hash: &str,
-        pre_staged: bool,
+        preparation: DiskPreparation,
         fresh_disks: Option<Arc<filesystem::AttachedDisks>>,
-    ) -> SandboxResult<(Machine, bool)> {
+        acquisition: &AcquisitionGuard,
+    ) -> SandboxResult<Machine> {
         let resources = request.spec.resources.unwrap_or_default();
         let existing = self.load_machine_record(machine_id).await?;
         let runtime = existing
@@ -2750,7 +2836,9 @@ impl Shared {
         let reusing_existing_machine = existing
             .as_ref()
             .is_some_and(|record| record.spec_hash == spec_hash && record.runtime == runtime);
-        if let Some(record) = existing.as_ref() {
+        if !acquisition.is_armed()
+            && let Some(record) = existing.as_ref()
+        {
             if record.spec_hash != spec_hash || record.runtime != runtime {
                 record.validate_replacement()?;
                 self.cleanup_machine(machine_id, true).await?;
@@ -2813,7 +2901,7 @@ impl Shared {
                             entry.networking = request.policy.networking.clone();
                         }
                     }
-                    return Ok((machine, false));
+                    return Ok(machine);
                 }
                 self.host_fingerprint
                     .validate_resources(balloon::resources(record)?)?;
@@ -2821,16 +2909,16 @@ impl Shared {
             }
         }
 
-        let install_external = !reusing_existing_machine && fresh_disks.is_some();
         let record = match existing {
             Some(record) if record.spec_hash == spec_hash && record.runtime == runtime => record,
             _ => {
                 let external = fresh_disks
                     .as_ref()
                     .map_or_else(Vec::new, |disks| disks.roles());
-                let record = self
+                let (record, claim) = self
                     .new_machine_record(request, machine_id, spec_hash, None, None, external)
                     .await?;
+                acquisition.arm(&record, claim);
                 if let Some(disks) = fresh_disks {
                     self.active_filesystem_disks
                         .lock()
@@ -2840,10 +2928,16 @@ impl Shared {
                 record
             }
         };
+        let preparation =
+            if !acquisition.is_armed() && reusing_existing_machine && record.has_external_disks() {
+                DiskPreparation::Restart
+            } else {
+                preparation
+            };
         let machine = machine_from_record(&self.config, record);
         let ready = async {
             let readiness = self
-                .prepare_and_launch(request, &machine.record, pre_staged, install_external)
+                .prepare_and_launch(request, &machine.record, preparation)
                 .await?;
             match readiness {
                 GuestReadiness::Signal(listener) => {
@@ -2886,17 +2980,14 @@ impl Shared {
         }
         .await;
         if let Err(error) = ready {
-            let cleanup = if reusing_existing_machine {
-                self.cleanup_machine(machine_id, false).await
-            } else {
-                self.teardown_machine(machine_id).await
-            };
-            if let Err(cleanup_error) = cleanup {
-                tracing::warn!(%cleanup_error, machine_id, "failed cleaning up unsuccessful Firecracker launch");
+            if !acquisition.is_armed()
+                && let Err(cleanup_error) = self.cleanup_machine(machine_id, false).await
+            {
+                tracing::warn!(%cleanup_error, machine_id, "failed cleaning up unsuccessful Firecracker restart");
             }
             return Err(error.into());
         }
-        Ok((machine, !reusing_existing_machine))
+        Ok(machine)
     }
 
     async fn initialize_resources(
@@ -3007,26 +3098,7 @@ impl Shared {
             .context("joining Firecracker lease update")?
     }
 
-    async fn allocation_claim(&self, record: &MachineRecord) -> Result<NewAllocation> {
-        let path = resource_slot_path(&self.config.state_root, record.slot);
-        let claim = tokio::fs::File::open(&path)
-            .await
-            .with_context(|| format!("opening Firecracker slot claim {}", path.display()))?;
-        Ok(NewAllocation {
-            machine_id: record.machine_id.clone(),
-            slot: record.slot,
-            claim,
-        })
-    }
-
-    async fn rollback_acquire(
-        self: &Arc<Self>,
-        new_allocation: &StdMutex<Option<NewAllocation>>,
-    ) -> Result<()> {
-        let allocation = new_allocation.lock().unwrap().take();
-        let Some(allocation) = allocation else {
-            return Ok(());
-        };
+    async fn rollback_acquire(self: &Arc<Self>, allocation: &AllocationClaim) -> Result<()> {
         let _guard = self
             .lifecycle_locks
             .lock_machine(&allocation.machine_id)
@@ -3039,7 +3111,7 @@ impl Shared {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let claim = allocation.claim.metadata().await?;
+        let claim = allocation.file.metadata()?;
         if (current.dev(), current.ino()) == (claim.dev(), claim.ino()) {
             self.teardown_machine(&allocation.machine_id).await?;
         }
@@ -3055,7 +3127,11 @@ impl Shared {
         snapshot: Option<(SnapshotMachineRecord, FirecrackerRuntimeFingerprint)>,
         resource_grant: Option<SandboxResourceShape>,
         external_disks: Vec<filesystem::DiskRole>,
-    ) -> Result<MachineRecord> {
+    ) -> Result<(MachineRecord, File)> {
+        ensure!(
+            !self.machine_teardown_pending(machine_id),
+            "Firecracker machine teardown is pending"
+        );
         let state_root = self.config.state_root.clone();
         let machine_id = machine_id.to_string();
         let spec_hash = spec_hash.to_string();
@@ -3094,7 +3170,7 @@ impl Shared {
         self.host_fingerprint
             .validate_resources(resource_grant.unwrap_or(resources))?;
         tokio::task::spawn_blocking(move || {
-            let (slot, snapshot_template, snapshot_network_slot) = match snapshot {
+            let ((slot, claim), snapshot_template, snapshot_network_slot) = match snapshot {
                 Some((snapshot, _)) => {
                     validate_snapshot_key(&snapshot.template.key)?;
                     (
@@ -3134,7 +3210,7 @@ impl Shared {
                 }
                 return Err(error);
             }
-            Ok(record)
+            Ok((record, claim))
         })
         .await
         .context("joining Firecracker machine allocation")?
@@ -3145,8 +3221,7 @@ impl Shared {
         &self,
         request: &FirecrackerRequest,
         record: &MachineRecord,
-        pre_staged: bool,
-        install_external: bool,
+        preparation: DiskPreparation,
     ) -> Result<GuestReadiness> {
         let attached = self.disk_owners(record)?;
         let config = self.config.clone();
@@ -3157,15 +3232,22 @@ impl Shared {
             let _entered = span.enter();
             let network = record.network();
             let result = (|| {
-                let mut reuse_local_disks = false;
                 if let Some(attached) = attached {
                     let root = jail_root(&config, &record.machine_id);
-                    if install_external {
-                        attached.install(&root, jailer_uid(&config, &record)?)?;
-                    } else {
-                        attached.validate(&root)?;
-                        validate_local_disks(&config, &request, &record, &root, pre_staged)?;
-                        reuse_local_disks = true;
+                    match preparation {
+                        DiskPreparation::Fresh => {
+                            attached.install(&root, jailer_uid(&config, &record)?)?
+                        }
+                        DiskPreparation::Staged | DiskPreparation::Restart => {
+                            attached.validate(&root)?;
+                            validate_local_disks(
+                                &config,
+                                &request,
+                                &record,
+                                &root,
+                                preparation == DiskPreparation::Staged,
+                            )?;
+                        }
                     }
                 }
                 if record.network_enabled {
@@ -3181,7 +3263,7 @@ impl Shared {
                     &config,
                     &request,
                     &record,
-                    pre_staged || reuse_local_disks,
+                    preparation != DiskPreparation::Fresh,
                 )
             })();
             if result.is_err() && record.network_enabled {
@@ -3295,8 +3377,12 @@ impl Shared {
                 }
             }
         }
-        self.cleanup_machine_after_sync(machine_id, delete_rootfs, record)
-            .await
+        if delete_rootfs {
+            self.queue_teardown(machine_id, record).await
+        } else {
+            self.cleanup_machine_after_sync(machine_id, false, record)
+                .await
+        }
     }
 
     #[tracing::instrument(name = "firecracker.cleanup", skip_all)]
@@ -3435,16 +3521,25 @@ impl Shared {
         self.pending_machine_teardowns
             .lock()
             .unwrap()
-            .contains(machine_id)
+            .contains_key(machine_id)
     }
 
-    // The caller holds the machine lifecycle lock. Keep the allocation and
-    // device owners reserved if stopping the VMM cannot be confirmed.
+    // The caller holds the machine lifecycle lock. Keep the slot owner available
+    // for retry even if cleanup has already removed its on-disk manifest.
     async fn teardown_machine(self: &Arc<Self>, machine_id: &str) -> Result<()> {
+        self.queue_teardown(machine_id, None).await
+    }
+
+    async fn queue_teardown(
+        self: &Arc<Self>,
+        machine_id: &str,
+        record: Option<MachineRecord>,
+    ) -> Result<()> {
         self.pending_machine_teardowns
             .lock()
             .unwrap()
-            .insert(machine_id.to_owned());
+            .entry(machine_id.to_owned())
+            .or_insert(record);
         let result = self.finish_machine_teardown(machine_id).await;
         if result.is_err() {
             self.retry_machine_teardown(machine_id.to_owned());
@@ -3453,15 +3548,34 @@ impl Shared {
     }
 
     async fn finish_machine_teardown(self: &Arc<Self>, machine_id: &str) -> Result<()> {
-        if self.machine_teardown_pending(machine_id) {
-            let record = self.load_machine_record(machine_id).await?;
-            self.cleanup_machine_after_sync(machine_id, true, record)
-                .await?;
-            self.warm_machines
-                .lock()
-                .await
-                .retain(|_, entry| entry.machine_id != machine_id);
-        }
+        let pending = self
+            .pending_machine_teardowns
+            .lock()
+            .unwrap()
+            .get(machine_id)
+            .cloned();
+        let Some(saved_record) = pending else {
+            return Ok(());
+        };
+        let record = match saved_record {
+            Some(record) => Some(record),
+            None => {
+                let record = self.load_machine_record(machine_id).await?;
+                if let Some(record) = &record {
+                    self.pending_machine_teardowns
+                        .lock()
+                        .unwrap()
+                        .insert(machine_id.to_owned(), Some(record.clone()));
+                }
+                record
+            }
+        };
+        self.cleanup_machine_after_sync(machine_id, true, record)
+            .await?;
+        self.warm_machines
+            .lock()
+            .await
+            .retain(|_, entry| entry.machine_id != machine_id);
         Ok(())
     }
 
@@ -3531,8 +3645,8 @@ fn validate_request(mut request: FirecrackerRequest) -> Result<FirecrackerReques
         request.spec.image = super::default_firecracker_image();
     }
     ensure!(
-        request.spec.mounts.len() <= 20,
-        "Firecracker supports at most 20 resource mounts"
+        request.spec.mounts.len() <= MAX_RESOURCE_MOUNTS,
+        "Firecracker supports at most {MAX_RESOURCE_MOUNTS} resource mounts"
     );
     for (index, mount) in request.spec.mounts.iter().enumerate() {
         ensure!(
@@ -4353,14 +4467,18 @@ fn replace_manifest(state_root: &Path, record: &MachineRecord) -> Result<()> {
     Ok(())
 }
 
-fn allocate_resource_slot(state_root: &Path, machine_id: &str) -> Result<u32> {
+fn allocate_resource_slot(state_root: &Path, machine_id: &str) -> Result<(u32, File)> {
     let digest = Sha256::digest(machine_id.as_bytes());
     let first =
         u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) % MAX_RESOURCE_SLOTS;
     allocate_resource_slot_from(state_root, machine_id, first)
 }
 
-fn allocate_resource_slot_from(state_root: &Path, machine_id: &str, first: u32) -> Result<u32> {
+fn allocate_resource_slot_from(
+    state_root: &Path,
+    machine_id: &str,
+    first: u32,
+) -> Result<(u32, File)> {
     for offset in 0..MAX_RESOURCE_SLOTS {
         let slot = (first + offset) % MAX_RESOURCE_SLOTS;
         let path = resource_slot_path(state_root, slot);
@@ -4369,7 +4487,7 @@ fn allocate_resource_slot_from(state_root: &Path, machine_id: &str, first: u32) 
                 fs::set_permissions(&path, Permissions::from_mode(0o600))?;
                 writeln!(claim, "{machine_id}")?;
                 claim.sync_all()?;
-                return Ok(slot);
+                return Ok((slot, claim));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => {

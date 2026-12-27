@@ -275,10 +275,13 @@ impl BridgeBackendCache {
         request: FirecrackerRequest,
     ) -> crate::SandboxResult<Arc<dyn ManagedSandboxHandle>> {
         let endpoints = request.egress_proxy;
-        let handle = backend.acquire_request(request).await?;
-        self.track_egress(backend, handle.as_ref(), endpoints)
-            .await?;
-        Ok(handle)
+        backend
+            .with_acquisition(async |acquisition| {
+                let handle = backend.acquire_raw(request, acquisition).await?;
+                self.track_egress(backend, &handle, endpoints).await?;
+                Ok(Arc::new(handle) as Arc<dyn ManagedSandboxHandle>)
+            })
+            .await
     }
 
     async fn track_egress(
@@ -571,44 +574,32 @@ async fn handle_request(
                 .context("decoding Firecracker snapshot bridge payload")?;
             let backend = backends.backend(config).await?;
             let endpoints = request.egress_proxy;
-            let cleanup_request = request.sandbox.clone();
             let payload = SnapshotPayload {
                 format,
                 bytes: payload.into(),
             };
-            let filesystem = payload.format == SnapshotFormat::FirecrackerFilesystemRef;
-            let handle: Arc<dyn ManagedSandboxHandle> = if filesystem {
-                Arc::new(
+            let (handle, source_ipv4) =
+                if super::firecracker::is_filesystem_snapshot(&payload.format) {
                     backend
-                        .acquire_filesystem_request(request, payload, None)
-                        .await?,
-                )
-            } else {
-                backend
-                    .acquire_from_snapshot(request.sandbox, payload)
-                    .await?
-            };
-            let connected = async {
-                backends
-                    .track_egress(&backend, handle.as_ref(), endpoints)
-                    .await?;
-                backend.egress_source(handle.as_ref()).await
-            }
-            .await;
-            let source_ipv4 = match connected {
-                Ok(source) => source,
-                Err(error) => {
-                    if filesystem {
-                        return match backend.terminate(cleanup_request).await {
-                            Ok(()) => Err(error.into()),
-                            Err(cleanup) => Err(error
-                                .context(format!("filesystem restore cleanup failed: {cleanup:#}"))
-                                .into()),
-                        };
-                    }
-                    return Err(error.into());
-                }
-            };
+                        .with_acquisition(async |acquisition| {
+                            let handle = backend
+                                .acquire_filesystem_request(request, payload, None, acquisition)
+                                .await?;
+                            backends.track_egress(&backend, &handle, endpoints).await?;
+                            let source = backend.egress_source(&handle).await?;
+                            Ok((Arc::new(handle) as Arc<dyn ManagedSandboxHandle>, source))
+                        })
+                        .await?
+                } else {
+                    let handle = backend
+                        .acquire_from_snapshot(request.sandbox, payload)
+                        .await?;
+                    backends
+                        .track_egress(&backend, handle.as_ref(), endpoints)
+                        .await?;
+                    let source = backend.egress_source(handle.as_ref()).await?;
+                    (handle, source)
+                };
             Ok(FirecrackerBridgeResponse::Handle {
                 id: handle.id().to_string(),
                 provider_state: handle.provider_state(),

@@ -383,14 +383,16 @@ The imported base is pinned in the destination image cache. Restored sandboxes
 keep using this cache path after the capture is deleted.
 Exo does not upload to S3 or publish/fence the service's durable checkpoint.
 
-Native integrations use `import_filesystem_snapshot_disks` to import materialized
-files, caller-managed sparse files, or provider references. `CallerVerified`
+Native integrations use `import_filesystem_snapshot_disks` to import one
+materialized file, caller-managed sparse file, or provider reference per disk role.
+The caller can pass roles in any order. `CallerVerified`
 skips base hashing when the caller has already verified the base against trusted
 metadata. The caller verifies disk data and keeps files stable during import.
 
 Use `register_filesystem_disk_bindings` to attach block devices to any subset of
 the overlay, workspace, and indexed resource mounts. Pass no snapshot for a fresh
-sandbox. The caller supplies an initialized, isolated device for each bound role.
+sandbox. Exo checks the registered roles and allocation state at acquire. The
+caller supplies an initialized, isolated device for each bound role.
 Pass the snapshot for a restore. Every incomplete disk needs a binding. A complete
 disk can use a local file or a device. The immutable base stays a cached local file.
 The leased snapshot view identifies each disk by role.
