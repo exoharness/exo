@@ -18,7 +18,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime};
@@ -744,6 +744,7 @@ struct AllocationClaim {
     machine_id: String,
     slot: u32,
     file: File,
+    committed: AtomicBool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -755,18 +756,48 @@ enum DiskPreparation {
 
 pub(super) struct AcquisitionGuard {
     shared: Arc<Shared>,
-    claim: StdMutex<Option<AllocationClaim>>,
+    claim: StdMutex<Option<Arc<AllocationClaim>>>,
 }
 
 impl AcquisitionGuard {
     fn arm(&self, record: &MachineRecord, file: File) {
         let mut claim = self.claim.lock().unwrap();
         assert!(claim.is_none(), "acquisition already owns an allocation");
-        *claim = Some(AllocationClaim {
+        let allocation = Arc::new(AllocationClaim {
             machine_id: record.machine_id.clone(),
             slot: record.slot,
             file,
+            committed: AtomicBool::new(false),
         });
+        self.shared
+            .uncommitted_allocations
+            .lock()
+            .unwrap()
+            .insert(record.machine_id.clone(), Arc::downgrade(&allocation));
+        *claim = Some(allocation);
+    }
+
+    // Called under the lifecycle lock after the VM is ready and its lease is
+    // updated. Share any pending claim through the rest of this acquisition.
+    fn adopt(&self, machine_id: &str) {
+        let mut claim = self.claim.lock().unwrap();
+        if claim.is_none() {
+            *claim = self
+                .shared
+                .uncommitted_allocations
+                .lock()
+                .unwrap()
+                .get(machine_id)
+                .and_then(Weak::upgrade);
+        }
+    }
+
+    fn commit(&self) {
+        if let Some(claim) = self.claim.lock().unwrap().take() {
+            claim.committed.store(true, Ordering::Release);
+            self.shared
+                .forget_uncommitted_allocation(&claim.machine_id, &Arc::downgrade(&claim));
+        }
     }
 
     fn is_armed(&self) -> bool {
@@ -777,8 +808,9 @@ impl AcquisitionGuard {
         let claim = self.claim.lock().unwrap().take()?;
         let shared = Arc::clone(&self.shared);
         Some(tokio::spawn(async move {
-            if let Err(error) = shared.rollback_acquire(&claim).await {
-                tracing::warn!(machine_id = %claim.machine_id, %error, "Firecracker acquisition cleanup failed");
+            let machine_id = claim.machine_id.clone();
+            if let Err(error) = shared.rollback_acquire(claim).await {
+                tracing::warn!(%machine_id, %error, "Firecracker acquisition cleanup failed");
             }
         }))
     }
@@ -942,6 +974,7 @@ struct Shared {
     base_image_digests: StdMutex<HashMap<ImageIdentity, String>>,
     filesystem_disks: StdMutex<HashMap<SandboxId, Arc<filesystem::AttachedDisks>>>,
     active_filesystem_disks: StdMutex<HashMap<String, Arc<filesystem::AttachedDisks>>>,
+    uncommitted_allocations: StdMutex<HashMap<String, Weak<AllocationClaim>>>,
     pending_machine_teardowns: StdMutex<HashMap<String, Option<MachineRecord>>>,
     #[cfg(all(test, target_os = "linux"))]
     stop_cgroup_override: StdMutex<Option<PathBuf>>,
@@ -1098,7 +1131,7 @@ impl FirecrackerSandboxBackend {
         });
         let result = build(Arc::clone(&guard)).await;
         if result.is_ok() {
-            drop(guard.claim.lock().unwrap().take());
+            guard.commit();
         } else if let Some(rollback) = guard.rollback()
             && let Err(error) = rollback.await
         {
@@ -1309,6 +1342,7 @@ impl FirecrackerSandboxBackend {
                 base_image_digests: StdMutex::new(HashMap::new()),
                 filesystem_disks: StdMutex::new(HashMap::new()),
                 active_filesystem_disks: StdMutex::new(HashMap::new()),
+                uncommitted_allocations: StdMutex::default(),
                 pending_machine_teardowns: StdMutex::default(),
                 #[cfg(all(test, target_os = "linux"))]
                 stop_cgroup_override: StdMutex::default(),
@@ -1405,16 +1439,6 @@ impl FirecrackerSandboxBackend {
                 continue;
             }
             if self.shared.machine_teardown_pending(&machine_id) {
-                continue;
-            }
-            if let Some(record) = self.shared.load_machine_record(&machine_id).await?
-                && record.has_external_disks()
-            {
-                if self.shared.has_active_filesystem_disks(&machine_id)
-                    || process_running(&self.shared.pid_path(&machine_id))
-                {
-                    self.shared.stop_external_allocation(&machine_id).await?;
-                }
                 continue;
             }
             self.shared
@@ -1956,6 +1980,7 @@ impl FirecrackerSandboxBackend {
                 },
             );
         }
+        acquisition.adopt(&target_machine_id);
 
         let id = if one_shot {
             format!("firecracker-oneshot:{target_machine_id}")
@@ -3098,11 +3123,32 @@ impl Shared {
             .context("joining Firecracker lease update")?
     }
 
-    async fn rollback_acquire(self: &Arc<Self>, allocation: &AllocationClaim) -> Result<()> {
+    fn forget_uncommitted_allocation(&self, machine_id: &str, claim: &Weak<AllocationClaim>) {
+        let mut allocations = self.uncommitted_allocations.lock().unwrap();
+        if allocations
+            .get(machine_id)
+            .is_some_and(|current| current.ptr_eq(claim))
+        {
+            allocations.remove(machine_id);
+        }
+    }
+
+    async fn rollback_acquire(self: &Arc<Self>, allocation: Arc<AllocationClaim>) -> Result<()> {
         let _guard = self
             .lifecycle_locks
             .lock_machine(&allocation.machine_id)
             .await;
+        let claim = Arc::downgrade(&allocation);
+        // Only the final unfinished acquisition can tear down the allocation.
+        // Take the reference under the lifecycle lock so a queued retry can
+        // adopt it before cleanup starts.
+        let Some(allocation) = Arc::into_inner(allocation) else {
+            return Ok(());
+        };
+        self.forget_uncommitted_allocation(&allocation.machine_id, &claim);
+        if allocation.committed.into_inner() {
+            return Ok(());
+        }
         let path = resource_slot_path(&self.config.state_root, allocation.slot);
         // The slot number can be reused. The open claim pins the identity of
         // this allocation even if it was replaced while egress was initialized.
