@@ -1328,6 +1328,8 @@ pub(super) fn test_shared(
         stop_pid_override: StdMutex::default(),
         #[cfg(target_os = "linux")]
         egress_init_fault: StdMutex::default(),
+        #[cfg(target_os = "linux")]
+        remove_disk_before_restore_commit: AtomicBool::default(),
     }))
 }
 

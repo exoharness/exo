@@ -1686,72 +1686,254 @@ async fn native_external_restore_rolls_back_failed_egress() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
-async fn native_expired_external_workspace_recovers_from_checkpoint() -> Result<()> {
-    with_native_backend("x", async |backend, config, root, image| {
-        let mut request = native_request(config, "expired-external-workspace", image)?;
+async fn native_retry_preserves_workspace_after_restore_commit_fails() -> Result<()> {
+    with_native_backend("c", async |backend, config, _root, image| {
+        let mut request = native_request(config, "failed-restore-commit", image)?;
         let snapshot =
             local_checkpoint(backend, &request, "printf checkpoint > /workspace/proof").await?;
-        let view = backend.filesystem_snapshot(snapshot.clone()).await?;
-        let workspace = view
-            .disks
-            .iter()
-            .find(|disk| disk.role == DiskRole::Workspace)
-            .and_then(|disk| disk.file.as_deref())
-            .context("missing captured workspace")?;
-        let disk = SnapshotOnlyDisk::new(workspace, root, None)?;
-        let registration = backend
-            .register_filesystem_disk_bindings(
-                request.sandbox_id.clone(),
-                Some(snapshot.clone()),
-                vec![binding(DiskRole::Workspace, &disk)],
-            )
-            .await?;
-        let mut expiring = request.clone();
-        expiring.lifecycle.idle_ttl = Some(Duration::ZERO);
-        let restored = backend
-            .acquire_from_snapshot(expiring, snapshot.clone())
-            .await?;
-        drop(registration);
-        request.spec.image = restored.effective_image().context("effective image")?;
-        request.provider_state = restored.provider_state();
-        backend.reap_expired_machines().await?;
-        assert_eq!(disk.detaches.load(Ordering::SeqCst), 1);
-        let marker = workspace_restore_marker(
-            &config.state_root,
-            &sandbox_lifecycle_key(&request.sandbox_id),
-        );
-        assert_error_contains(
-            backend.acquire(request.clone()).await,
-            "requires a filesystem checkpoint restore",
-        )?;
+        let old = backend.acquire(request.clone()).await?;
+        shell(&old, "printf previous > /workspace/proof").await?;
+        request.spec.image = old.effective_image().context("effective image")?;
+        request.provider_state = old.provider_state();
+        old.stop().await?;
 
-        let mut protected = request.clone();
-        protected.policy = SandboxNetworkPolicy::Limited {
-            allowed_hosts: vec!["example.com".into()],
-        }
-        .into();
-        *backend.shared.egress_init_fault.lock().unwrap() = Some(EgressInitFault {
-            stop_pid_override: None,
-        });
+        backend
+            .shared
+            .remove_disk_before_restore_commit
+            .store(true, Ordering::Relaxed);
         assert_error_contains(
             backend
-                .acquire_from_snapshot(protected, snapshot.clone())
+                .acquire_from_snapshot(request.clone(), snapshot.clone())
                 .await,
-            "invalid proxy source address",
+            "committing restored Firecracker disks",
         )?;
-        assert!(marker.is_file());
+        assert!(
+            backend
+                .shared
+                .machine_family(&request.sandbox_id)
+                .await?
+                .is_empty()
+        );
+        let retry = backend.acquire(request.clone()).await?;
+        assert_eq!(shell(&retry, "cat /workspace/proof").await?, "previous");
+        retry.stop().await?;
 
-        let recovered = backend
-            .acquire_from_snapshot(request.clone(), snapshot)
-            .await?;
-        assert!(!marker.exists());
-        request.provider_state = recovered.provider_state();
-        let retry = backend.acquire(request).await?;
-        assert_eq!(retry.id(), recovered.id());
-        assert_eq!(shell(&retry, "cat /workspace/proof").await?, "checkpoint");
+        let restored = backend.acquire_from_snapshot(request, snapshot).await?;
+        assert_eq!(
+            shell(&restored, "cat /workspace/proof").await?,
+            "checkpoint"
+        );
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+#[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
+async fn native_controller_adoption_requires_matching_durable_disks() -> Result<()> {
+    let temp = tempfile::Builder::new().prefix("a").tempdir()?;
+    let image = std::env::var("FIRECRACKER_IMAGE")?;
+    let config = config(temp.path(), &image);
+    let mut backend = Some(FirecrackerSandboxBackend::new(config.clone()).await?);
+    let result: Result<()> = async {
+        let controller = backend.as_ref().unwrap();
+        let mut request = native_request(&config, "persisted-disk-adoption", &image)?;
+        let vm = controller.acquire(request.clone()).await?;
+        shell(&vm, "printf live > /workspace/proof").await?;
+        let record = restored_machine(controller, vm.as_ref()).await?;
+        request.spec.image = vm.effective_image().context("effective image")?;
+        request.provider_state = vm.provider_state();
+        let id = vm.id().to_owned();
+        let pid_path = controller.shared.pid_path(&record.machine_id);
+        let pid = fs::read_to_string(&pid_path)?;
+        drop(vm);
+
+        let workspace = workspace_disk(
+            &config,
+            record.workspace_id.as_deref().context("workspace ID")?,
+        );
+        let resource = request.spec.mounts[0].host_path.join("volume.ext4");
+        let previous_workspace = workspace.with_extension("saved");
+        fs::rename(&workspace, &previous_workspace)?;
+        fs::write(&workspace, b"previous workspace")?;
+        let warm = controller.acquire(request.clone()).await?;
+        assert_eq!(shell(&warm, "cat /workspace/proof").await?, "live");
+        drop(warm);
+
+        // Reopen the state while the guest still responds through its staged links.
+        drop(backend.take());
+        let controller = backend.insert(FirecrackerSandboxBackend::new(config.clone()).await?);
+        assert_error_contains(
+            controller.acquire(request.clone()).await,
+            "invalid local disk",
+        )?;
+        assert_eq!(fs::read(&workspace)?, b"previous workspace");
+        fs::rename(previous_workspace, workspace)?;
+        let previous_resource = resource.with_extension("saved");
+        fs::rename(&resource, &previous_resource)?;
+        fs::write(&resource, b"previous resource")?;
+        assert_error_contains(
+            controller.acquire(request.clone()).await,
+            "invalid local disk",
+        )?;
+        assert_eq!(fs::read(&resource)?, b"previous resource");
+        fs::rename(previous_resource, resource)?;
+
+        let adopted = controller.acquire(request).await?;
+        assert_eq!(adopted.id(), id);
+        assert_eq!(fs::read_to_string(pid_path)?, pid);
+        assert_eq!(shell(&adopted, "cat /workspace/proof").await?, "live");
+        Ok(())
+    }
+    .await;
+    let cleanup = match backend {
+        Some(backend) => backend.terminate_all().await,
+        None => Ok(0),
+    };
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
+async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
+    #[derive(Clone, Copy, Debug)]
+    enum WorkspaceLoss {
+        Expiry,
+        Stop,
+        ControllerRestart,
+    }
+    for loss in [
+        WorkspaceLoss::Expiry,
+        WorkspaceLoss::Stop,
+        WorkspaceLoss::ControllerRestart,
+    ] {
+        let temp = tempfile::Builder::new().prefix("x").tempdir()?;
+        let image = std::env::var("FIRECRACKER_IMAGE")?;
+        let config = config(temp.path(), &image);
+        let mut backend = Some(FirecrackerSandboxBackend::new(config.clone()).await?);
+        let result: Result<()> = async {
+            let controller = backend.as_ref().unwrap();
+            let mut request = native_request(&config, "external-workspace", &image)?;
+            let snapshot =
+                local_checkpoint(controller, &request, "printf checkpoint > /workspace/proof")
+                    .await?;
+            let view = controller.filesystem_snapshot(snapshot.clone()).await?;
+            let workspace = view
+                .disks
+                .iter()
+                .find(|disk| disk.role == DiskRole::Workspace)
+                .and_then(|disk| disk.file.as_deref())
+                .context("missing captured workspace")?;
+            let disk = SnapshotOnlyDisk::new(workspace, temp.path(), None)?;
+            let registration = controller
+                .register_filesystem_disk_bindings(
+                    request.sandbox_id.clone(),
+                    Some(snapshot.clone()),
+                    vec![binding(DiskRole::Workspace, &disk)],
+                )
+                .await?;
+            let mut external = request.clone();
+            if matches!(loss, WorkspaceLoss::Expiry) {
+                external.lifecycle.idle_ttl = Some(Duration::ZERO);
+            }
+            let restored = controller
+                .acquire_from_snapshot(external, snapshot.clone())
+                .await?;
+            request.spec.image = restored.effective_image().context("effective image")?;
+            request.provider_state = restored.provider_state();
+            let record = restored_machine(controller, restored.as_ref()).await?;
+            match loss {
+                WorkspaceLoss::Expiry => controller.reap_expired_machines().await?,
+                WorkspaceLoss::Stop => restored.stop().await?,
+                WorkspaceLoss::ControllerRestart => {
+                    controller.shutdown_external_filesystems().await?
+                }
+            }
+            drop(registration);
+            drop(restored);
+            assert_eq!(disk.detaches.load(Ordering::SeqCst), 1);
+            if matches!(loss, WorkspaceLoss::ControllerRestart) {
+                drop(backend.take());
+                let controller =
+                    backend.insert(FirecrackerSandboxBackend::new(config.clone()).await?);
+                assert!(
+                    controller
+                        .shared
+                        .load_machine_record(&record.machine_id)
+                        .await?
+                        .is_some()
+                );
+                let mut blocker = request.clone();
+                blocker.sandbox_id = "occupies-restore-capacity".into();
+                blocker.provider_state = None;
+                blocker.spec.mounts.clear();
+                blocker.spec.durable_file_systems.clear();
+                blocker.spec.default_workdir = "/".into();
+                let blocker = controller.acquire(blocker).await?;
+                assert_error_contains(
+                    controller
+                        .acquire_from_snapshot(request.clone(), snapshot.clone())
+                        .await,
+                    "sandbox VM capacity exhausted",
+                )?;
+                assert!(
+                    controller
+                        .shared
+                        .load_machine_record(&record.machine_id)
+                        .await?
+                        .is_none()
+                );
+                blocker.stop().await?;
+            }
+            let controller = backend.as_ref().unwrap();
+            let marker = workspace_restore_marker(
+                &config.state_root,
+                &sandbox_lifecycle_key(&request.sandbox_id),
+            );
+            assert_error_contains(
+                controller.acquire(request.clone()).await,
+                "requires a filesystem checkpoint restore",
+            )?;
+
+            if matches!(loss, WorkspaceLoss::Expiry) {
+                let mut protected = request.clone();
+                protected.policy = SandboxNetworkPolicy::Limited {
+                    allowed_hosts: vec!["example.com".into()],
+                }
+                .into();
+                *controller.shared.egress_init_fault.lock().unwrap() = Some(EgressInitFault {
+                    stop_pid_override: None,
+                });
+                assert_error_contains(
+                    controller
+                        .acquire_from_snapshot(protected, snapshot.clone())
+                        .await,
+                    "invalid proxy source address",
+                )?;
+            }
+            assert!(marker.is_file());
+
+            let recovered = controller
+                .acquire_from_snapshot(request.clone(), snapshot)
+                .await?;
+            assert!(!marker.exists());
+            request.provider_state = recovered.provider_state();
+            let retry = controller.acquire(request).await?;
+            assert_eq!(retry.id(), recovered.id());
+            assert_eq!(shell(&retry, "cat /workspace/proof").await?, "checkpoint");
+            Ok(())
+        }
+        .await;
+        let cleanup = match backend {
+            Some(backend) => backend.terminate_all().await,
+            None => Ok(0),
+        };
+        result.with_context(|| format!("recovering external workspace after {loss:?}"))?;
+        cleanup?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1810,7 +1992,7 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         let jailed_workspace = jail.join(DiskRole::Workspace.file_name(false));
         let workspace_inode = fs::metadata(&jailed_workspace)?.ino();
         fs::remove_file(&disk)?;
-        assert_error_contains(backend.acquire(first.clone()).await, "restore the external-disk VM from a checkpoint")?;
+        assert_error_contains(backend.acquire(first.clone()).await, "restore the VM from a checkpoint")?;
         assert!(!disk.exists());
         assert_eq!(fs::metadata(&jailed_workspace)?.ino(), workspace_inode);
         fs::hard_link(&jailed_workspace, &disk)?;
@@ -1822,7 +2004,7 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         fs::rename(&resource, &saved_resource)?;
         copy_sparse_reflink(&seed, &resource)?;
         let replacement_inode = fs::metadata(&resource)?.ino();
-        assert_error_contains(backend.acquire(first.clone()).await, "restore the external-disk VM from a checkpoint")?;
+        assert_error_contains(backend.acquire(first.clone()).await, "restore the VM from a checkpoint")?;
         assert_eq!(fs::metadata(&jailed_resource)?.ino(), resource_inode);
         assert_eq!(fs::metadata(&resource)?.ino(), replacement_inode);
         fs::rename(&saved_resource, &resource)?;

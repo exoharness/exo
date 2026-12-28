@@ -697,7 +697,6 @@ impl FilesystemManifest {
             "filesystem snapshot disk set is incomplete"
         );
         let disk_captures = disk_captures
-            .filter(|captures| !captures.is_empty())
             .unwrap_or_else(|| vec![FirecrackerDiskCapture::CompleteFile; disk_sizes.len()]);
         ensure!(
             disk_captures.len() == disk_sizes.len(),
@@ -1478,25 +1477,26 @@ impl FirecrackerSandboxBackend {
             .lock_sandbox(&resolved.sandbox_id)
             .await;
         let marker = self.shared.workspace_restore_marker(&resolved.sandbox_id);
-        let workspace_marker = match tokio::fs::read_to_string(&marker).await {
+        let validate_workspace = |saved: &str| {
+            if template
+                || !resolved
+                    .spec
+                    .durable_file_systems
+                    .first()
+                    .is_some_and(|workspace| {
+                        workspace_id(&resolved.sandbox_id, &workspace.name) == saved
+                    })
+            {
+                return Err(crate::SandboxFailure::InvalidRequest {
+                    message: "filesystem checkpoint must restore the external workspace".into(),
+                });
+            }
+            Ok(())
+        };
+        let mut workspace_marker = match tokio::fs::read_to_string(&marker).await {
             Ok(saved) => {
-                if template
-                    || !resolved
-                        .spec
-                        .durable_file_systems
-                        .first()
-                        .is_some_and(|workspace| {
-                            workspace_id(&resolved.sandbox_id, &workspace.name) == saved
-                        })
-                {
-                    return Err(crate::SandboxFailure::InvalidRequest {
-                        message:
-                            "filesystem checkpoint must restore the expired external workspace"
-                                .into(),
-                    }
-                    .into());
-                }
-                Some(marker)
+                validate_workspace(&saved)?;
+                Some(marker.clone())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -1512,6 +1512,21 @@ impl FirecrackerSandboxBackend {
                 && observe_machine_process(&self.shared.pid_path(&record.machine_id))?
                     == Some(false)
             {
+                if record.is_external_disk(DiskRole::Workspace) {
+                    validate_workspace(
+                        record
+                            .workspace_id
+                            .as_deref()
+                            .context("external workspace allocation has no workspace ID")?,
+                    )?;
+                    self.shared
+                        .preserve_external_workspace(
+                            &record,
+                            &sandbox_lifecycle_key(&resolved.sandbox_id),
+                        )
+                        .await?;
+                    workspace_marker = Some(marker.clone());
+                }
                 self.shared
                     .cleanup_machine(&record.machine_id, true)
                     .await?;
@@ -1574,8 +1589,10 @@ impl FirecrackerSandboxBackend {
                     resolved,
                     spec_hash,
                     id,
-                    Some(reservation),
-                    preparation,
+                    ResolvedAcquisition::Restore {
+                        capacity: reservation,
+                        preparation,
+                    },
                     acquisition,
                 )
                 .await?;
@@ -1585,9 +1602,24 @@ impl FirecrackerSandboxBackend {
                     .await?;
             }
             if !disks.targets.is_empty() {
-                tokio::task::spawn_blocking(move || disks.commit())
-                    .await
-                    .map_err(anyhow::Error::from)??;
+                #[cfg(all(test, target_os = "linux"))]
+                let remove_disk = self
+                    .shared
+                    .remove_disk_before_restore_commit
+                    .swap(false, Ordering::Relaxed);
+                tokio::task::spawn_blocking(move || {
+                    #[cfg(all(test, target_os = "linux"))]
+                    if remove_disk {
+                        let (staged, _) =
+                            disks.targets.last().context("missing staged test disk")?;
+                        fs::remove_file(staged).context("removing staged disk for restore test")?;
+                    }
+                    disks
+                        .commit()
+                        .context("committing restored Firecracker disks")
+                })
+                .await
+                .map_err(anyhow::Error::from)??;
             }
             Ok(handle)
         }

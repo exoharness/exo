@@ -779,6 +779,14 @@ enum DiskPreparation {
     Restart,
 }
 
+enum ResolvedAcquisition {
+    Ordinary(Option<Arc<filesystem::AttachedDisks>>),
+    Restore {
+        capacity: MachineCapacityReservation,
+        preparation: DiskPreparation,
+    },
+}
+
 pub(super) struct AcquisitionGuard {
     shared: Arc<Shared>,
     claim: StdMutex<Option<Arc<AllocationClaim>>>,
@@ -1059,6 +1067,8 @@ struct Shared {
     stop_pid_override: StdMutex<Option<PathBuf>>,
     #[cfg(all(test, target_os = "linux"))]
     egress_init_fault: StdMutex<Option<EgressInitFault>>,
+    #[cfg(all(test, target_os = "linux"))]
+    remove_disk_before_restore_commit: AtomicBool,
 }
 
 impl Drop for Shared {
@@ -1146,7 +1156,12 @@ impl FirecrackerSandboxBackend {
                 machine_id(request.sandbox_id.as_str(), &spec_hash)
             });
         self.shared
-            .shutdown_machine_locked(&machine_id, &request.spec.default_workdir, mode)
+            .shutdown_machine_locked(
+                &machine_id,
+                &request.sandbox_id,
+                &request.spec.default_workdir,
+                mode,
+            )
             .await?;
         if matches!(mode, ShutdownMode::Terminate) {
             let marker = self.shared.workspace_restore_marker(&request.sandbox_id);
@@ -1437,6 +1452,8 @@ impl FirecrackerSandboxBackend {
                 stop_pid_override: StdMutex::default(),
                 #[cfg(all(test, target_os = "linux"))]
                 egress_init_fault: StdMutex::default(),
+                #[cfg(all(test, target_os = "linux"))]
+                remove_disk_before_restore_commit: AtomicBool::default(),
             }),
         })
     }
@@ -1528,20 +1545,10 @@ impl FirecrackerSandboxBackend {
             if self.shared.machine_teardown_pending(&machine_id) {
                 continue;
             }
-            if let Some(record) = self.shared.load_machine_record(&machine_id).await?
-                && record.is_external_disk(filesystem::DiskRole::Workspace)
-            {
-                let workspace = record
-                    .workspace_id
-                    .context("external workspace allocation has no workspace ID")?;
-                let marker = workspace_restore_marker(
-                    &self.shared.config.state_root,
-                    &machine_lifecycle_key(&machine_id),
-                );
-                tokio::task::spawn_blocking(move || {
-                    write_workspace_restore_requirement(&marker, &workspace)
-                })
-                .await??;
+            if let Some(record) = self.shared.load_machine_record(&machine_id).await? {
+                self.shared
+                    .preserve_external_workspace(&record, &machine_lifecycle_key(&machine_id))
+                    .await?;
             }
             self.shared
                 .warm_machines
@@ -1830,8 +1837,10 @@ impl FirecrackerSandboxBackend {
                 request,
                 spec_hash,
                 machine_id.clone(),
-                Some(capacity_reservation),
-                DiskPreparation::Fresh,
+                ResolvedAcquisition::Restore {
+                    capacity: capacity_reservation,
+                    preparation: DiskPreparation::Fresh,
+                },
                 acquisition,
             )
             .await
@@ -1886,13 +1895,31 @@ impl FirecrackerSandboxBackend {
         tokio::spawn(
             async move {
                 let _lifecycle_guard = lifecycle_guard;
+                let marker = backend.shared.workspace_restore_marker(&request.sandbox_id);
+                if tokio::fs::try_exists(marker).await? {
+                    return Err(crate::SandboxFailure::InvalidRequest {
+                        message: "external workspace requires a filesystem checkpoint restore"
+                            .into(),
+                    }
+                    .into());
+                }
+                if backend
+                    .shared
+                    .uncommitted_allocation(&machine_id)
+                    .is_some_and(|claim| !claim.can_adopt())
+                {
+                    return Err(anyhow!(
+                        "Firecracker filesystem restore has not committed its disks"
+                    )
+                    .into());
+                }
+                let disks = backend.shared.fresh_disk_bindings(&request.sandbox)?;
                 backend
                     .acquire_resolved_locked(
                         request,
                         spec_hash,
                         machine_id,
-                        None,
-                        DiskPreparation::Fresh,
+                        ResolvedAcquisition::Ordinary(disks),
                         &acquisition,
                     )
                     .await
@@ -1911,8 +1938,7 @@ impl FirecrackerSandboxBackend {
         request: FirecrackerRequest,
         spec_hash: String,
         target_machine_id: String,
-        capacity_reservation: Option<MachineCapacityReservation>,
-        preparation: DiskPreparation,
+        launch: ResolvedAcquisition,
         acquisition: &AcquisitionGuard,
     ) -> crate::SandboxResult<FirecrackerSandboxHandle> {
         let one_shot = request.lifecycle.idle_ttl.is_none();
@@ -1923,27 +1949,12 @@ impl FirecrackerSandboxBackend {
         if self.shared.machine_teardown_pending(&target_machine_id) {
             return Err(anyhow!("Firecracker machine teardown is pending").into());
         }
-        let mut fresh_disks = if capacity_reservation.is_none() {
-            let marker = self.shared.workspace_restore_marker(&request.sandbox_id);
-            if tokio::fs::try_exists(marker).await? {
-                return Err(crate::SandboxFailure::InvalidRequest {
-                    message: "expired external workspace requires a filesystem checkpoint restore"
-                        .into(),
-                }
-                .into());
-            }
-            if self
-                .shared
-                .uncommitted_allocation(&target_machine_id)
-                .is_some_and(|claim| !claim.can_adopt())
-            {
-                return Err(
-                    anyhow!("Firecracker filesystem restore has not committed its disks").into(),
-                );
-            }
-            self.shared.fresh_disk_bindings(&request.sandbox)?
-        } else {
-            None
+        let (mut fresh_disks, capacity_reservation, preparation) = match launch {
+            ResolvedAcquisition::Ordinary(disks) => (disks, None, DiskPreparation::Fresh),
+            ResolvedAcquisition::Restore {
+                capacity,
+                preparation,
+            } => (None, Some(capacity), preparation),
         };
         if let Some(record) = &existing {
             if let Some(disks) = fresh_disks.take()
@@ -2648,14 +2659,26 @@ impl ManagedSandboxHandle for FirecrackerSandboxHandle {
 
     #[tracing::instrument(name = "firecracker.stop", skip_all)]
     async fn stop(&self) -> Result<()> {
-        let _lifecycle_guard = self
+        let _sandbox_guard = self
             .shared
             .lifecycle_locks
-            .lock_machine(&self.machine.record.machine_id)
+            .lock_sandbox(&self.request.sandbox_id)
             .await;
+        // One-shot execution uses a separate machine lock for its cleanup.
+        let _one_shot_guard = if self.one_shot {
+            Some(
+                self.shared
+                    .lifecycle_locks
+                    .lock_machine(&self.machine.record.machine_id)
+                    .await,
+            )
+        } else {
+            None
+        };
         self.shared
             .shutdown_machine_locked(
                 &self.machine.record.machine_id,
+                &self.request.sandbox_id,
                 &self.request.spec.default_workdir,
                 ShutdownMode::Stop,
             )
@@ -2994,6 +3017,33 @@ impl Shared {
                         .await
                         .is_ok()
                 {
+                    let (persisted, refresh_firewall) = {
+                        let warm = self.warm_machines.lock().await;
+                        let entry = warm
+                            .get(&request.sandbox_id)
+                            .filter(|entry| entry.machine_id == machine_id);
+                        (
+                            entry.is_none(),
+                            record.network_enabled
+                                && entry.is_none_or(|entry| {
+                                    entry.egress_proxy != request.egress_proxy
+                                        || entry.networking != request.policy.networking
+                                }),
+                        )
+                    };
+                    if persisted
+                        && (record.workspace_id.is_some() || !record.resource_paths.is_empty())
+                    {
+                        let config = self.config.clone();
+                        let request = request.clone();
+                        let record = record.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let root = jail_root(&config, &record.machine_id);
+                            validate_local_disks(&config, &request, &record, &root, false)
+                        })
+                        .await
+                        .context("joining Firecracker persisted disk validation")??;
+                    }
                     if !record.network_enabled && request.egress_proxy.is_some() {
                         return Err(
                             anyhow!("the running Firecracker VM has no network device").into()
@@ -3005,18 +3055,7 @@ impl Shared {
                     self.initialize_resources(&machine.record, Some(resources.cpu_millis()))
                         .await?;
 
-                    if record.network_enabled
-                        && self
-                            .warm_machines
-                            .lock()
-                            .await
-                            .get(&request.sandbox_id)
-                            .is_none_or(|entry| {
-                                entry.machine_id != machine_id
-                                    || entry.egress_proxy != request.egress_proxy
-                                    || entry.networking != request.policy.networking
-                            })
-                    {
+                    if refresh_firewall {
                         let network = machine.record.network();
                         let config = self.config.clone();
                         let policy = request.policy.clone();
@@ -3442,10 +3481,12 @@ impl Shared {
     async fn shutdown_machine_locked(
         self: &Arc<Self>,
         machine_id: &str,
+        sandbox_id: &str,
         workdir: &str,
         mode: ShutdownMode,
     ) -> Result<()> {
-        if let Some(record) = self.load_machine_record(machine_id).await?
+        let record = self.load_machine_record(machine_id).await?;
+        if let Some(record) = &record
             && (record.workspace_id.is_some() || !record.resource_paths.is_empty())
             && process_running(&self.pid_path(machine_id))
         {
@@ -3453,18 +3494,15 @@ impl Shared {
             // sync the durable filesystem through the guest before terminating the
             // VMM so completed writes are not stranded in the guest page cache.
             // https://github.com/firecracker-microvm/firecracker/blob/main/docs/api_requests/actions.md#intel-and-amd-only-sendctrlaltdel
-            let mut paths = if matches!(mode, ShutdownMode::Stop) {
-                record.resource_paths.clone()
-            } else {
-                Vec::new()
-            };
-            if record.workspace_id.is_some() {
-                paths.push(workdir.to_owned());
-            }
-            let machine = machine_from_record(&self.config, record);
+            let paths = record
+                .resource_paths
+                .iter()
+                .map(String::as_str)
+                .chain(record.workspace_id.as_ref().map(|_| workdir));
+            let machine = machine_from_record(&self.config, record.clone());
             let guest = GuestClient::new(Arc::clone(self), machine.vsock_path);
             for path in paths {
-                if let Err(error) = guest.sync_filesystem(&path).await {
+                if let Err(error) = guest.sync_filesystem(path).await {
                     match mode {
                         ShutdownMode::Stop => {
                             return Err(error)
@@ -3477,11 +3515,17 @@ impl Shared {
                 }
             }
         }
+        if matches!(mode, ShutdownMode::Stop)
+            && let Some(record) = &record
+        {
+            self.preserve_external_workspace(record, &sandbox_lifecycle_key(sandbox_id))
+                .await?;
+        }
         self.warm_machines
             .lock()
             .await
             .retain(|_, entry| entry.machine_id != machine_id);
-        self.cleanup_machine(machine_id, true).await
+        self.teardown_machine(machine_id, record).await
     }
 
     #[tracing::instrument(name = "firecracker.stop_process", skip_all)]
@@ -3768,6 +3812,25 @@ impl Shared {
 
     fn workspace_restore_marker(&self, sandbox_id: &str) -> PathBuf {
         workspace_restore_marker(&self.config.state_root, &sandbox_lifecycle_key(sandbox_id))
+    }
+
+    async fn preserve_external_workspace(
+        &self,
+        record: &MachineRecord,
+        family: &str,
+    ) -> Result<()> {
+        if record.is_external_disk(filesystem::DiskRole::Workspace) {
+            let workspace = record
+                .workspace_id
+                .clone()
+                .context("external workspace allocation has no workspace ID")?;
+            let marker = workspace_restore_marker(&self.config.state_root, family);
+            tokio::task::spawn_blocking(move || {
+                write_workspace_restore_requirement(&marker, &workspace)
+            })
+            .await??;
+        }
+        Ok(())
     }
 
     fn jail_dir(&self, machine_id: &str) -> PathBuf {
@@ -5605,7 +5668,12 @@ fn validate_local_disks(
                         .context("missing workspace ID")?,
                 ),
                 DiskRole::Resource(index) => {
-                    resource_disk(config, request.scope, &request.spec.mounts[index].host_path)?
+                    let mount = request
+                        .spec
+                        .mounts
+                        .get(index)
+                        .context("missing resource mount")?;
+                    resource_disk(config, request.scope, &mount.host_path)?
                 }
             };
             let host = fs::symlink_metadata(&source)
@@ -5619,7 +5687,7 @@ fn validate_local_disks(
         };
         validate().with_context(|| {
             format!(
-                "invalid local disk {}; restore the external-disk VM from a checkpoint",
+                "invalid local disk {}; restore the VM from a checkpoint",
                 jailed.display()
             )
         })?;

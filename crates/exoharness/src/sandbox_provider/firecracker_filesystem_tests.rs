@@ -282,71 +282,6 @@ fn restored_disks_leave_previous_contents_until_commit() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn retry_cannot_adopt_a_workspace_after_restore_commit_fails() -> Result<()> {
-    use super::super::tests::{lifecycle_backend, spawn_readiness_guest, workspace_request};
-
-    let directory = tempfile::tempdir_in("/tmp")?;
-    let backend = lifecycle_backend(directory.path())?;
-    let shared = &backend.shared;
-    let request = workspace_request("failed-restore");
-    let hash = sandbox_spec_hash(&request.spec);
-    let id = machine_id(&request.sandbox_id, &hash);
-    let launch = shared.lifecycle_locks.lock_machine(&id).await;
-    let (record, claim) = shared
-        .new_machine_record(&request, &id, &hash, None, None, vec![])
-        .await?;
-    let durable = workspace_disk(&shared.config, record.workspace_id.as_ref().unwrap());
-    let staged = jail_root(&shared.config, &id).join(DiskRole::Workspace.file_name(false));
-    fs::create_dir_all(durable.parent().unwrap())?;
-    fs::create_dir_all(staged.parent().unwrap())?;
-    fs::write(&durable, b"previous")?;
-    fs::write(&staged, b"restored")?;
-    let disks = InstalledDisks {
-        targets: vec![
-            (staged.clone(), durable.clone()),
-            (
-                staged.with_extension("missing"),
-                durable.with_extension("other"),
-            ),
-        ],
-        _locks: vec![],
-    };
-
-    // The guest can answer pings before the restore publishes its durable links.
-    let machine = machine_from_record(&shared.config, record);
-    fs::create_dir_all(machine.vsock_path.parent().unwrap())?;
-    fs::write(shared.pid_path(&id), std::process::id().to_string())?;
-    *shared.stop_pid_override.lock().unwrap() = Some(directory.path().join("no-vmm"));
-    let guest = spawn_readiness_guest(tokio::net::UnixListener::bind(&machine.vsock_path)?, 1);
-
-    // Queue a same-ID acquire ahead of rollback, then fail the second link.
-    let mut retry = Box::pin(backend.acquire_resolved(request));
-    assert!(futures::poll!(&mut retry).is_pending());
-    let restore = backend.with_acquisition(async |guard| {
-        let _lock = launch;
-        guard.arm(&machine.record, claim, Some(StagedRestore::default()));
-        guard.finish_restore(disks.commit().map_err(Into::into))
-    });
-    let (restore, retry) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(restore, retry)
-    })
-    .await?;
-    assert!(restore.is_err());
-    assert_eq!(fs::read(&durable)?, b"previous");
-    if let Ok(handle) = retry {
-        tokio::time::timeout(Duration::from_secs(2), guest).await???;
-        assert_eq!(handle.is_running().await?, Some(true));
-        assert_eq!(
-            fs::metadata(&staged)?.ino(),
-            fs::metadata(&durable)?.ino(),
-            "retry adopted a VM whose writes cannot reach the durable workspace"
-        );
-    }
-    Ok(())
-}
-
 #[test]
 fn malformed_references_fail_before_accessing_host_paths() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -360,6 +295,29 @@ fn malformed_references_fail_before_accessing_host_paths() -> Result<()> {
     manifest.metadata.key = "a".repeat(64);
     manifest.disks.clear();
     assert!(FilesystemManifest::from_payload(&manifest.payload()?).is_err());
+    Ok(())
+}
+
+#[test]
+fn explicit_empty_capture_list_is_rejected() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let payload = fixture(&FirecrackerConfig {
+        state_root: temp.path().into(),
+        ..Default::default()
+    })?;
+    let mut wire: StoredFilesystemManifest = serde_json::from_slice(&payload.bytes)?;
+    wire.disk_captures = Some(vec![]);
+    let payload = SnapshotPayload {
+        bytes: serde_json::to_vec(&wire)?.into(),
+        ..payload
+    };
+    let error = FilesystemManifest::from_payload(&payload)
+        .err()
+        .context("empty capture list was accepted")?;
+    assert_eq!(
+        error.to_string(),
+        "filesystem snapshot disk types do not match the manifest"
+    );
     Ok(())
 }
 
