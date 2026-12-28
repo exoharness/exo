@@ -1471,7 +1471,7 @@ async fn reapers_skip_busy_families_and_revisit_them_after_release() -> Result<(
 }
 
 #[cfg(target_os = "linux")]
-fn lifecycle_backend(root: &Path) -> Result<FirecrackerSandboxBackend> {
+pub(super) fn lifecycle_backend(root: &Path) -> Result<FirecrackerSandboxBackend> {
     for name in ["manifests", "leases", "slots"] {
         fs::create_dir(root.join(name))?;
     }
@@ -1487,6 +1487,64 @@ fn lifecycle_backend(root: &Path) -> Result<FirecrackerSandboxBackend> {
         shared,
         egress: Arc::new(EgressRuntime::new(None, Arc::new(PublicUpstreamResolver))),
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn workspace_request(id: &str) -> FirecrackerRequest {
+    let mut request = test_request(id, 512);
+    request.lifecycle.idle_ttl = Some(Duration::from_secs(600));
+    request
+        .spec
+        .durable_file_systems
+        .push(crate::DurableFileSystem {
+            name: "workspace".into(),
+            mount_path: "/workspace".into(),
+            mode: FileSystemMountMode::ReadWrite,
+            size_bytes: None,
+        });
+    FirecrackerRequest::from(request)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn expired_external_workspace_still_requires_restore() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let backend = lifecycle_backend(directory.path())?;
+    let shared = &backend.shared;
+    let mut request = workspace_request("expired-workspace");
+    request.lifecycle.idle_ttl = Some(Duration::ZERO);
+    let hash = sandbox_spec_hash(&request.spec);
+    let id = machine_id(&request.sandbox_id, &hash);
+    let role = FirecrackerFilesystemDiskRole::Workspace;
+    let (record, _) = shared
+        .new_machine_record(&request, &id, &hash, None, None, vec![role])
+        .await?;
+    shared.touch_machine_lease(&id).await?;
+    request.sandbox.provider_state = Some(serde_json::to_value(FirecrackerProviderState {
+        machine_id: id.clone(),
+        spec_hash: hash,
+        guest_ip: None,
+    })?);
+
+    backend.reap_expired_machines().await?;
+    assert!(!resource_slot_path(directory.path(), record.slot).try_exists()?);
+
+    // Check before rollback removes the allocation. The fixture has no boot image,
+    // so even a fresh local launch would eventually return an error.
+    let result = backend
+        .with_acquisition(async |guard| {
+            let acquired = backend
+                .acquire_resolved_guarded(request, Arc::clone(&guard))
+                .await;
+            assert!(
+                !guard.is_armed(),
+                "allocated a fresh workspace without restoring the external disk"
+            );
+            acquired
+        })
+        .await;
+    assert!(result.is_err());
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -2385,7 +2443,7 @@ fn resource_backing_disks_are_private_to_the_thread() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_readiness_guest(
+pub(super) fn spawn_readiness_guest(
     guest: UnixListener,
     requests: usize,
 ) -> tokio::task::JoinHandle<Result<()>> {
