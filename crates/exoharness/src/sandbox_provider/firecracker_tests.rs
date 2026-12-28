@@ -1469,6 +1469,56 @@ async fn reapers_skip_busy_families_and_revisit_them_after_release() -> Result<(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn lifecycle_backend(root: &Path) -> Result<FirecrackerSandboxBackend> {
+    for name in ["manifests", "leases", "slots"] {
+        fs::create_dir(root.join(name))?;
+    }
+    let shared = test_shared(
+        FirecrackerConfig {
+            state_root: root.into(),
+            ..Default::default()
+        },
+        HashMap::new(),
+    )?;
+    Ok(FirecrackerSandboxBackend {
+        external_proxy: None,
+        shared,
+        egress: Arc::new(EgressRuntime::new(None, Arc::new(PublicUpstreamResolver))),
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn expired_external_allocation_releases_slot_and_backing_file() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let backend = lifecycle_backend(root)?;
+    let mut request = FirecrackerRequest::from(test_request("expired-external", 512));
+    request.lifecycle.idle_ttl = Some(Duration::ZERO);
+    let hash = sandbox_spec_hash(&request.spec);
+    let id = machine_id(&request.sandbox_id, &hash);
+    let role = FirecrackerFilesystemDiskRole::Overlay;
+    let (record, _) = backend
+        .shared
+        .new_machine_record(&request, &id, &hash, None, None, vec![role])
+        .await?;
+    let jail = jail_root(&backend.shared.config, &id);
+    fs::create_dir_all(&jail)?;
+    let backing = root.join("backing.ext4");
+    fs::write(&backing, b"overlay")?;
+    fs::hard_link(&backing, jail.join(role.file_name(false)))?;
+    backend.shared.touch_machine_lease(&id).await?;
+    assert!(machine_lease_expired(root, &id, SystemTime::now())?);
+
+    backend.reap_expired_machines().await?;
+
+    let slot_claimed = resource_slot_path(root, record.slot).try_exists()?;
+    let backing_links = fs::metadata(backing)?.nlink();
+    assert_eq!((slot_claimed, backing_links), (false, 1));
+    Ok(())
+}
+
 #[tokio::test]
 async fn guest_clock_sync_uses_host_time_and_propagates_errors() -> Result<()> {
     for succeeds in [true, false] {
@@ -2334,36 +2384,12 @@ fn resource_backing_disks_are_private_to_the_thread() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
-    let directory = tempfile::tempdir_in("/tmp")?;
-    for name in ["manifests", "leases", "slots"] {
-        fs::create_dir(directory.path().join(name))?;
-    }
-    let mut shared = test_shared(
-        FirecrackerConfig {
-            state_root: directory.path().into(),
-            ..Default::default()
-        },
-        HashMap::new(),
-    )?;
-    Arc::get_mut(&mut shared)
-        .unwrap()
-        .host_fingerprint
-        .growth_capacity = Some(test_growth_capacity(1, 1024));
-    let mut request = FirecrackerRequest::from(test_request("initial-balloon", 512));
-    request.lifecycle.idle_ttl = Some(Duration::from_secs(600));
-    let spec_hash = sandbox_spec_hash(&request.spec);
-    let id = machine_id(&request.sandbox_id, &spec_hash);
-    let (record, _) = shared
-        .new_machine_record(&request, &id, &spec_hash, None, None, Vec::new())
-        .await?;
-    let machine = machine_from_record(&shared.config, record);
-    fs::create_dir_all(machine.vsock_path.parent().unwrap())?;
-    fs::write(shared.pid_path(&id), std::process::id().to_string())?;
-    let guest = UnixListener::bind(&machine.vsock_path)?;
-    let guest_peer = tokio::spawn(async move {
-        for _ in 0..4 {
+fn spawn_readiness_guest(
+    guest: UnixListener,
+    requests: usize,
+) -> tokio::task::JoinHandle<Result<()>> {
+    tokio::spawn(async move {
+        for _ in 0..requests {
             let (stream, _) = guest.accept().await?;
             let mut reader = AsyncBufReader::new(stream);
             let mut handshake = String::new();
@@ -2393,7 +2419,69 @@ async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
             stream.write_all(&payload).await?;
         }
         Ok::<_, anyhow::Error>(())
-    });
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_acquisition_preserves_a_successful_retry() -> Result<()> {
+    let directory = tempfile::tempdir_in("/tmp")?;
+    let backend = lifecycle_backend(directory.path())?;
+    let shared = &backend.shared;
+    let mut request = FirecrackerRequest::from(test_request("cancelled-launch", 512));
+    request.lifecycle.idle_ttl = Some(Duration::from_secs(600));
+    let hash = sandbox_spec_hash(&request.spec);
+    let id = machine_id(&request.sandbox_id, &hash);
+    let launch = shared.lifecycle_locks.lock_machine(&id).await;
+    let (record, claim) = shared
+        .new_machine_record(&request, &id, &hash, None, None, Vec::new())
+        .await?;
+    let machine = machine_from_record(&shared.config, record);
+    fs::create_dir_all(machine.vsock_path.parent().unwrap())?;
+    fs::write(shared.pid_path(&id), std::process::id().to_string())?;
+    *shared.stop_pid_override.lock().unwrap() = Some(directory.path().join("no-vmm"));
+    let guest = spawn_readiness_guest(UnixListener::bind(&machine.vsock_path)?, 1);
+
+    // Queue the retry behind the launch lock before cancellation schedules rollback.
+    let mut first = Box::pin(backend.with_acquisition(async |guard| {
+        guard.arm(&machine.record, claim);
+        std::future::pending::<SandboxResult<()>>().await
+    }));
+    assert!(futures::poll!(&mut first).is_pending());
+    let mut retry = Box::pin(backend.acquire_resolved(request));
+    assert!(futures::poll!(&mut retry).is_pending());
+    drop(first);
+    drop(launch);
+
+    let handle = tokio::time::timeout(Duration::from_secs(2), retry).await??;
+    tokio::time::timeout(Duration::from_secs(2), guest).await???;
+    let _after_rollback = shared.lifecycle_locks.lock_machine(&id).await;
+    assert_eq!(handle.is_running().await?, Some(true));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
+    let directory = tempfile::tempdir_in("/tmp")?;
+    let mut backend = lifecycle_backend(directory.path())?;
+    let shared = &mut backend.shared;
+    Arc::get_mut(shared)
+        .unwrap()
+        .host_fingerprint
+        .growth_capacity = Some(test_growth_capacity(1, 1024));
+    let mut request = FirecrackerRequest::from(test_request("initial-balloon", 512));
+    request.lifecycle.idle_ttl = Some(Duration::from_secs(600));
+    let spec_hash = sandbox_spec_hash(&request.spec);
+    let id = machine_id(&request.sandbox_id, &spec_hash);
+    let (record, _) = shared
+        .new_machine_record(&request, &id, &spec_hash, None, None, Vec::new())
+        .await?;
+    let machine = machine_from_record(&shared.config, record);
+    fs::create_dir_all(machine.vsock_path.parent().unwrap())?;
+    fs::write(shared.pid_path(&id), std::process::id().to_string())?;
+    let guest = UnixListener::bind(&machine.vsock_path)?;
+    let guest_peer = spawn_readiness_guest(guest, 4);
     let api = StdUnixListener::bind(jail_root(&shared.config, &id).join("run/firecracker.socket"))?;
     let (waiting, inflation_waiting) = tokio::sync::oneshot::channel();
     let (release, inflated) = tokio::sync::oneshot::channel();
@@ -2428,11 +2516,6 @@ async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     });
-    let backend = FirecrackerSandboxBackend {
-        external_proxy: None,
-        shared,
-        egress: Arc::new(EgressRuntime::new(None, Arc::new(PublicUpstreamResolver))),
-    };
     let acquiring = {
         let backend = backend.clone();
         let request = request.clone();
