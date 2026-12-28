@@ -1971,6 +1971,9 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         let first_binding = backend.register_filesystem_disk_bindings(
             first.sandbox_id.clone(), None, vec![binding(DiskRole::Resource(0), &repo_a)],
         ).await?;
+        let mut one_shot = first.clone();
+        one_shot.lifecycle.idle_ttl = None;
+        assert_error_contains(backend.acquire(one_shot).await, "fresh external filesystem disks require a warm sandbox")?;
         let second_binding = backend.register_filesystem_disk_bindings(
             second.sandbox_id.clone(), None, vec![binding(DiskRole::Resource(0), &repo_b)],
         ).await?;

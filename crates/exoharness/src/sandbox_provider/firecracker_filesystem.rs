@@ -390,6 +390,10 @@ impl Shared {
             .cloned();
         if let Some(disks) = &attached {
             ensure!(
+                request.lifecycle.idle_ttl.is_some(),
+                "fresh external filesystem disks require a warm sandbox"
+            );
+            ensure!(
                 disks.disks.iter().all(|disk| disk_roles(
                     !request.spec.durable_file_systems.is_empty(),
                     request.spec.mounts.len(),
