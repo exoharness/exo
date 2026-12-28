@@ -3815,6 +3815,23 @@ impl Shared {
     }
 
     async fn preserve_external_workspace(
+        self: &Arc<Self>,
+        record: &MachineRecord,
+        family: &str,
+    ) -> Result<()> {
+        if record.is_external_disk(filesystem::DiskRole::Workspace) {
+            let shared = Arc::clone(self);
+            let record = record.clone();
+            let family = family.to_owned();
+            tokio::task::spawn_blocking(move || {
+                shared.preserve_external_workspace_blocking(&record, &family)
+            })
+            .await??;
+        }
+        Ok(())
+    }
+
+    fn preserve_external_workspace_blocking(
         &self,
         record: &MachineRecord,
         family: &str,
@@ -3822,13 +3839,11 @@ impl Shared {
         if record.is_external_disk(filesystem::DiskRole::Workspace) {
             let workspace = record
                 .workspace_id
-                .clone()
+                .as_deref()
                 .context("external workspace allocation has no workspace ID")?;
             let marker = workspace_restore_marker(&self.config.state_root, family);
-            tokio::task::spawn_blocking(move || {
-                write_workspace_restore_requirement(&marker, &workspace)
-            })
-            .await??;
+            write_workspace_restore_requirement(&marker, workspace)
+                .context("saving external workspace recovery requirement")?;
         }
         Ok(())
     }

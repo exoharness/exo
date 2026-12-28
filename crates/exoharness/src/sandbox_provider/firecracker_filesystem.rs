@@ -965,6 +965,8 @@ async fn capture_disks(
     .await;
     let local_workspace =
         source.workspace_id.is_some() && !source.is_external_disk(DiskRole::Workspace);
+    let suspended_source = suspend.then(|| source.clone());
+    let shared = Arc::clone(shared);
     tokio::task::spawn_blocking(move || {
         let captured = (|| {
             manifest.disks = captured_disks?;
@@ -974,8 +976,12 @@ async fn capture_disks(
                 )?));
             }
             let payload = manifest.payload()?;
-            if suspend {
+            if let Some(source) = &suspended_source {
                 publish_capture(&config, temporary.path(), &manifest, &payload.bytes)?;
+                shared.preserve_external_workspace_blocking(
+                    source,
+                    &sandbox_lifecycle_key(&manifest.metadata.sandbox_id),
+                )?;
             }
             Ok(payload)
         })();

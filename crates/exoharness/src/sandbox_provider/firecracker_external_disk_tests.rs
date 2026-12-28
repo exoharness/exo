@@ -1399,7 +1399,19 @@ async fn native_mixed_filesystem_restores_without_source_worker() -> Result<()> 
         assert!(source.filesystem_snapshot(previous).await.is_ok());
         assert!(previous_refs.iter().all(|reference| store.join("captures").join(&reference.id).is_file()));
 
+        let marker = source.shared.workspace_restore_marker(&request.sandbox_id);
+        fs::create_dir(&marker)?;
+        let failed = source.suspend(request.clone(), SnapshotKind::Filesystem).await;
+        fs::remove_dir(&marker)?;
+        assert_error_contains(failed, "saving external workspace recovery requirement")?;
+        assert_eq!(shell(&running, proof).await?, "overlayworkspacerepolocal");
+        assert!(!store.join("captures").join(last_attempt(&workspace)?).exists());
+
         let snapshot = source.suspend(request.clone(), SnapshotKind::Filesystem).await?;
+        assert_error_contains(
+            source.acquire(request.clone()).await,
+            "requires a filesystem checkpoint restore",
+        )?;
         let capture = source.filesystem_snapshot(snapshot.clone()).await?;
         let base = transfer.join("base.ext4");
         copy_sparse_reflink(&capture.base_image, &base)?;
