@@ -578,6 +578,13 @@ async fn handle_request(
                 format,
                 bytes: payload.into(),
             };
+            let connect = async |handle: Arc<dyn ManagedSandboxHandle>| {
+                backends
+                    .track_egress(&backend, handle.as_ref(), endpoints)
+                    .await?;
+                let source = backend.egress_source(handle.as_ref()).await?;
+                Ok::<_, crate::SandboxError>((handle, source))
+            };
             let (handle, source_ipv4) =
                 if super::firecracker::is_filesystem_snapshot(&payload.format) {
                     backend
@@ -585,20 +592,16 @@ async fn handle_request(
                             let handle = backend
                                 .acquire_filesystem_request(request, payload, None, acquisition)
                                 .await?;
-                            backends.track_egress(&backend, &handle, endpoints).await?;
-                            let source = backend.egress_source(&handle).await?;
-                            Ok((Arc::new(handle) as Arc<dyn ManagedSandboxHandle>, source))
+                            connect(Arc::new(handle)).await
                         })
                         .await?
                 } else {
-                    let handle = backend
-                        .acquire_from_snapshot(request.sandbox, payload)
-                        .await?;
-                    backends
-                        .track_egress(&backend, handle.as_ref(), endpoints)
-                        .await?;
-                    let source = backend.egress_source(handle.as_ref()).await?;
-                    (handle, source)
+                    connect(
+                        backend
+                            .acquire_from_snapshot(request.sandbox, payload)
+                            .await?,
+                    )
+                    .await?
                 };
             Ok(FirecrackerBridgeResponse::Handle {
                 id: handle.id().to_string(),

@@ -732,10 +732,11 @@ impl FilesystemManifest {
     }
 
     fn payload(&self) -> Result<SnapshotPayload> {
+        let format = self.format();
         let bytes = serde_json::to_vec(&FilesystemManifestV1 {
             metadata: self.metadata.clone(),
             disk_sizes: self.disks.iter().map(|disk| disk.capacity).collect(),
-            disk_captures: (!self.complete()).then(|| {
+            disk_captures: (format == SnapshotFormat::FirecrackerLazyFilesystemRef).then(|| {
                 self.disks
                     .iter()
                     .map(|disk| &disk.capture)
@@ -747,7 +748,7 @@ impl FilesystemManifest {
             "capture manifest exceeds its limit"
         );
         Ok(SnapshotPayload {
-            format: self.format(),
+            format,
             bytes: Bytes::from(bytes),
         })
     }
@@ -1082,16 +1083,6 @@ impl FirecrackerSandboxBackend {
             .as_ref()
             .map(FilesystemManifest::from_payload)
             .transpose()?;
-        self.register_disk_bindings(sandbox_id, manifest, bindings)
-            .await
-    }
-
-    async fn register_disk_bindings(
-        &self,
-        sandbox_id: SandboxId,
-        manifest: Option<FilesystemManifest>,
-        bindings: Vec<FirecrackerFilesystemDiskBinding>,
-    ) -> Result<FirecrackerFilesystemDisks> {
         if let Some(manifest) = &manifest {
             ensure!(
                 manifest.metadata.sandbox_id == sandbox_id && !manifest.metadata.template,
@@ -1136,8 +1127,7 @@ impl FirecrackerSandboxBackend {
         })
         .await??;
         let _creation_guard = if snapshot_key.is_none() {
-            let guard = self.shared.lifecycle_locks.lock_sandbox(&sandbox_id).await;
-            Some(guard)
+            Some(self.shared.lifecycle_locks.lock_sandbox(&sandbox_id).await)
         } else {
             None
         };
@@ -1213,10 +1203,7 @@ impl FirecrackerSandboxBackend {
         let guard = self.shared.lifecycle_locks.lock_sandbox(sandbox_id).await;
         let workspace = workspace_id(sandbox_id, name);
         let path = workspace_disk(&self.shared.config, &workspace);
-        let marker = workspace_restore_marker(
-            &self.shared.config.state_root,
-            &sandbox_lifecycle_key(sandbox_id),
-        );
+        let marker = self.shared.workspace_restore_marker(sandbox_id);
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             remove_workspace_disk(&path, None)?;
@@ -1242,21 +1229,13 @@ impl FirecrackerSandboxBackend {
         if manifest.disks.len() != disks.len() {
             return Err(anyhow!("filesystem import disk set is incomplete").into());
         }
-        let disks = manifest
-            .disks
-            .iter()
-            .zip(disks)
-            .map(|(saved, path)| {
-                (
-                    saved.role,
-                    FirecrackerFilesystemImportDisk::CapturedFile(path),
-                )
-            })
-            .collect();
         self.import_filesystem_manifest(
             manifest,
             base_image,
-            disks,
+            disks
+                .into_iter()
+                .map(FirecrackerFilesystemImportDisk::CapturedFile)
+                .collect(),
             FirecrackerFilesystemBaseVerification::Verify,
         )
         .await
@@ -1273,17 +1252,6 @@ impl FirecrackerSandboxBackend {
         verification: FirecrackerFilesystemBaseVerification,
     ) -> crate::SandboxResult<SnapshotPayload> {
         let manifest = FilesystemManifest::from_payload(&payload)?;
-        self.import_filesystem_manifest(manifest, base_image, disks, verification)
-            .await
-    }
-
-    async fn import_filesystem_manifest(
-        &self,
-        mut manifest: FilesystemManifest,
-        base_image: PathBuf,
-        disks: Vec<(DiskRole, FirecrackerFilesystemImportDisk)>,
-        verification: FirecrackerFilesystemBaseVerification,
-    ) -> crate::SandboxResult<SnapshotPayload> {
         let mut by_role = BTreeMap::new();
         for (role, disk) in disks {
             if by_role.insert(role, disk).is_some() {
@@ -1302,6 +1270,17 @@ impl FirecrackerSandboxBackend {
         if let Some(role) = by_role.keys().next() {
             return Err(anyhow!("unknown filesystem import role: {role:?}").into());
         }
+        self.import_filesystem_manifest(manifest, base_image, ordered, verification)
+            .await
+    }
+
+    async fn import_filesystem_manifest(
+        &self,
+        mut manifest: FilesystemManifest,
+        base_image: PathBuf,
+        disks: Vec<FirecrackerFilesystemImportDisk>,
+        verification: FirecrackerFilesystemBaseVerification,
+    ) -> crate::SandboxResult<SnapshotPayload> {
         let config = self.shared.config.clone();
         tokio::task::spawn_blocking(move || {
             manifest.metadata.key = new_capture_key();
@@ -1314,7 +1293,7 @@ impl FirecrackerSandboxBackend {
                 &temporary.path().join("base.ext4"),
                 verification,
             )?;
-            for (disk, saved) in ordered.into_iter().zip(&mut manifest.disks) {
+            for (disk, saved) in disks.into_iter().zip(&mut manifest.disks) {
                 let name = saved.role.file_name(false);
                 let capture = &mut saved.capture;
                 let file = match disk {
@@ -1498,10 +1477,7 @@ impl FirecrackerSandboxBackend {
             .lifecycle_locks
             .lock_sandbox(&resolved.sandbox_id)
             .await;
-        let marker = workspace_restore_marker(
-            &self.shared.config.state_root,
-            &sandbox_lifecycle_key(&resolved.sandbox_id),
-        );
+        let marker = self.shared.workspace_restore_marker(&resolved.sandbox_id);
         let workspace_marker = match tokio::fs::read_to_string(&marker).await {
             Ok(saved) => {
                 if template
@@ -1729,8 +1705,8 @@ pub(super) async fn snapshot_filesystem(
         if suspend {
             // The capture is published and the source is paused. Cleanup can
             // be retried independently if exit cannot be confirmed.
-            let machine_id = source.machine_id;
-            if let Err(error) = shared.teardown_machine(&machine_id).await {
+            let machine_id = source.machine_id.clone();
+            if let Err(error) = shared.teardown_machine(&machine_id, Some(source)).await {
                 tracing::warn!(%machine_id, %error, "cleanup after filesystem suspension failed");
             }
         }

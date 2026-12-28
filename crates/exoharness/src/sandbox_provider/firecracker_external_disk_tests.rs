@@ -228,13 +228,8 @@ impl FirecrackerFilesystemDisk for LoopDisk {
 
 impl Drop for LoopDisk {
     fn drop(&mut self) {
-        match Command::new("losetup")
-            .arg("--detach")
-            .arg(&self.device)
-            .status()
-        {
-            Ok(status) if status.success() => {}
-            result => eprintln!("loop device cleanup: {result:?}"),
+        if let Err(error) = run_checked("losetup", &["--detach", &self.device.to_string_lossy()]) {
+            eprintln!("loop device cleanup: {error:#}");
         }
         if let Err(error) = fs::remove_file(&self.backing) {
             eprintln!("backing cleanup: {error}");
@@ -244,6 +239,60 @@ impl Drop for LoopDisk {
 
 fn config(root: &Path, image: &str) -> FirecrackerConfig {
     native_config(root.join("s"), image)
+}
+
+async fn with_native_backend(
+    prefix: &str,
+    test: impl AsyncFnOnce(&FirecrackerSandboxBackend, &FirecrackerConfig, &Path, &str) -> Result<()>,
+) -> Result<()> {
+    let temp = tempfile::Builder::new().prefix(prefix).tempdir()?;
+    let image = std::env::var("FIRECRACKER_IMAGE")?;
+    let config = config(temp.path(), &image);
+    let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
+    let result = test(&backend, &config, temp.path(), &image).await;
+    let cleanup = backend.terminate_all().await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[track_caller]
+fn assert_detach_count(disks: &[Arc<SnapshotOnlyDisk>], expected: usize) {
+    for disk in disks {
+        assert_eq!(
+            disk.detaches.load(Ordering::SeqCst),
+            expected,
+            "{}",
+            disk.alias.display()
+        );
+    }
+}
+
+#[track_caller]
+fn assert_error_contains<T, E: std::fmt::Display>(
+    result: Result<T, E>,
+    expected: &str,
+) -> Result<()> {
+    let error = result
+        .err()
+        .with_context(|| format!("expected {expected:?}, but the operation succeeded"))?;
+    assert!(
+        error.to_string().contains(expected),
+        "expected {expected:?}: {error:#}"
+    );
+    Ok(())
+}
+
+async fn local_checkpoint(
+    backend: &FirecrackerSandboxBackend,
+    request: &SandboxRequest,
+    script: &str,
+) -> Result<SnapshotPayload> {
+    let source = backend.acquire(request.clone()).await?;
+    shell(&source, script).await?;
+    Ok(backend
+        .suspend(request.clone(), SnapshotKind::Filesystem)
+        .await?)
 }
 
 fn binding(role: DiskRole, device: &Arc<SnapshotOnlyDisk>) -> FirecrackerFilesystemDiskBinding {
@@ -346,22 +395,15 @@ async fn restored_machine(
 #[tokio::test]
 #[ignore = "requires Linux root, KVM and XFS TMPDIR"]
 async fn native_filesystem_import_restores_reversed_resources() -> Result<()> {
-    let temp = tempfile::Builder::new().prefix("i").tempdir()?;
-    let image = std::env::var("FIRECRACKER_IMAGE")?;
-    let config = config(temp.path(), &image);
-    let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
-    let result = async {
-        let mut request = native_request(&config, "reverse-import", &image)?;
+    with_native_backend("i", async |backend, config, _root, image| {
+        let mut request = native_request(config, "reverse-import", image)?;
         add_local_resource(&mut request)?;
-        let source = backend.acquire(request.clone()).await?;
-        shell(
-            &source,
+        let snapshot = local_checkpoint(
+            backend,
+            &request,
             "printf first > /repo/proof; printf second > /local/proof",
         )
         .await?;
-        let snapshot = backend
-            .suspend(request.clone(), SnapshotKind::Filesystem)
-            .await?;
         let view = backend.filesystem_snapshot(snapshot.clone()).await?;
         let imports = || {
             view.disks
@@ -386,49 +428,24 @@ async fn native_filesystem_import_restores_reversed_resources() -> Result<()> {
         };
         let mut duplicate = imports()?;
         duplicate[0].0 = duplicate[1].0;
-        assert!(
-            import(duplicate)
-                .await
-                .err()
-                .context("duplicate import role accepted")?
-                .to_string()
-                .contains("duplicate filesystem import role")
-        );
+        assert_error_contains(import(duplicate).await, "duplicate filesystem import role")?;
         let mut missing = imports()?;
         missing.pop().context("missing test disk")?;
-        assert!(
-            import(missing)
-                .await
-                .err()
-                .context("incomplete import accepted")?
-                .to_string()
-                .contains("missing filesystem import role")
-        );
+        assert_error_contains(import(missing).await, "missing filesystem import role")?;
         let mut unknown = imports()?;
         unknown.push((
             DiskRole::Resource(request.spec.mounts.len()),
             FirecrackerFilesystemImportDisk::ProviderReference,
         ));
-        assert!(
-            import(unknown)
-                .await
-                .err()
-                .context("unknown import role accepted")?
-                .to_string()
-                .contains("unknown filesystem import role")
-        );
+        assert_error_contains(import(unknown).await, "unknown filesystem import role")?;
 
         let imported = import(imports()?).await?;
         let restored = backend.acquire_from_snapshot(request, imported).await?;
         assert_eq!(shell(&restored, "cat /repo/proof").await?, "first");
         assert_eq!(shell(&restored, "cat /local/proof").await?, "second");
-        Ok::<_, anyhow::Error>(())
-    }
-    .await;
-    let cleanup = backend.terminate_all().await;
-    result?;
-    cleanup?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 struct ProviderDiskFixture {
@@ -531,16 +548,16 @@ async fn native_provider_device_claims_are_exclusive() -> Result<()> {
         });
         let mut duplicate = fixture_owners(old);
         duplicate[1] = Arc::clone(&alias);
-        let error = register_fixture_disks(
-            source,
-            request.sandbox_id.clone(),
-            ordinary.clone(),
-            duplicate,
-        )
-        .await
-        .err()
-        .context("aliased device accepted twice in one set")?;
-        assert!(error.to_string().contains("duplicate devices"));
+        assert_error_contains(
+            register_fixture_disks(
+                source,
+                request.sandbox_id.clone(),
+                ordinary.clone(),
+                duplicate,
+            )
+            .await,
+            "duplicate devices",
+        )?;
         let registration = register_fixture_disks(
             source,
             request.sandbox_id.clone(),
@@ -552,39 +569,33 @@ async fn native_provider_device_claims_are_exclusive() -> Result<()> {
         alternate_disks[0] = alias;
         let mut alternate = FilesystemManifest::from_payload(&ordinary)?;
         alternate.metadata.sandbox_id = "alias".into();
-        let error = register_fixture_disks(
-            source,
-            alternate.metadata.sandbox_id.clone(),
-            alternate.payload()?,
-            alternate_disks.clone(),
-        )
-        .await
-        .err()
-        .context("aliased device accepted across pending registrations")?;
-        assert!(error.to_string().contains("already attached or registered"));
+        assert_error_contains(
+            register_fixture_disks(
+                source,
+                alternate.metadata.sandbox_id.clone(),
+                alternate.payload()?,
+                alternate_disks.clone(),
+            )
+            .await,
+            "already attached or registered",
+        )?;
         let running = source
             .acquire_from_snapshot(request.clone(), ordinary.clone())
             .await?;
         drop(registration);
-        let error = register_fixture_disks(
-            source,
-            request.sandbox_id.clone(),
-            ordinary,
-            alternate_disks,
-        )
-        .await
-        .err()
-        .context("aliased device accepted while still active")?;
-        assert!(error.to_string().contains("already attached or registered"));
-        assert!(
-            old.iter()
-                .all(|disk| disk.detaches.load(Ordering::SeqCst) == 0)
-        );
+        assert_error_contains(
+            register_fixture_disks(
+                source,
+                request.sandbox_id.clone(),
+                ordinary,
+                alternate_disks,
+            )
+            .await,
+            "already attached or registered",
+        )?;
+        assert_detach_count(old, 0);
         running.stop().await?;
-        assert!(
-            old.iter()
-                .all(|disk| disk.detaches.load(Ordering::SeqCst) == 1)
-        );
+        assert_detach_count(old, 1);
         Ok(())
     }
     .await;
@@ -699,10 +710,7 @@ async fn native_provider_capture_and_teardown_retry() -> Result<()> {
             Some(true)
         );
         assert!(source.shared.machine_teardown_pending(&record.machine_id));
-        assert!(
-            old.iter()
-                .all(|disk| disk.detaches.load(Ordering::SeqCst) == 0)
-        );
+        assert_detach_count(old, 0);
         {
             let _guard = source
                 .shared
@@ -721,10 +729,7 @@ async fn native_provider_capture_and_teardown_retry() -> Result<()> {
             observe_machine_process(&source.shared.pid_path(&record.machine_id))?,
             Some(false)
         );
-        assert!(
-            old.iter()
-                .all(|disk| disk.detaches.load(Ordering::SeqCst) == 0)
-        );
+        assert_detach_count(old, 0);
         let storage = source.filesystem_snapshot(suspended.clone()).await?;
         let references = provider_references(&storage)?;
         assert!(
@@ -751,10 +756,7 @@ async fn native_provider_capture_and_teardown_retry() -> Result<()> {
             assert!(error.to_string().contains("removing Firecracker lease"));
             assert!(!source.shared.manifest_path(&record.machine_id).exists());
             assert_eq!(fs::read_to_string(&slot)?.trim(), record.machine_id);
-            assert!(
-                old.iter()
-                    .all(|disk| disk.detaches.load(Ordering::SeqCst) == 1)
-            );
+            assert_detach_count(old, 1);
             fs::remove_dir(&lease)?;
         }
         // The public acquisition path retries cleanup before admitting a new VM.
@@ -772,10 +774,7 @@ async fn native_provider_capture_and_teardown_retry() -> Result<()> {
         assert_eq!(slot, record.slot);
         release_resource_slot(&source_config.state_root, slot, owner)?;
         drop(running);
-        assert!(
-            old.iter()
-                .all(|disk| disk.detaches.load(Ordering::SeqCst) == 1)
-        );
+        assert_detach_count(old, 1);
 
         let previous_storage = source.filesystem_snapshot(previous).await?;
         assert_eq!(provider_references(&previous_storage)?, previous_references);
@@ -832,7 +831,7 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
         {
             reference.durability = FirecrackerSnapshotDurability::WorkerLocal;
         }
-        assert!(
+        assert_error_contains(
             destination
                 .import_filesystem_snapshot_disks(
                     worker_local.payload()?,
@@ -840,12 +839,9 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
                     imports(),
                     FirecrackerFilesystemBaseVerification::Verify,
                 )
-                .await
-                .err()
-                .context("worker-local reference accepted")?
-                .to_string()
-                .contains("worker-local")
-        );
+                .await,
+            "worker-local",
+        )?;
         let imported = destination
             .import_filesystem_snapshot_disks(
                 suspended,
@@ -909,23 +905,11 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
             .await;
         fs::remove_dir(&pid)?;
         fs::rename(saved_pid, &pid)?;
-        assert!(
-            cleanup
-                .err()
-                .context("cleanup accepted unreadable PID")?
-                .to_string()
-                .contains("reading Firecracker pid")
-        );
-        assert!(
-            new.iter()
-                .all(|disk| disk.detaches.load(Ordering::SeqCst) == 0)
-        );
+        assert_error_contains(cleanup, "reading Firecracker pid")?;
+        assert_detach_count(&new, 0);
         assert_eq!(shell(&restored, "cat /workspace/proof").await?, "workspace");
         destination.shutdown_external_filesystems().await?;
-        assert!(
-            new.iter()
-                .all(|disk| disk.detaches.load(Ordering::SeqCst) == 1)
-        );
+        assert_detach_count(&new, 1);
         drop(registration);
 
         let failed = resolve()?;
@@ -943,11 +927,7 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
                 .await
                 .is_err()
         );
-        assert!(
-            failed
-                .iter()
-                .all(|disk| disk.detaches.load(Ordering::SeqCst) == 1)
-        );
+        assert_detach_count(&failed, 1);
         assert!(
             references
                 .iter()
@@ -1064,14 +1044,10 @@ fn external_workspace_growth_uses_the_device_and_preserves_sparse_backing() -> R
 async fn native_external_disks_capture_and_recover() -> Result<()> {
     use std::num::NonZeroU64;
 
-    let temp = tempfile::Builder::new().prefix("ext-").tempdir()?;
-    let image = std::env::var("FIRECRACKER_IMAGE")?;
-    let config = config(temp.path(), &image);
-    let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
-    let mut request = native_request(&config, "external", &image)?;
-    let workspace_size = 128 * 1024 * 1024;
-    request.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(workspace_size);
-    let result: Result<()> = async {
+    with_native_backend("ext-", async |backend, config, root, image| {
+        let mut request = native_request(config, "external", image)?;
+        let workspace_size = 128 * 1024 * 1024;
+        request.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(workspace_size);
         let source = backend.acquire(request.clone()).await?;
         shell(&source, "printf root > /tmp/overlay-proof; printf workspace > /workspace/proof; printf repository > /repo/proof").await?;
         request.provider_state = source.provider_state();
@@ -1089,9 +1065,9 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
                 backend.import_filesystem_snapshot(wrong.payload()?, files.base_image.clone(), files.disks.clone()).await
             };
             assert!(result.unwrap_err().to_string().contains("base image does not match"));
-            assert!(!base_image_cache_path(&config, &wrong.metadata.base_image_sha256).exists());
+            assert!(!base_image_cache_path(config, &wrong.metadata.base_image_sha256).exists());
         }
-        let grown_workspace = temp.path().join("grown-workspace.ext4");
+        let grown_workspace = root.join("grown-workspace.ext4");
         copy_sparse_reflink(&files.disks[1], &grown_workspace)?;
         let grown_size = workspace_size * 2;
         File::options().write(true).open(&grown_workspace)?.set_len(grown_size)?;
@@ -1099,7 +1075,7 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
         let disks = files.disks.iter().enumerate()
             .map(|(i, source)| {
                 let source = if i == 1 { &grown_workspace } else { source };
-                LoopDisk::new(temp.path(), i, source)
+                LoopDisk::new(root, i, source)
             }).collect::<Result<Vec<_>>>()?;
         let imports = by_capture_order(&snapshot, files.disks.iter().cloned().map(FirecrackerFilesystemImportDisk::CallerManagedFile))?;
         let partial = backend.import_filesystem_snapshot_disks(
@@ -1108,21 +1084,19 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
             imports,
             FirecrackerFilesystemBaseVerification::Verify,
         ).await?;
-        let registration = register_fixture_disks(&backend,
+        let registration = register_fixture_disks(backend,
             request.sandbox_id.clone(),
             partial.clone(),
             disks.iter().cloned().map(|disk| disk as Arc<dyn FirecrackerFilesystemDisk>).collect(),
         ).await?;
         let mut mismatched = FilesystemManifest::from_payload(&partial)?;
         mismatched.metadata.key = new_capture_key();
-        let error = backend.acquire_from_snapshot(request.clone(), mismatched.payload()?).await
-            .err().context("mismatched external disks accepted")?;
-        assert!(error.to_string().contains("another filesystem snapshot"));
+        assert_error_contains(backend.acquire_from_snapshot(request.clone(), mismatched.payload()?).await, "another filesystem snapshot")?;
         let handle = backend.acquire_from_snapshot(request.clone(), partial).await?;
-        let record = restored_machine(&backend, handle.as_ref()).await?;
+        let record = restored_machine(backend, handle.as_ref()).await?;
         let names = FilesystemLayout::from_spec(&request.spec).disk_roles().map(|role| role.file_name(false)).collect::<Vec<_>>();
         for (name, disk) in names.iter().zip(&disks) {
-            let jailed = jail_root(&config, &record.machine_id).join(name);
+            let jailed = jail_root(config, &record.machine_id).join(name);
             let linked = fs::metadata(&jailed)?;
             let backing = fs::metadata(&disk.backing)?;
             assert_eq!((linked.dev(), linked.ino()), (backing.dev(), backing.ino()));
@@ -1133,7 +1107,7 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
         }
         assert_eq!(shell(&handle, "cat /tmp/overlay-proof /workspace/proof /repo/proof").await?, "rootworkspacerepository");
         let workspace_id = record.workspace_id.as_ref().context("restored workspace id")?;
-        assert_eq!(fs::metadata(workspace_disk(&config, workspace_id))?.len(), workspace_size);
+        assert_eq!(fs::metadata(workspace_disk(config, workspace_id))?.len(), workspace_size);
         let mut resumed = request.clone();
         resumed.spec.image = handle.effective_image().context("effective restored image")?;
         resumed.provider_state = handle.provider_state();
@@ -1164,8 +1138,7 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
         let partial = handle.snapshot(SnapshotKind::Filesystem).await?;
         assert_eq!(partial.format, SnapshotFormat::FirecrackerLazyFilesystemRef);
         assert!(!backend.filesystem_snapshot_files(partial.clone()).await?.complete);
-        assert!(backend.acquire_from_snapshot(request.clone(), partial).await.err()
-            .context("partial restore accepted without registration")?.to_string().contains("requires external disks"));
+        assert_error_contains(backend.acquire_from_snapshot(request.clone(), partial).await, "requires external disks")?;
         for disk in &weak { disk.upgrade().context("disk owner lost")?.complete.store(true, Ordering::SeqCst); }
         let full = handle.snapshot(SnapshotKind::Filesystem).await?;
         assert!(backend.filesystem_snapshot_files(full.clone()).await?.complete);
@@ -1175,11 +1148,7 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
         let restored = backend.acquire_from_snapshot(request.clone(), full).await?;
         assert_eq!(shell(&restored, "cat /tmp/overlay-proof /workspace/proof /repo/proof").await?, "grownupdatedlatest");
         Ok(())
-    }.await;
-    let cleanup = backend.terminate_all().await;
-    result?;
-    cleanup?;
-    Ok(())
+    }).await
 }
 
 #[tokio::test]
@@ -1243,25 +1212,14 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
             .expect("disk owners")
             .remove(&id)
             .context("active ownership")?;
-        assert!(
-            backend
-                .acquire(resolved.clone())
-                .await
-                .err()
-                .context("ownerless restart accepted")?
-                .to_string()
-                .contains("ownership is unavailable")
-        );
-        let error = backend
-            .acquire(request.clone())
-            .await
-            .err()
-            .context("ownerless sandbox accepted without provider state")?;
-        assert!(
-            error
-                .to_string()
-                .contains("external disks require filesystem suspend")
-        );
+        assert_error_contains(
+            backend.acquire(resolved.clone()).await,
+            "ownership is unavailable",
+        )?;
+        assert_error_contains(
+            backend.acquire(request.clone()).await,
+            "external disks require filesystem suspend",
+        )?;
         assert!(backend.shared.load_machine_record(&id).await?.is_some());
         assert!(!process_running(&backend.shared.pid_path(&id)));
         backend
@@ -1278,15 +1236,10 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
         let node = jail_root(&config, &id).join("overlay.block");
         fs::remove_file(&node)?;
         install_block_device(&other.device, &node, jailer_uid(&config, &record)?)?;
-        assert!(
-            backend
-                .acquire(resolved.clone())
-                .await
-                .err()
-                .context("stale node accepted")?
-                .to_string()
-                .contains("generation changed")
-        );
+        assert_error_contains(
+            backend.acquire(resolved.clone()).await,
+            "generation changed",
+        )?;
         assert!(!process_running(&backend.shared.pid_path(&id)));
         fs::remove_file(&node)?;
         install_block_device(&disk.device, &node, jailer_uid(&config, &record)?)?;
@@ -1358,19 +1311,15 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
         ..config
     })
     .await?;
-    let error = backend
-        .acquire_resolved(FirecrackerRequest {
-            sandbox: request,
-            egress_proxy: None,
-        })
-        .await
-        .err()
-        .context("external runtime replacement accepted")?;
-    assert!(
-        error
-            .to_string()
-            .contains("external disks require filesystem suspend")
-    );
+    assert_error_contains(
+        backend
+            .acquire_resolved(FirecrackerRequest {
+                sandbox: request,
+                egress_proxy: None,
+            })
+            .await,
+        "external disks require filesystem suspend",
+    )?;
     assert!(
         backend
             .shared
@@ -1429,8 +1378,7 @@ async fn native_mixed_filesystem_restores_without_source_worker() -> Result<()> 
         fs::rename(&overlay, &hidden)?;
         let failed = source.suspend(request.clone(), SnapshotKind::Filesystem).await;
         fs::rename(hidden, &overlay)?;
-        let error = failed.err().context("missing local disk was captured")?;
-        assert!(error.to_string().contains("capturing required filesystem disk overlay.ext4"));
+        assert_error_contains(failed, "capturing required filesystem disk overlay.ext4")?;
         let last_attempt = |disk: &SnapshotOnlyDisk| {
             disk.attempts.lock().unwrap().last().cloned().context("missing provider capture attempt")
         };
@@ -1440,9 +1388,8 @@ async fn native_mixed_filesystem_restores_without_source_worker() -> Result<()> 
         assert_eq!(shell(&running, proof).await?, "overlayworkspacerepolocal");
 
         repo.fail.store(true, Ordering::SeqCst);
-        let error = source.suspend(request.clone(), SnapshotKind::Filesystem)
-            .await.err().context("provider failure was accepted")?;
-        assert!(error.to_string().contains("injected provider capture failure"));
+        assert_error_contains(source.suspend(request.clone(), SnapshotKind::Filesystem)
+            .await, "injected provider capture failure")?;
         let provider_failure = last_attempt(&repo)?;
         assert_ne!(provider_failure, local_failure);
         assert_eq!(last_attempt(&workspace)?, provider_failure);
@@ -1493,15 +1440,12 @@ async fn native_mixed_filesystem_restores_without_source_worker() -> Result<()> 
                 FirecrackerFilesystemBaseVerification::Verify,
             )
             .await?;
-        assert!(
+        assert_error_contains(
             destination
                 .acquire_from_snapshot(request.clone(), imported.clone())
-                .await
-                .err()
-                .context("unbound partial restore succeeded")?
-                .to_string()
-                .contains("requires external disks")
-        );
+                .await,
+            "requires external disks",
+        )?;
         let devices = refs
             .into_iter()
             .map(|(role, reference)| {
@@ -1516,35 +1460,31 @@ async fn native_mixed_filesystem_restores_without_source_worker() -> Result<()> 
                 .map(|(role, device)| binding(*role, device))
                 .collect::<Vec<_>>()
         };
-        let error = destination
-            .register_filesystem_disk_bindings(
-                request.sandbox_id.clone(),
-                Some(imported.clone()),
-                vec![binding(devices[0].0, &devices[0].1)],
-            )
-            .await
-            .err()
-            .context("missing incomplete disk binding was accepted")?;
-        assert!(error.to_string().contains("requires an external binding"));
+        assert_error_contains(
+            destination
+                .register_filesystem_disk_bindings(
+                    request.sandbox_id.clone(),
+                    Some(imported.clone()),
+                    vec![binding(devices[0].0, &devices[0].1)],
+                )
+                .await,
+            "requires an external binding",
+        )?;
         let mut unknown = bindings();
         unknown.push(binding(
             DiskRole::Resource(request.spec.mounts.len()),
             &devices[0].1,
         ));
-        let error = destination
-            .register_filesystem_disk_bindings(
-                request.sandbox_id.clone(),
-                Some(imported.clone()),
-                unknown,
-            )
-            .await
-            .err()
-            .context("unknown role was accepted")?;
-        assert!(
-            error
-                .to_string()
-                .contains("absent from the snapshot layout")
-        );
+        assert_error_contains(
+            destination
+                .register_filesystem_disk_bindings(
+                    request.sandbox_id.clone(),
+                    Some(imported.clone()),
+                    unknown,
+                )
+                .await,
+            "absent from the snapshot layout",
+        )?;
         let registration = destination
             .register_filesystem_disk_bindings(
                 request.sandbox_id.clone(),
@@ -1574,28 +1514,23 @@ async fn native_mixed_filesystem_restores_without_source_worker() -> Result<()> 
 #[tokio::test]
 #[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
 async fn native_external_acquire_rolls_back_failed_egress() -> Result<()> {
-    let temp = tempfile::Builder::new().prefix("e").tempdir()?;
-    let image = std::env::var("FIRECRACKER_IMAGE")?;
-    let config = config(temp.path(), &image);
-    let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
-    let proxy_policy = SandboxNetworkPolicy::Limited {
-        allowed_hosts: vec!["example.com".into()],
-    };
-    let result = async {
-        let failed = native_request(&config, "failed-egress", &image)?;
+    with_native_backend("e", async |backend, config, root, image| {
+        let proxy_policy = SandboxNetworkPolicy::Limited {
+            allowed_hosts: vec!["example.com".into()],
+        };
+        let failed = native_request(config, "failed-egress", image)?;
         let disk = SnapshotOnlyDisk::new(
             &failed.spec.mounts[0].host_path.join("volume.ext4"),
-            temp.path(),
+            root,
             None,
         )?;
-        let failed_id =
-            fail_egress_with_unreadable_pid(&backend, failed, None, &disk, temp.path()).await?;
+        let failed_id = fail_egress_with_unreadable_pid(backend, failed, None, &disk, root).await?;
 
-        let mut next = native_request(&config, "after-egress-failure", &image)?;
+        let mut next = native_request(config, "after-egress-failure", image)?;
         next.policy = SandboxNetworkPolicy::Unrestricted.into();
         let next_disk = SnapshotOnlyDisk::new(
             &next.spec.mounts[0].host_path.join("volume.ext4"),
-            temp.path(),
+            root,
             None,
         )?;
         let _binding = backend
@@ -1619,7 +1554,7 @@ async fn native_external_acquire_rolls_back_failed_egress() -> Result<()> {
         shell(&running, "printf kept > /repo/proof; sync").await?;
         next.spec.image = running.effective_image().context("effective image")?;
         next.provider_state = running.provider_state();
-        let machine = restored_machine(&backend, running.as_ref()).await?;
+        let machine = restored_machine(backend, running.as_ref()).await?;
         let pid_path = backend.shared.pid_path(&machine.machine_id);
         let pid = fs::read_to_string(&pid_path)?;
         let mut limited = next.clone();
@@ -1627,15 +1562,10 @@ async fn native_external_acquire_rolls_back_failed_egress() -> Result<()> {
         *backend.shared.egress_init_fault.lock().unwrap() = Some(EgressInitFault {
             stop_pid_override: None,
         });
-        let error = backend
-            .acquire(limited)
-            .await
-            .err()
-            .context("egress reinitialization succeeded")?;
-        assert!(
-            error.to_string().contains("invalid proxy source address"),
-            "{error:#}"
-        );
+        assert_error_contains(
+            backend.acquire(limited).await,
+            "invalid proxy source address",
+        )?;
         assert_eq!(shell(&running, "cat /repo/proof").await?, "kept");
         assert_eq!(next_disk.detaches.load(Ordering::SeqCst), 0);
         let recovered = backend.acquire(next).await?;
@@ -1656,13 +1586,9 @@ PY"#,
         recovered.stop().await?;
         assert_eq!(disk.detaches.load(Ordering::SeqCst), 1);
         assert_eq!(next_disk.detaches.load(Ordering::SeqCst), 1);
-        Ok::<_, anyhow::Error>(())
-    }
-    .await;
-    let cleanup = backend.terminate_all().await;
-    result?;
-    cleanup?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 async fn fail_egress_with_unreadable_pid(
@@ -1713,17 +1639,10 @@ async fn fail_egress_with_unreadable_pid(
 #[tokio::test]
 #[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
 async fn native_external_restore_rolls_back_failed_egress() -> Result<()> {
-    let temp = tempfile::Builder::new().prefix("f").tempdir()?;
-    let image = std::env::var("FIRECRACKER_IMAGE")?;
-    let config = config(temp.path(), &image);
-    let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
-    let result = async {
-        let request = native_request(&config, "failed-restore-egress", &image)?;
-        let source = backend.acquire(request.clone()).await?;
-        shell(&source, "printf checkpoint > /repo/proof").await?;
-        let snapshot = backend
-            .suspend(request.clone(), SnapshotKind::Filesystem)
-            .await?;
+    with_native_backend("f", async |backend, config, root, image| {
+        let request = native_request(config, "failed-restore-egress", image)?;
+        let snapshot =
+            local_checkpoint(backend, &request, "printf checkpoint > /repo/proof").await?;
         let view = backend.filesystem_snapshot(snapshot.clone()).await?;
         let resource = view
             .disks
@@ -1731,13 +1650,13 @@ async fn native_external_restore_rolls_back_failed_egress() -> Result<()> {
             .find(|disk| disk.role == DiskRole::Resource(0))
             .and_then(|disk| disk.file.as_deref())
             .context("missing captured resource file")?;
-        let disk = SnapshotOnlyDisk::new(resource, temp.path(), None)?;
+        let disk = SnapshotOnlyDisk::new(resource, root, None)?;
         let failed_id = fail_egress_with_unreadable_pid(
-            &backend,
+            backend,
             request.clone(),
             Some(snapshot.clone()),
             &disk,
-            temp.path(),
+            root,
         )
         .await?;
 
@@ -1760,29 +1679,18 @@ async fn native_external_restore_rolls_back_failed_egress() -> Result<()> {
         assert_eq!(shell(&restored, "cat /repo/proof").await?, "checkpoint");
         restored.stop().await?;
         assert_eq!(disk.detaches.load(Ordering::SeqCst), 1);
-        Ok::<_, anyhow::Error>(())
-    }
-    .await;
-    let cleanup = backend.terminate_all().await;
-    result?;
-    cleanup?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
 #[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
 async fn native_expired_external_workspace_recovers_from_checkpoint() -> Result<()> {
-    let temp = tempfile::Builder::new().prefix("x").tempdir()?;
-    let image = std::env::var("FIRECRACKER_IMAGE")?;
-    let config = config(temp.path(), &image);
-    let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
-    let result = async {
-        let mut request = native_request(&config, "expired-external-workspace", &image)?;
-        let source = backend.acquire(request.clone()).await?;
-        shell(&source, "printf checkpoint > /workspace/proof").await?;
-        let snapshot = backend
-            .suspend(request.clone(), SnapshotKind::Filesystem)
-            .await?;
+    with_native_backend("x", async |backend, config, root, image| {
+        let mut request = native_request(config, "expired-external-workspace", image)?;
+        let snapshot =
+            local_checkpoint(backend, &request, "printf checkpoint > /workspace/proof").await?;
         let view = backend.filesystem_snapshot(snapshot.clone()).await?;
         let workspace = view
             .disks
@@ -1790,7 +1698,7 @@ async fn native_expired_external_workspace_recovers_from_checkpoint() -> Result<
             .find(|disk| disk.role == DiskRole::Workspace)
             .and_then(|disk| disk.file.as_deref())
             .context("missing captured workspace")?;
-        let disk = SnapshotOnlyDisk::new(workspace, temp.path(), None)?;
+        let disk = SnapshotOnlyDisk::new(workspace, root, None)?;
         let registration = backend
             .register_filesystem_disk_bindings(
                 request.sandbox_id.clone(),
@@ -1812,17 +1720,10 @@ async fn native_expired_external_workspace_recovers_from_checkpoint() -> Result<
             &config.state_root,
             &sandbox_lifecycle_key(&request.sandbox_id),
         );
-        let error = backend
-            .acquire(request.clone())
-            .await
-            .err()
-            .context("ordinary acquire bypassed recovery")?;
-        assert!(
-            error
-                .to_string()
-                .contains("requires a filesystem checkpoint restore"),
-            "{error:#}"
-        );
+        assert_error_contains(
+            backend.acquire(request.clone()).await,
+            "requires a filesystem checkpoint restore",
+        )?;
 
         let mut protected = request.clone();
         protected.policy = SandboxNetworkPolicy::Limited {
@@ -1832,15 +1733,12 @@ async fn native_expired_external_workspace_recovers_from_checkpoint() -> Result<
         *backend.shared.egress_init_fault.lock().unwrap() = Some(EgressInitFault {
             stop_pid_override: None,
         });
-        let error = backend
-            .acquire_from_snapshot(protected, snapshot.clone())
-            .await
-            .err()
-            .context("egress initialization succeeded")?;
-        assert!(
-            error.to_string().contains("invalid proxy source address"),
-            "{error:#}"
-        );
+        assert_error_contains(
+            backend
+                .acquire_from_snapshot(protected, snapshot.clone())
+                .await,
+            "invalid proxy source address",
+        )?;
         assert!(marker.is_file());
 
         let recovered = backend
@@ -1851,13 +1749,9 @@ async fn native_expired_external_workspace_recovers_from_checkpoint() -> Result<
         let retry = backend.acquire(request).await?;
         assert_eq!(retry.id(), recovered.id());
         assert_eq!(shell(&retry, "cat /workspace/proof").await?, "checkpoint");
-        Ok::<_, anyhow::Error>(())
-    }
-    .await;
-    let cleanup = backend.terminate_all().await;
-    result?;
-    cleanup?;
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
@@ -1882,15 +1776,13 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         fs::set_permissions(&seed, Permissions::from_mode(0o444))?;
         let repo_a = SnapshotOnlyDisk::new(&seed, &store, None)?;
         let repo_b = SnapshotOnlyDisk::new(&seed, &store, None)?;
-        let error = backend.register_filesystem_disk_bindings(
+        assert_error_contains(backend.register_filesystem_disk_bindings(
             first.sandbox_id.clone(), None, vec![binding(DiskRole::Resource(0), &repo_a), binding(DiskRole::Resource(0), &repo_b)],
-        ).await.err().context("duplicate role was accepted")?;
-        assert!(error.to_string().contains("duplicate external filesystem disk role"));
+        ).await, "duplicate external filesystem disk role")?;
         let unknown = backend.register_filesystem_disk_bindings(
             first.sandbox_id.clone(), None, vec![binding(DiskRole::Resource(first.spec.mounts.len()), &repo_a)],
         ).await?;
-        let error = backend.acquire(first.clone()).await.err().context("unknown fresh role was accepted")?;
-        assert!(error.to_string().contains("absent from the sandbox layout"));
+        assert_error_contains(backend.acquire(first.clone()).await, "absent from the sandbox layout")?;
         // Drop the rejected registration before binding the real device.
         drop(unknown);
         let repo_a = SnapshotOnlyDisk::new(&seed, &store, None)?;
@@ -1918,8 +1810,7 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         let jailed_workspace = jail.join(DiskRole::Workspace.file_name(false));
         let workspace_inode = fs::metadata(&jailed_workspace)?.ino();
         fs::remove_file(&disk)?;
-        let error = backend.acquire(first.clone()).await.err().context("missing workspace was accepted")?;
-        assert!(error.to_string().contains("restore the external-disk VM from a checkpoint"));
+        assert_error_contains(backend.acquire(first.clone()).await, "restore the external-disk VM from a checkpoint")?;
         assert!(!disk.exists());
         assert_eq!(fs::metadata(&jailed_workspace)?.ino(), workspace_inode);
         fs::hard_link(&jailed_workspace, &disk)?;
@@ -1931,8 +1822,7 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         fs::rename(&resource, &saved_resource)?;
         copy_sparse_reflink(&seed, &resource)?;
         let replacement_inode = fs::metadata(&resource)?.ino();
-        let error = backend.acquire(first.clone()).await.err().context("replaced resource was accepted")?;
-        assert!(error.to_string().contains("restore the external-disk VM from a checkpoint"));
+        assert_error_contains(backend.acquire(first.clone()).await, "restore the external-disk VM from a checkpoint")?;
         assert_eq!(fs::metadata(&jailed_resource)?.ino(), resource_inode);
         assert_eq!(fs::metadata(&resource)?.ino(), replacement_inode);
         fs::rename(&saved_resource, &resource)?;

@@ -1149,10 +1149,7 @@ impl FirecrackerSandboxBackend {
             .shutdown_machine_locked(&machine_id, &request.spec.default_workdir, mode)
             .await?;
         if matches!(mode, ShutdownMode::Terminate) {
-            let marker = workspace_restore_marker(
-                &self.shared.config.state_root,
-                &sandbox_lifecycle_key(&request.sandbox_id),
-            );
+            let marker = self.shared.workspace_restore_marker(&request.sandbox_id);
             tokio::task::spawn_blocking(move || clear_workspace_restore_requirement(&marker))
                 .await??;
         }
@@ -1926,11 +1923,8 @@ impl FirecrackerSandboxBackend {
         if self.shared.machine_teardown_pending(&target_machine_id) {
             return Err(anyhow!("Firecracker machine teardown is pending").into());
         }
-        if capacity_reservation.is_none() {
-            let marker = workspace_restore_marker(
-                &self.shared.config.state_root,
-                &sandbox_lifecycle_key(&request.sandbox_id),
-            );
+        let mut fresh_disks = if capacity_reservation.is_none() {
+            let marker = self.shared.workspace_restore_marker(&request.sandbox_id);
             if tokio::fs::try_exists(marker).await? {
                 return Err(crate::SandboxFailure::InvalidRequest {
                     message: "expired external workspace requires a filesystem checkpoint restore"
@@ -1947,8 +1941,6 @@ impl FirecrackerSandboxBackend {
                     anyhow!("Firecracker filesystem restore has not committed its disks").into(),
                 );
             }
-        }
-        let mut fresh_disks = if capacity_reservation.is_none() {
             self.shared.fresh_disk_bindings(&request.sandbox)?
         } else {
             None
@@ -1996,22 +1988,18 @@ impl FirecrackerSandboxBackend {
             && let Some(workspace) = request.spec.durable_file_systems.first()
             && let Some(size) = workspace.size_bytes
         {
-            let attached_capacity = if let Some(record) = existing
+            let capacity = if let Some(record) = existing
                 .as_ref()
                 .filter(|record| record.is_external_disk(filesystem::DiskRole::Workspace))
             {
-                Some(
-                    self.shared
-                        .disk_owners(record)?
-                        .and_then(|disks| disks.workspace_capacity())
-                        .context("external workspace disk is missing")?,
-                )
-            } else {
-                fresh_disks
-                    .as_ref()
+                self.shared
+                    .disk_owners(record)?
                     .and_then(|disks| disks.workspace_capacity())
-            };
-            let capacity = if let Some(capacity) = attached_capacity {
+                    .context("external workspace disk is missing")?
+            } else if let Some(capacity) = fresh_disks
+                .as_ref()
+                .and_then(|disks| disks.workspace_capacity())
+            {
                 capacity
             } else {
                 let path = workspace_disk(
@@ -2991,7 +2979,7 @@ impl Shared {
         if !acquisition.is_armed()
             && let Some(record) = existing.as_ref()
         {
-            if record.spec_hash != spec_hash || record.runtime != runtime {
+            if !reusing_existing_machine {
                 record.validate_replacement()?;
                 self.cleanup_machine(machine_id, true).await?;
             } else {
@@ -3062,7 +3050,7 @@ impl Shared {
         }
 
         let record = match existing {
-            Some(record) if record.spec_hash == spec_hash && record.runtime == runtime => record,
+            Some(record) if reusing_existing_machine => record,
             _ => {
                 let external = fresh_disks
                     .as_ref()
@@ -3287,7 +3275,7 @@ impl Shared {
         // The slot number can be reused. The open claim pins the identity of
         // this allocation even if it was replaced while egress was initialized.
         if allocation.owns_slot(&self.config.state_root)? {
-            self.teardown_machine(&allocation.machine_id).await?;
+            self.teardown_machine(&allocation.machine_id, None).await?;
         }
         Ok(())
     }
@@ -3552,7 +3540,7 @@ impl Shared {
             }
         }
         if delete_rootfs {
-            self.queue_teardown(machine_id, record).await
+            self.teardown_machine(machine_id, record).await
         } else {
             self.cleanup_machine_after_sync(machine_id, false, record)
                 .await
@@ -3601,16 +3589,9 @@ impl Shared {
                 .is_some_and(|record| record.snapshot_template.is_some())
         {
             let jail_dir = self.jail_dir(machine_id);
-            tokio::task::spawn_blocking(move || {
-                if jail_dir.try_exists()? {
-                    fs::remove_dir_all(&jail_dir).with_context(|| {
-                        format!("removing Firecracker jail {}", jail_dir.display())
-                    })?;
-                }
-                Ok::<(), anyhow::Error>(())
-            })
-            .await
-            .context("joining Firecracker snapshot jail cleanup")??;
+            tokio::task::spawn_blocking(move || remove_directory_if_present(&jail_dir))
+                .await
+                .context("joining Firecracker snapshot jail cleanup")??;
         }
         if delete_rootfs
             && let Some(template) = record.as_ref().and_then(|record| {
@@ -3631,11 +3612,7 @@ impl Shared {
                 .map(|record| (record.slot, record.machine_id.clone()));
             let state_root = self.config.state_root.clone();
             tokio::task::spawn_blocking(move || {
-                if jail_dir.try_exists()? {
-                    fs::remove_dir_all(&jail_dir).with_context(|| {
-                        format!("removing Firecracker jail {}", jail_dir.display())
-                    })?;
-                }
+                remove_directory_if_present(&jail_dir)?;
                 if manifest.try_exists()? {
                     fs::remove_file(&manifest).with_context(|| {
                         format!("removing Firecracker manifest {}", manifest.display())
@@ -3700,11 +3677,7 @@ impl Shared {
 
     // The caller holds the machine lifecycle lock. Keep the slot owner available
     // for retry even if cleanup has already removed its on-disk manifest.
-    async fn teardown_machine(self: &Arc<Self>, machine_id: &str) -> Result<()> {
-        self.queue_teardown(machine_id, None).await
-    }
-
-    async fn queue_teardown(
+    async fn teardown_machine(
         self: &Arc<Self>,
         machine_id: &str,
         record: Option<MachineRecord>,
@@ -3791,6 +3764,10 @@ impl Shared {
 
     fn manifest_path(&self, machine_id: &str) -> PathBuf {
         manifest_path(&self.config.state_root, machine_id)
+    }
+
+    fn workspace_restore_marker(&self, sandbox_id: &str) -> PathBuf {
+        workspace_restore_marker(&self.config.state_root, &sandbox_lifecycle_key(sandbox_id))
     }
 
     fn jail_dir(&self, machine_id: &str) -> PathBuf {
@@ -5529,13 +5506,60 @@ fn prepare_and_launch_blocking(
             rootfs.display()
         );
     }
+    let overlay = root.join("overlay.ext4");
+    let local_overlay = !record.is_external_disk(filesystem::DiskRole::Overlay);
+    let created_overlay = local_overlay && !overlay.try_exists()?;
+    if created_overlay {
+        ensure!(!pre_staged, "missing staged overlay disk");
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&overlay)?;
+        file.set_len(gib_bytes(config.image_size_gib, "image")?)?;
+        run_checked(
+            "mkfs.ext4",
+            &[
+                "-q",
+                "-F",
+                "-E",
+                "lazy_itable_init=1,lazy_journal_init=1",
+                &overlay.to_string_lossy(),
+            ],
+        )?;
+    }
     let kernel = root.join("vmlinux");
     replace_hard_link(&config.kernel, &kernel)?;
     let initramfs = root.join("initramfs.cpio");
     replace_hard_link(&config.initramfs, &initramfs)?;
     let host_uid = jailer_uid(config, record)?;
     prepare_api_run_dir(&root, host_uid)?;
-    prepare_local_drives(config, request, record, &root, host_uid, pre_staged)?;
+    if local_overlay {
+        chown(&overlay, Some(host_uid), Some(host_uid))?;
+        fs::set_permissions(&overlay, Permissions::from_mode(0o600))?;
+    }
+
+    if let Some(workspace_id) = record.workspace_id.as_ref()
+        && !record.is_external_disk(filesystem::DiskRole::Workspace)
+    {
+        let workspace = workspace_disk(config, workspace_id);
+        let jailed_workspace = root.join("workspace.ext4");
+        if !pre_staged && !workspace.try_exists()? {
+            let size = match request.spec.durable_file_systems[0].size_bytes {
+                Some(size) => size.get(),
+                None => gib_bytes(config.workspace_size_gib, "workspace")?,
+            };
+            let directory = workspace.parent().context("workspace disk has no parent")?;
+            let staged = tempfile::NamedTempFile::new_in(directory)?;
+            staged.as_file().set_len(size)?;
+            run_checked("mkfs.ext4", &["-q", "-F", &staged.path().to_string_lossy()])?;
+            staged.as_file().sync_all()?;
+            staged.persist_noclobber(&workspace)?;
+        }
+        link_durable_disk(&workspace, &jailed_workspace, pre_staged)?;
+        chown(&jailed_workspace, Some(host_uid), Some(host_uid))?;
+    }
+
+    prepare_resource_drives(config, request, record, &root, pre_staged)?;
     let vm_config = firecracker_vm_configuration(config, request, record)?;
     let vm_config_path = root.join("vm-config.json");
     fs::write(&vm_config_path, serde_json::to_vec(&vm_config)?)?;
@@ -5600,63 +5624,6 @@ fn validate_local_disks(
             )
         })?;
     }
-    Ok(())
-}
-
-fn prepare_local_drives(
-    config: &FirecrackerConfig,
-    request: &FirecrackerRequest,
-    record: &MachineRecord,
-    root: &Path,
-    host_uid: u32,
-    pre_staged: bool,
-) -> Result<()> {
-    if !record.is_external_disk(filesystem::DiskRole::Overlay) {
-        let overlay = root.join("overlay.ext4");
-        let created_overlay = !overlay.try_exists()?;
-        if created_overlay {
-            ensure!(!pre_staged, "missing staged overlay disk");
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&overlay)?;
-            file.set_len(gib_bytes(config.image_size_gib, "image")?)?;
-            run_checked(
-                "mkfs.ext4",
-                &[
-                    "-q",
-                    "-F",
-                    "-E",
-                    "lazy_itable_init=1,lazy_journal_init=1",
-                    &overlay.to_string_lossy(),
-                ],
-            )?;
-        }
-        chown(&overlay, Some(host_uid), Some(host_uid))?;
-        fs::set_permissions(&overlay, Permissions::from_mode(0o600))?;
-    }
-    if let Some(workspace_id) = record.workspace_id.as_ref()
-        && !record.is_external_disk(filesystem::DiskRole::Workspace)
-    {
-        let workspace = workspace_disk(config, workspace_id);
-        let jailed_workspace = root.join("workspace.ext4");
-        if !pre_staged && !workspace.try_exists()? {
-            let size = match request.spec.durable_file_systems[0].size_bytes {
-                Some(size) => size.get(),
-                None => gib_bytes(config.workspace_size_gib, "workspace")?,
-            };
-            let directory = workspace.parent().context("workspace disk has no parent")?;
-            let staged = tempfile::NamedTempFile::new_in(directory)?;
-            staged.as_file().set_len(size)?;
-            run_checked("mkfs.ext4", &["-q", "-F", &staged.path().to_string_lossy()])?;
-            staged.as_file().sync_all()?;
-            staged.persist_noclobber(&workspace)?;
-        }
-        link_durable_disk(&workspace, &jailed_workspace, pre_staged)?;
-        chown(&jailed_workspace, Some(host_uid), Some(host_uid))?;
-    }
-
-    prepare_resource_drives(config, request, record, root, pre_staged)?;
     Ok(())
 }
 
@@ -6603,20 +6570,6 @@ fn resume_snapshot_source<T>(
     }
 }
 
-fn with_paused_snapshot_source<T>(
-    config: &FirecrackerConfig,
-    root: &Path,
-    machine_id: &str,
-    capture: impl FnOnce() -> crate::SandboxResult<T>,
-) -> crate::SandboxResult<T> {
-    let paused = pause_snapshot_source(config, root, machine_id)?;
-    let result = capture();
-    match paused {
-        Some(api) => resume_snapshot_source(&api, result),
-        None => result,
-    }
-}
-
 fn seal_snapshot_files(directory: &Path, names: &[&str]) -> Result<()> {
     for name in names {
         let path = directory.join(name);
@@ -6728,7 +6681,7 @@ fn capture_snapshot_template(
     let api = wait_for_firecracker_api(config, &root, &source.machine_id)?;
     let snapshot_path = format!("/{output_name}/state");
     let memory_path = format!("/{output_name}/memory");
-    let result = with_paused_snapshot_source(config, &root, &source.machine_id, || {
+    let capture = || {
         let base = if memory_base.try_exists()? {
             Some(memory_base.clone())
         } else {
@@ -6796,7 +6749,16 @@ fn capture_snapshot_template(
         // writing to it again the moment it resumes.
         copy_sparse_reflink(&root.join("overlay.ext4"), &temporary.join("overlay.ext4"))?;
         Ok::<(), crate::SandboxError>(())
-    });
+    };
+    let result = pause_snapshot_source(config, &root, &source.machine_id)
+        .map_err(crate::SandboxError::from)
+        .and_then(|paused| {
+            let result = capture();
+            match paused {
+                Some(api) => resume_snapshot_source(&api, result),
+                None => result,
+            }
+        });
     let result = result.and_then(|()| {
         // Copy -- never hard-link -- the snapshot out of the source VM's jail.
         // The state and memory files were created by the jailed VMM under its
