@@ -1473,7 +1473,7 @@ async fn reapers_skip_busy_families_and_revisit_them_after_release() -> Result<(
 #[cfg(target_os = "linux")]
 pub(super) fn lifecycle_backend(root: &Path) -> Result<FirecrackerSandboxBackend> {
     for name in ["manifests", "leases", "slots"] {
-        fs::create_dir(root.join(name))?;
+        fs::create_dir_all(root.join(name))?;
     }
     let shared = test_shared(
         FirecrackerConfig {
@@ -1528,13 +1528,19 @@ async fn expired_external_workspace_still_requires_restore() -> Result<()> {
 
     backend.reap_expired_machines().await?;
     assert!(!resource_slot_path(directory.path(), record.slot).try_exists()?);
+    drop(backend);
+    let backend = lifecycle_backend(directory.path())?;
+    let marker = workspace_restore_marker(
+        directory.path(),
+        &sandbox_lifecycle_key(&request.sandbox_id),
+    );
 
     // Check before rollback removes the allocation. The fixture has no boot image,
     // so even a fresh local launch would eventually return an error.
     let result = backend
         .with_acquisition(async |guard| {
             let acquired = backend
-                .acquire_resolved_guarded(request, Arc::clone(&guard))
+                .acquire_resolved_guarded(request.clone(), Arc::clone(&guard))
                 .await;
             assert!(
                 !guard.is_armed(),
@@ -1544,6 +1550,10 @@ async fn expired_external_workspace_still_requires_restore() -> Result<()> {
         })
         .await;
     assert!(result.is_err());
+    backend.stop_request(request.sandbox.clone()).await?;
+    assert!(marker.is_file());
+    backend.terminate(request.sandbox).await?;
+    assert!(!marker.exists());
     Ok(())
 }
 
@@ -2503,7 +2513,7 @@ async fn cancelled_acquisition_preserves_a_successful_retry() -> Result<()> {
 
     // Queue the retry behind the launch lock before cancellation schedules rollback.
     let mut first = Box::pin(backend.with_acquisition(async |guard| {
-        guard.arm(&machine.record, claim);
+        guard.arm(&machine.record, claim, None);
         std::future::pending::<SandboxResult<()>>().await
     }));
     assert!(futures::poll!(&mut first).is_pending());

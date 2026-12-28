@@ -326,9 +326,8 @@ async fn retry_cannot_adopt_a_workspace_after_restore_commit_fails() -> Result<(
     assert!(futures::poll!(&mut retry).is_pending());
     let restore = backend.with_acquisition(async |guard| {
         let _lock = launch;
-        guard.arm(&machine.record, claim);
-        disks.commit()?;
-        Ok(())
+        guard.arm(&machine.record, claim, Some(StagedRestore::default()));
+        guard.finish_restore(disks.commit().map_err(Into::into))
     });
     let (restore, retry) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(restore, retry)

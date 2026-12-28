@@ -745,6 +745,31 @@ struct AllocationClaim {
     slot: u32,
     file: File,
     committed: AtomicBool,
+    restore: Option<StagedRestore>,
+}
+
+#[derive(Default)]
+struct StagedRestore {
+    links_committed: AtomicBool,
+    workspace_marker: Option<PathBuf>,
+}
+
+impl AllocationClaim {
+    fn can_adopt(&self) -> bool {
+        self.restore
+            .as_ref()
+            .is_none_or(|restore| restore.links_committed.load(Ordering::Acquire))
+    }
+
+    fn owns_slot(&self, state_root: &Path) -> Result<bool> {
+        let current = match fs::metadata(resource_slot_path(state_root, self.slot)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let claim = self.file.metadata()?;
+        Ok((current.dev(), current.ino()) == (claim.dev(), claim.ino()))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -760,7 +785,7 @@ pub(super) struct AcquisitionGuard {
 }
 
 impl AcquisitionGuard {
-    fn arm(&self, record: &MachineRecord, file: File) {
+    fn arm(&self, record: &MachineRecord, file: File, restore: Option<StagedRestore>) {
         let mut claim = self.claim.lock().unwrap();
         assert!(claim.is_none(), "acquisition already owns an allocation");
         let allocation = Arc::new(AllocationClaim {
@@ -768,6 +793,7 @@ impl AcquisitionGuard {
             slot: record.slot,
             file,
             committed: AtomicBool::new(false),
+            restore,
         });
         self.shared
             .uncommitted_allocations
@@ -784,20 +810,71 @@ impl AcquisitionGuard {
         if claim.is_none() {
             *claim = self
                 .shared
-                .uncommitted_allocations
-                .lock()
-                .unwrap()
-                .get(machine_id)
-                .and_then(Weak::upgrade);
+                .uncommitted_allocation(machine_id)
+                .filter(|claim| claim.can_adopt());
         }
     }
 
-    fn commit(&self) {
-        if let Some(claim) = self.claim.lock().unwrap().take() {
+    // The restore still holds the lifecycle lock here. Record failure before a
+    // queued acquire can observe the VM, even if the caller was cancelled.
+    fn finish_restore<T>(&self, result: SandboxResult<T>) -> SandboxResult<T> {
+        let claim = self.claim.lock().unwrap();
+        let claim = claim
+            .as_ref()
+            .expect("staged restore must own an allocation");
+        if result.is_ok() {
+            claim
+                .restore
+                .as_ref()
+                .expect("expected a staged restore")
+                .links_committed
+                .store(true, Ordering::Release);
+        } else {
+            self.shared.mark_teardown_pending(&claim.machine_id, None);
+        }
+        result
+    }
+
+    async fn commit(self: &Arc<Self>) -> Result<()> {
+        let recovery_machine = self.claim.lock().unwrap().as_ref().and_then(|claim| {
+            claim.restore.as_ref()?.workspace_marker.as_ref()?;
+            Some(claim.machine_id.clone())
+        });
+        if let Some(machine_id) = recovery_machine {
+            let lifecycle = self.shared.lifecycle_locks.lock_machine(&machine_id).await;
+            let guard = Arc::clone(self);
+            tokio::task::spawn_blocking(move || {
+                let _lock = lifecycle;
+                guard.commit_locked()
+            })
+            .await
+            .context("joining Firecracker workspace recovery commit")?
+        } else {
+            self.commit_locked()
+        }
+    }
+
+    fn commit_locked(&self) -> Result<()> {
+        let mut acquired = self.claim.lock().unwrap();
+        if let Some(claim) = acquired.as_ref() {
+            if let Some(marker) = claim
+                .restore
+                .as_ref()
+                .and_then(|restore| restore.workspace_marker.as_ref())
+            {
+                ensure!(
+                    !self.shared.machine_teardown_pending(&claim.machine_id)
+                        && claim.owns_slot(&self.shared.config.state_root)?,
+                    "Firecracker allocation changed during workspace recovery"
+                );
+                clear_workspace_restore_requirement(marker)?;
+            }
             claim.committed.store(true, Ordering::Release);
             self.shared
                 .forget_uncommitted_allocation(&claim.machine_id, &Arc::downgrade(&claim));
+            drop(acquired.take());
         }
+        Ok(())
     }
 
     fn is_armed(&self) -> bool {
@@ -1070,7 +1147,16 @@ impl FirecrackerSandboxBackend {
             });
         self.shared
             .shutdown_machine_locked(&machine_id, &request.spec.default_workdir, mode)
-            .await
+            .await?;
+        if matches!(mode, ShutdownMode::Terminate) {
+            let marker = workspace_restore_marker(
+                &self.shared.config.state_root,
+                &sandbox_lifecycle_key(&request.sandbox_id),
+            );
+            tokio::task::spawn_blocking(move || clear_workspace_restore_requirement(&marker))
+                .await??;
+        }
+        Ok(())
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -1129,10 +1215,14 @@ impl FirecrackerSandboxBackend {
             shared: Arc::clone(&self.shared),
             claim: StdMutex::default(),
         });
-        let result = build(Arc::clone(&guard)).await;
-        if result.is_ok() {
-            guard.commit();
-        } else if let Some(rollback) = guard.rollback()
+        let result = async {
+            let value = build(Arc::clone(&guard)).await?;
+            guard.commit().await?;
+            Ok(value)
+        }
+        .await;
+        if result.is_err()
+            && let Some(rollback) = guard.rollback()
             && let Err(error) = rollback.await
         {
             tracing::warn!(%error, "joining Firecracker acquisition rollback failed");
@@ -1441,6 +1531,21 @@ impl FirecrackerSandboxBackend {
             if self.shared.machine_teardown_pending(&machine_id) {
                 continue;
             }
+            if let Some(record) = self.shared.load_machine_record(&machine_id).await?
+                && record.is_external_disk(filesystem::DiskRole::Workspace)
+            {
+                let workspace = record
+                    .workspace_id
+                    .context("external workspace allocation has no workspace ID")?;
+                let marker = workspace_restore_marker(
+                    &self.shared.config.state_root,
+                    &machine_lifecycle_key(&machine_id),
+                );
+                tokio::task::spawn_blocking(move || {
+                    write_workspace_restore_requirement(&marker, &workspace)
+                })
+                .await??;
+            }
             self.shared
                 .warm_machines
                 .lock()
@@ -1722,7 +1827,7 @@ impl FirecrackerSandboxBackend {
                     Vec::new(),
                 )
                 .await?;
-            acquisition.arm(&record, claim);
+            acquisition.arm(&record, claim, None);
             drop(snapshot_lease);
             self.acquire_resolved_locked(
                 request,
@@ -1820,6 +1925,28 @@ impl FirecrackerSandboxBackend {
         let existing = self.shared.load_machine_record(&target_machine_id).await?;
         if self.shared.machine_teardown_pending(&target_machine_id) {
             return Err(anyhow!("Firecracker machine teardown is pending").into());
+        }
+        if capacity_reservation.is_none() {
+            let marker = workspace_restore_marker(
+                &self.shared.config.state_root,
+                &sandbox_lifecycle_key(&request.sandbox_id),
+            );
+            if tokio::fs::try_exists(marker).await? {
+                return Err(crate::SandboxFailure::InvalidRequest {
+                    message: "expired external workspace requires a filesystem checkpoint restore"
+                        .into(),
+                }
+                .into());
+            }
+            if self
+                .shared
+                .uncommitted_allocation(&target_machine_id)
+                .is_some_and(|claim| !claim.can_adopt())
+            {
+                return Err(
+                    anyhow!("Firecracker filesystem restore has not committed its disks").into(),
+                );
+            }
         }
         let mut fresh_disks = if capacity_reservation.is_none() {
             self.shared.fresh_disk_bindings(&request.sandbox)?
@@ -2943,7 +3070,7 @@ impl Shared {
                 let (record, claim) = self
                     .new_machine_record(request, machine_id, spec_hash, None, None, external)
                     .await?;
-                acquisition.arm(&record, claim);
+                acquisition.arm(&record, claim, None);
                 if let Some(disks) = fresh_disks {
                     self.active_filesystem_disks
                         .lock()
@@ -3123,6 +3250,14 @@ impl Shared {
             .context("joining Firecracker lease update")?
     }
 
+    fn uncommitted_allocation(&self, machine_id: &str) -> Option<Arc<AllocationClaim>> {
+        self.uncommitted_allocations
+            .lock()
+            .unwrap()
+            .get(machine_id)
+            .and_then(Weak::upgrade)
+    }
+
     fn forget_uncommitted_allocation(&self, machine_id: &str, claim: &Weak<AllocationClaim>) {
         let mut allocations = self.uncommitted_allocations.lock().unwrap();
         if allocations
@@ -3146,19 +3281,12 @@ impl Shared {
             return Ok(());
         };
         self.forget_uncommitted_allocation(&allocation.machine_id, &claim);
-        if allocation.committed.into_inner() {
+        if allocation.committed.load(Ordering::Acquire) {
             return Ok(());
         }
-        let path = resource_slot_path(&self.config.state_root, allocation.slot);
         // The slot number can be reused. The open claim pins the identity of
         // this allocation even if it was replaced while egress was initialized.
-        let current = match tokio::fs::metadata(path).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let claim = allocation.file.metadata()?;
-        if (current.dev(), current.ino()) == (claim.dev(), claim.ino()) {
+        if allocation.owns_slot(&self.config.state_root)? {
             self.teardown_machine(&allocation.machine_id).await?;
         }
         Ok(())
@@ -3581,16 +3709,20 @@ impl Shared {
         machine_id: &str,
         record: Option<MachineRecord>,
     ) -> Result<()> {
-        self.pending_machine_teardowns
-            .lock()
-            .unwrap()
-            .entry(machine_id.to_owned())
-            .or_insert(record);
+        self.mark_teardown_pending(machine_id, record);
         let result = self.finish_machine_teardown(machine_id).await;
         if result.is_err() {
             self.retry_machine_teardown(machine_id.to_owned());
         }
         result
+    }
+
+    fn mark_teardown_pending(&self, machine_id: &str, record: Option<MachineRecord>) {
+        self.pending_machine_teardowns
+            .lock()
+            .unwrap()
+            .entry(machine_id.to_owned())
+            .or_insert(record);
     }
 
     async fn finish_machine_teardown(self: &Arc<Self>, machine_id: &str) -> Result<()> {
@@ -4122,6 +4254,44 @@ fn workspace_disk(config: &FirecrackerConfig, id: &str) -> PathBuf {
         .state_root
         .join("workspaces")
         .join(format!("{id}.ext4"))
+}
+
+// A recovery marker is keyed by the sandbox family, so changing the spec or
+// dropping provider state cannot turn an expired workspace into a fresh one.
+fn workspace_restore_marker(state_root: &Path, family: &str) -> PathBuf {
+    state_root
+        .join("manifests")
+        .join(format!("{family}.restore-required"))
+}
+
+fn write_workspace_restore_requirement(path: &Path, workspace: &str) -> Result<()> {
+    let directory = path
+        .parent()
+        .context("missing workspace recovery directory")?;
+    let mut temporary = tempfile::Builder::new()
+        .suffix(".tmp")
+        .tempfile_in(directory)?;
+    temporary.write_all(workspace.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+fn clear_workspace_restore_requirement(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            let directory = path
+                .parent()
+                .context("missing workspace recovery directory")?;
+            if let Err(error) = File::open(directory).and_then(|directory| directory.sync_all()) {
+                tracing::warn!(%error, path = %path.display(), "could not sync workspace recovery marker removal");
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("clearing Firecracker workspace recovery requirement"),
+    }
 }
 
 fn machine_id(sandbox_id: &str, spec_hash: &str) -> String {

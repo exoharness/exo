@@ -1771,6 +1771,97 @@ async fn native_external_restore_rolls_back_failed_egress() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
+async fn native_expired_external_workspace_recovers_from_checkpoint() -> Result<()> {
+    let temp = tempfile::Builder::new().prefix("x").tempdir()?;
+    let image = std::env::var("FIRECRACKER_IMAGE")?;
+    let config = config(temp.path(), &image);
+    let backend = FirecrackerSandboxBackend::new(config.clone()).await?;
+    let result = async {
+        let mut request = native_request(&config, "expired-external-workspace", &image)?;
+        let source = backend.acquire(request.clone()).await?;
+        shell(&source, "printf checkpoint > /workspace/proof").await?;
+        let snapshot = backend
+            .suspend(request.clone(), SnapshotKind::Filesystem)
+            .await?;
+        let view = backend.filesystem_snapshot(snapshot.clone()).await?;
+        let workspace = view
+            .disks
+            .iter()
+            .find(|disk| disk.role == DiskRole::Workspace)
+            .and_then(|disk| disk.file.as_deref())
+            .context("missing captured workspace")?;
+        let disk = SnapshotOnlyDisk::new(workspace, temp.path(), None)?;
+        let registration = backend
+            .register_filesystem_disk_bindings(
+                request.sandbox_id.clone(),
+                Some(snapshot.clone()),
+                vec![binding(DiskRole::Workspace, &disk)],
+            )
+            .await?;
+        let mut expiring = request.clone();
+        expiring.lifecycle.idle_ttl = Some(Duration::ZERO);
+        let restored = backend
+            .acquire_from_snapshot(expiring, snapshot.clone())
+            .await?;
+        drop(registration);
+        request.spec.image = restored.effective_image().context("effective image")?;
+        request.provider_state = restored.provider_state();
+        backend.reap_expired_machines().await?;
+        assert_eq!(disk.detaches.load(Ordering::SeqCst), 1);
+        let marker = workspace_restore_marker(
+            &config.state_root,
+            &sandbox_lifecycle_key(&request.sandbox_id),
+        );
+        let error = backend
+            .acquire(request.clone())
+            .await
+            .err()
+            .context("ordinary acquire bypassed recovery")?;
+        assert!(
+            error
+                .to_string()
+                .contains("requires a filesystem checkpoint restore"),
+            "{error:#}"
+        );
+
+        let mut protected = request.clone();
+        protected.policy = SandboxNetworkPolicy::Limited {
+            allowed_hosts: vec!["example.com".into()],
+        }
+        .into();
+        *backend.shared.egress_init_fault.lock().unwrap() = Some(EgressInitFault {
+            stop_pid_override: None,
+        });
+        let error = backend
+            .acquire_from_snapshot(protected, snapshot.clone())
+            .await
+            .err()
+            .context("egress initialization succeeded")?;
+        assert!(
+            error.to_string().contains("invalid proxy source address"),
+            "{error:#}"
+        );
+        assert!(marker.is_file());
+
+        let recovered = backend
+            .acquire_from_snapshot(request.clone(), snapshot)
+            .await?;
+        assert!(!marker.exists());
+        request.provider_state = recovered.provider_state();
+        let retry = backend.acquire(request).await?;
+        assert_eq!(retry.id(), recovered.id());
+        assert_eq!(shell(&retry, "cat /workspace/proof").await?, "checkpoint");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let cleanup = backend.terminate_all().await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires Linux root, KVM, loop devices and XFS TMPDIR"]
 async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
     use std::num::NonZeroU64;
 

@@ -1211,10 +1211,21 @@ impl FirecrackerSandboxBackend {
     /// own the sandbox lifecycle and have fenced any replacement allocation.
     pub async fn delete_detached_workspace(&self, sandbox_id: &str, name: &str) -> Result<()> {
         let guard = self.shared.lifecycle_locks.lock_sandbox(sandbox_id).await;
-        let path = workspace_disk(&self.shared.config, &workspace_id(sandbox_id, name));
+        let workspace = workspace_id(sandbox_id, name);
+        let path = workspace_disk(&self.shared.config, &workspace);
+        let marker = workspace_restore_marker(
+            &self.shared.config.state_root,
+            &sandbox_lifecycle_key(sandbox_id),
+        );
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             remove_workspace_disk(&path, None)?;
+            match fs::read_to_string(&marker) {
+                Ok(saved) if saved == workspace => clear_workspace_restore_requirement(&marker)?,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
             Ok(())
         })
         .await?
@@ -1487,6 +1498,33 @@ impl FirecrackerSandboxBackend {
             .lifecycle_locks
             .lock_sandbox(&resolved.sandbox_id)
             .await;
+        let marker = workspace_restore_marker(
+            &self.shared.config.state_root,
+            &sandbox_lifecycle_key(&resolved.sandbox_id),
+        );
+        let workspace_marker = match tokio::fs::read_to_string(&marker).await {
+            Ok(saved) => {
+                if template
+                    || !resolved
+                        .spec
+                        .durable_file_systems
+                        .first()
+                        .is_some_and(|workspace| {
+                            workspace_id(&resolved.sandbox_id, &workspace.name) == saved
+                        })
+                {
+                    return Err(crate::SandboxFailure::InvalidRequest {
+                        message:
+                            "filesystem checkpoint must restore the expired external workspace"
+                                .into(),
+                    }
+                    .into());
+                }
+                Some(marker)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
         self.shared.finish_machine_teardown(&id).await?;
         for record in self.shared.machine_family(&resolved.sandbox_id).await? {
             if self.shared.machine_teardown_pending(&record.machine_id) {
@@ -1519,55 +1557,66 @@ impl FirecrackerSandboxBackend {
                     .map_or_else(Vec::new, |disks| disks.roles()),
             )
             .await?;
-        acquisition.arm(&record, claim);
-        if let Some(attached) = &attached {
-            self.shared
-                .active_filesystem_disks
-                .lock()
-                .expect("filesystem disks poisoned")
-                .insert(id.clone(), Arc::clone(attached));
-        }
-        let config = self.shared.config.clone();
-        let request_for_disks = resolved.clone();
-        let capture_for_disks = Arc::clone(&capture);
-        let disks = tokio::task::spawn_blocking(move || {
-            install_disks(
-                &config,
-                &record,
-                &request_for_disks,
-                &capture_for_disks,
-                template,
-                attached.as_deref(),
-            )
-        })
-        .await
-        .map_err(anyhow::Error::from)??;
-        let preparation = if template {
-            DiskPreparation::Fresh
-        } else {
-            DiskPreparation::Staged
-        };
-        let mut handle = self
-            .acquire_resolved_locked(
-                resolved,
-                spec_hash,
-                id,
-                Some(reservation),
-                preparation,
-                acquisition,
-            )
-            .await?;
-        if let Some(egress) = egress {
-            self.shared
-                .initialize_egress_locked(&mut handle, egress)
+        acquisition.arm(
+            &record,
+            claim,
+            Some(StagedRestore {
+                workspace_marker,
+                ..Default::default()
+            }),
+        );
+        let result = async {
+            if let Some(attached) = &attached {
+                self.shared
+                    .active_filesystem_disks
+                    .lock()
+                    .expect("filesystem disks poisoned")
+                    .insert(id.clone(), Arc::clone(attached));
+            }
+            let config = self.shared.config.clone();
+            let request_for_disks = resolved.clone();
+            let capture_for_disks = Arc::clone(&capture);
+            let disks = tokio::task::spawn_blocking(move || {
+                install_disks(
+                    &config,
+                    &record,
+                    &request_for_disks,
+                    &capture_for_disks,
+                    template,
+                    attached.as_deref(),
+                )
+            })
+            .await
+            .map_err(anyhow::Error::from)??;
+            let preparation = if template {
+                DiskPreparation::Fresh
+            } else {
+                DiskPreparation::Staged
+            };
+            let mut handle = self
+                .acquire_resolved_locked(
+                    resolved,
+                    spec_hash,
+                    id,
+                    Some(reservation),
+                    preparation,
+                    acquisition,
+                )
                 .await?;
+            if let Some(egress) = egress {
+                self.shared
+                    .initialize_egress_locked(&mut handle, egress)
+                    .await?;
+            }
+            if !disks.targets.is_empty() {
+                tokio::task::spawn_blocking(move || disks.commit())
+                    .await
+                    .map_err(anyhow::Error::from)??;
+            }
+            Ok(handle)
         }
-        if !disks.targets.is_empty() {
-            tokio::task::spawn_blocking(move || disks.commit())
-                .await
-                .map_err(anyhow::Error::from)??;
-        }
-        Ok(handle)
+        .await;
+        acquisition.finish_restore(result)
     }
 }
 
