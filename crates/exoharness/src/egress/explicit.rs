@@ -65,6 +65,51 @@ async fn pinned_https_upstream_is_limited_to_one_host_and_port() -> Result<()> {
 }
 
 impl ProxySession {
+    fn intercepted_host(&mut self, host: &str) -> Result<(&mut State, String)> {
+        let host = canonical_egress_host(host)?;
+        let state = Arc::get_mut(&mut self.state)
+            .context("configure upstreams before sharing the proxy session")?;
+        ensure!(
+            state.hosts.contains(&host),
+            "upstream must be intercepted by the proxy policy"
+        );
+        Ok((state, host))
+    }
+
+    /// Route an intercepted HTTPS host to a private HTTP/1.1 service. The proxy
+    /// terminates TLS and opens a fresh stream per request. The stream receives
+    /// credentials authorized for this host. Connection failures never fall back to DNS.
+    ///
+    /// ```
+    /// # use anyhow::Context;
+    /// # use exoharness::{egress::ProxySession, ManagedSandboxHandle};
+    /// # use std::sync::Arc;
+    /// # fn route(session: ProxySession, service: Arc<dyn ManagedSandboxHandle>) -> anyhow::Result<ProxySession> {
+    /// session.with_http_stream("calendar.test", move || {
+    ///     let service = service.clone();
+    ///     async move { service.connect_tcp(8080).await?.context("calendar unavailable") }
+    /// })
+    /// # }
+    /// ```
+    pub fn with_http_stream<F>(
+        mut self,
+        host: &str,
+        connect: impl Fn() -> F + Send + Sync + 'static,
+    ) -> Result<Self>
+    where
+        F: Future<Output = Result<crate::BoxSandboxTcpStream>> + Send + 'static,
+    {
+        let (state, host) = self.intercepted_host(host)?;
+        ensure!(
+            !state.http_streams.contains_key(&host),
+            "duplicate HTTP stream host"
+        );
+        state
+            .http_streams
+            .insert(host, Box::new(move || Box::pin(connect())));
+        Ok(self)
+    }
+
     /// Pins a single policy-authorized hostname to private HTTPS addresses chosen
     /// by the trusted proxy authorizer. TLS still verifies the requested hostname.
     pub fn with_pinned_https_upstream(
@@ -74,36 +119,10 @@ impl ProxySession {
         root_certificate: Option<reqwest::Certificate>,
     ) -> Result<Self> {
         ensure!(
-            !host.is_empty()
-                && host.parse::<std::net::IpAddr>().is_err()
-                && host.split('.').all(|label| {
-                    !label.is_empty()
-                        && label.len() <= 63
-                        && label
-                            .as_bytes()
-                            .first()
-                            .is_some_and(u8::is_ascii_alphanumeric)
-                        && label
-                            .as_bytes()
-                            .last()
-                            .is_some_and(u8::is_ascii_alphanumeric)
-                        && label
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                }),
-            "pinned HTTPS upstream requires a DNS hostname"
-        );
-        ensure!(
             !addresses.is_empty() && addresses.iter().all(Ipv4Addr::is_private),
             "pinned HTTPS upstream requires private IPv4 addresses"
         );
-        let state = Arc::get_mut(&mut self.state)
-            .context("pinned HTTPS upstream must be set before sharing the proxy session")?;
-        let host = host.to_ascii_lowercase();
-        ensure!(
-            state.hosts.contains(&host),
-            "pinned HTTPS upstream must be intercepted by the proxy policy"
-        );
+        let (state, host) = self.intercepted_host(host)?;
         state.upstream = Arc::new(PinnedHttpsUpstream {
             host,
             addresses: addresses

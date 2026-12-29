@@ -2348,6 +2348,16 @@ struct TestProxyAuthorizer {
 }
 
 impl TestProxyAuthorizer {
+    fn client(&self, address: SocketAddr, password: &str) -> Result<reqwest::Client> {
+        Ok(reqwest::Client::builder()
+            .proxy(
+                reqwest::Proxy::https(format!("http://{address}"))?.basic_auth("sandbox", password),
+            )
+            .add_root_certificate(reqwest::Certificate::from_pem(self.ca_pem.as_bytes())?)
+            .timeout(Duration::from_secs(5))
+            .build()?)
+    }
+
     fn new(upstream: &Upstream) -> Result<Arc<Self>> {
         let (ca_pem, tls) = tls_configuration(vec!["api.test".into(), "public.test".into()])?;
         let mut sessions = HashMap::new();
@@ -2487,15 +2497,7 @@ async fn hosted_proxy_selects_and_isolates_sessions_on_one_listener() -> Result<
         ("first", "authenticated-v1"),
         ("second", "authenticated-v2"),
     ] {
-        let client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::all(format!(
-                "http://sandbox:{password}@{address}"
-            ))?)
-            .add_root_certificate(reqwest::Certificate::from_pem(
-                authorizer.ca_pem.as_bytes(),
-            )?)
-            .timeout(Duration::from_secs(5))
-            .build()?;
+        let client = authorizer.client(address, password)?;
         let session = &authorizer.sessions[password];
         assert_eq!(
             client
@@ -2529,6 +2531,118 @@ async fn hosted_proxy_selects_and_isolates_sessions_on_one_listener() -> Result<
                 .is_err()
         );
     }
+    cancel.cancel();
+    server.await??;
+    Ok(())
+}
+
+async fn worker_proxy(config: ExternalProxyConfig, policy: &EgressPolicy) -> Result<EgressProxy> {
+    let state = State::with_external_proxy(identity("worker"), policy.clone(), config)?;
+    assert!(state.resolver.is_none());
+    let transport = Arc::new(
+        LocalEgressTransport::with_config(
+            crate::EgressListenConfig {
+                bind_address: host_ip()?,
+                advertised_address: host_ip()?,
+                http_port: 0,
+                https_port: 0,
+                dns_port: 0,
+            },
+            &["api.test".into()],
+        )
+        .await?,
+    );
+    let proxy =
+        EgressProxy::start_with_transport(transport, state, CancellationToken::new()).await?;
+    proxy.bind_source(host_ip()?).await?;
+    Ok(proxy)
+}
+
+#[tokio::test]
+async fn hosted_proxy_routes_private_streams_by_session_without_dns_fallback() -> Result<()> {
+    let upstream = Upstream::start().await?;
+    let mut authorizer = TestProxyAuthorizer::new(&upstream)?;
+    let sessions = &mut Arc::get_mut(&mut authorizer).unwrap().sessions;
+    let (accept, mut incoming) = mpsc::unbounded_channel();
+    let first = sessions
+        .remove("first")
+        .unwrap()
+        .with_http_stream("API.test", move || {
+            let (client, server) = tokio::io::duplex(4096);
+            accept.send(server).unwrap();
+            async move { Ok(Box::pin(client) as crate::BoxSandboxTcpStream) }
+        })?
+        .with_http_stream("public.test", || async { bail!("service stopped") })?;
+    sessions.insert("first".into(), first);
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn(serve_connect_proxy(
+        listener,
+        authorizer.clone(),
+        cancel.clone(),
+    ));
+    let placeholder = &authorizer.sessions["first"].state.bindings[0].placeholder;
+    let worker = worker_proxy(
+        ExternalProxyConfig {
+            url: format!("http://{address}").parse()?,
+            username: "sandbox".into(),
+            password: "first".into(),
+            ca_pem: authorizer.ca_pem.clone(),
+            environment: HashMap::from([("TEST_API_KEY".into(), placeholder.clone())]),
+            credential_authorizations: HashMap::new(),
+        },
+        &policy(),
+    )
+    .await?;
+    let first = authorizer.client(address, "first")?;
+    for caller in [first.clone(), client(&worker)?] {
+        let request = async {
+            let mut response = caller
+                .post("https://api.test/messages?cursor=1")
+                .bearer_auth(placeholder)
+                .body("hello")
+                .send()
+                .await?;
+            assert_eq!(response.chunk().await?.unwrap(), "hello");
+            Ok::<_, anyhow::Error>(())
+        };
+        let service = async {
+            let stream = incoming.recv().await.unwrap();
+            let echo = service_fn(|request: Request<Incoming>| async move {
+                use futures::StreamExt;
+                assert_eq!(request.method(), Method::POST);
+                assert_eq!(request.uri(), "/messages?cursor=1");
+                assert_eq!(request.headers()[HOST], "api.test");
+                assert_eq!(request.headers()["authorization"], "Bearer canary-v1");
+                assert!(!request.headers().contains_key("proxy-authorization"));
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                let stream = futures::stream::iter([Ok::<_, Infallible>(Frame::data(body))])
+                    .chain(futures::stream::pending());
+                Ok::<_, Infallible>(Response::new(StreamBody::new(stream)))
+            });
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), echo)
+                .await
+        };
+        tokio::select! {
+            result = request => result?,
+            result = service => panic!("stream ended before the first chunk arrived: {result:?}"),
+        }
+    }
+    worker.shutdown().await?;
+    let failed = first.get("https://public.test/auth").send().await?;
+    assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(upstream.connections.load(Ordering::SeqCst), 0);
+
+    let other = authorizer
+        .client(address, "second")?
+        .get("https://api.test/auth")
+        .send()
+        .await?;
+    assert_eq!(other.text().await?, "anonymous");
+    assert_eq!(upstream.connections.load(Ordering::SeqCst), 1);
     cancel.cancel();
     server.await??;
     Ok(())
@@ -3087,24 +3201,7 @@ async fn native_tls_uses_the_external_proxys_identity_and_credential_resolver() 
         if !credentials {
             policy.credentials.clear();
         }
-        let state = State::with_external_proxy(identity("worker"), policy.clone(), config.clone())?;
-        assert!(state.resolver.is_none());
-        let transport = Arc::new(
-            LocalEgressTransport::with_config(
-                crate::EgressListenConfig {
-                    bind_address: host_ip()?,
-                    advertised_address: host_ip()?,
-                    http_port: 0,
-                    https_port: 0,
-                    dns_port: 0,
-                },
-                &["api.test".into()],
-            )
-            .await?,
-        );
-        let proxy =
-            EgressProxy::start_with_transport(transport, state, CancellationToken::new()).await?;
-        proxy.bind_source(host_ip()?).await?;
+        let proxy = worker_proxy(config.clone(), &policy).await?;
         assert_eq!(proxy.ca_pem(), authorizer.ca_pem);
         assert_eq!(proxy.environment().get("TEST_API_KEY"), Some(&placeholder));
         let mut request = client(&proxy)?
