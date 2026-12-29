@@ -52,6 +52,10 @@ use crate::sandbox::{
 };
 use crate::{SandboxAttachment, SandboxResult};
 
+/// Records a machine's local image, because `machine ls` does not report it.
+#[cfg(unix)]
+const IMAGE_LABEL: &str = "exo.image";
+
 /// Default binary name; overridable with `SMOLVM_BIN` for a non-PATH install.
 const SMOLVM_BIN_ENV: &str = "SMOLVM_BIN";
 const DEFAULT_SMOLVM_BIN: &str = "smolvm";
@@ -172,6 +176,11 @@ enum MachineSource<'a> {
     Image(&'a str),
     #[cfg(unix)]
     Pack(&'a Path),
+    #[cfg(unix)]
+    Disks {
+        directory: &'a Path,
+        source: &'a filesystem::DiskSource,
+    },
 }
 
 impl SmolvmSandboxBackend {
@@ -524,8 +533,26 @@ impl SmolvmSandboxBackend {
             MachineSource::Image(image) => create.arg("--image").arg(image),
             #[cfg(unix)]
             MachineSource::Pack(pack) => create.arg("--from").arg(pack),
+            #[cfg(unix)]
+            MachineSource::Disks { source, .. } => create.arg("--image").arg(&source.image),
         };
         self.stamp_labels(&mut create, &request.sandbox_id).await;
+        // A capture reads this to learn which image the machine's disks depend on.
+        #[cfg(unix)]
+        if self.labels_supported().await {
+            let image = match source {
+                MachineSource::Image(image) => {
+                    is_local_image_ref(image).then(|| std::path::absolute(image))
+                }
+                MachineSource::Pack(_) => None,
+                MachineSource::Disks { source, .. } => Some(Ok(source.image.clone())),
+            };
+            if let Some(image) = image {
+                create
+                    .arg("--label")
+                    .arg(format!("{IMAGE_LABEL}={}", image?.display()));
+            }
+        }
         let boot_policy = if egress.is_some() {
             SandboxNetworkPolicy::Unrestricted.into()
         } else {
@@ -566,12 +593,36 @@ impl SmolvmSandboxBackend {
         }
 
         let started = async {
-            let mut start = Command::new(binary);
-            start.arg("machine").arg("start").arg("--name").arg(name);
-            if let Some(egress) = &egress {
-                egress.proxy.configure(&mut start);
+            let start = || {
+                let mut start = Command::new(binary);
+                start.arg("machine").arg("start").arg("--name").arg(name);
+                if let Some(egress) = &egress {
+                    egress.proxy.configure(&mut start);
+                }
+                start
+            };
+            #[cfg(unix)]
+            if let MachineSource::Disks { directory, source } = source {
+                let target = machine_directory(binary, name).await?;
+                let directory = directory.to_owned();
+                tokio::task::spawn_blocking(move || filesystem::clone_disks(&directory, &target))
+                    .await??;
+                if source.machine != name {
+                    run_checked(start(), "smolvm machine start").await?;
+                    let mut rename = Command::new(binary);
+                    rename
+                        .args(["machine", "exec", "--name", name, "--"])
+                        .args(["/bin/sh", "-ec", RENAME_ROOT, "sh"])
+                        .arg(root_changes(&source.machine))
+                        .arg(root_changes(name));
+                    run_checked(rename, "moving the restored root filesystem").await?;
+                    stop_machine(binary, name).await?;
+                }
             }
-            let output = start.output().await.context("spawn smolvm machine start")?;
+            let output = start()
+                .output()
+                .await
+                .context("spawn smolvm machine start")?;
             let stderr = String::from_utf8_lossy(&output.stderr);
             ensure!(
                 output.status.success()
@@ -646,17 +697,18 @@ impl SmolvmSandboxBackend {
             );
         }
 
-        let (pack_path, capture) = if payload.format == SnapshotFormat::SmolvmFilesystemRef {
+        let (artifact, capture) = if payload.format == SnapshotFormat::SmolvmFilesystemRef {
             let manifest = filesystem::Manifest::parse(&payload)?;
             let root = self.snapshot_root.clone();
             let manifest_for_open = manifest.clone();
             let lease =
                 tokio::task::spawn_blocking(move || filesystem::open(&root, &manifest_for_open))
                     .await??;
-            (
-                lease.directory.join("machine.smolmachine"),
-                Some((manifest, Arc::new(lease))),
-            )
+            let artifact = match &manifest.disks {
+                Some(source) => source.image.clone(),
+                None => lease.directory.join("machine.smolmachine"),
+            };
+            (artifact, Some((manifest, Arc::new(lease))))
         } else {
             #[derive(Deserialize)]
             struct LegacyManifest {
@@ -673,7 +725,7 @@ impl SmolvmSandboxBackend {
             );
             (manifest.pack_path, None)
         };
-        reject_unsupported_spec(&request.spec, &request.policy, &pack_path.to_string_lossy())?;
+        reject_unsupported_spec(&request.spec, &request.policy, &artifact.to_string_lossy())?;
         let machine = machine_name(request.sandbox_id.as_str());
         let machine_guard =
             Arc::new(filesystem::lock_machine(&self.snapshot_root, &machine).await?);
@@ -725,7 +777,19 @@ impl SmolvmSandboxBackend {
                         .ensure_machine_started(
                             &machine,
                             request,
-                            MachineSource::Pack(&pack_path),
+                            match &capture {
+                                Some((
+                                    filesystem::Manifest {
+                                        disks: Some(source),
+                                        ..
+                                    },
+                                    lease,
+                                )) => MachineSource::Disks {
+                                    directory: &lease.directory,
+                                    source,
+                                },
+                                Some(_) | None => MachineSource::Pack(&artifact),
+                            },
                             egress,
                         )
                         .await?)
@@ -891,6 +955,28 @@ async fn listed_machines(binary: &Path) -> Result<Vec<ListedMachine>> {
         );
     }
     serde_json::from_slice(&output.stdout).context("parse smolvm machine ls --json")
+}
+
+/// Where smolvm keeps a machine's root filesystem changes on its storage disk.
+#[cfg(unix)]
+fn root_changes(machine: &str) -> String {
+    format!("/storage/overlays/persistent-{machine}")
+}
+
+/// Gives a machine the root filesystem changes saved under another machine's name. The
+/// running root filesystem keeps using the renamed directory until the machine restarts.
+#[cfg(unix)]
+const RENAME_ROOT: &str = r#"rm -rf -- "$2.unused"
+mv -- "$2" "$2.unused"
+mv -- "$1" "$2"
+sync"#;
+
+#[cfg(unix)]
+async fn machine_directory(binary: &Path, name: &str) -> Result<PathBuf> {
+    let mut command = Command::new(binary);
+    command.args(["machine", "data-dir", "--name", name]);
+    let output = run_checked(command, "smolvm machine data-dir").await?;
+    Ok(PathBuf::from(output.trim()))
 }
 
 async fn stop_machine(binary: &Path, name: &str) -> Result<()> {
@@ -1493,38 +1579,64 @@ impl ManagedSandboxHandle for SmolvmWarmHandle {
                 tokio::task::spawn_blocking(move || filesystem::staging_directory(&root, budget))
                     .await
                     .map_err(anyhow::Error::from)??;
+            let disks = handle.disk_source().await?;
             let mut stop = Command::new(&handle.binary);
             stop.args(["machine", "stop", "--name", &handle.machine]);
             run_checked(stop, "smolvm machine stop").await?;
             let result = async {
-                let stub = staging.path().join("machine");
-                let mut pack = Command::new(&handle.binary);
-                pack.args([
-                    "pack",
-                    "create",
-                    "--from-vm",
-                    &handle.machine,
-                    "--include-workspace",
-                    "-o",
-                ])
-                .arg(&stub);
-                run_checked(pack, "smolvm filesystem pack")
-                    .await
-                    .map_err(|error| {
-                        if cli_says::storage_full(&error.to_string()) {
-                            anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOSPC))
-                                .context(error)
-                        } else {
-                            error
+                let disks = match disks {
+                    Some(source) => {
+                        let directory = machine_directory(&handle.binary, &handle.machine).await?;
+                        let target = staging.path().to_owned();
+                        let cloned = tokio::task::spawn_blocking(move || {
+                            filesystem::clone_disks(&directory, &target)
+                        })
+                        .await
+                        .map_err(anyhow::Error::from)?;
+                        match cloned {
+                            Ok(()) => Some(source),
+                            Err(error) => {
+                                tracing::warn!(
+                                    machine = %handle.machine,
+                                    error = %format!("{error:#}"),
+                                    "could not clone the machine's disks; packing the machine instead"
+                                );
+                                None
+                            }
                         }
-                    })?;
+                    }
+                    None => None,
+                };
+                if disks.is_none() {
+                    let stub = staging.path().join("machine");
+                    let mut pack = Command::new(&handle.binary);
+                    pack.args([
+                        "pack",
+                        "create",
+                        "--from-vm",
+                        &handle.machine,
+                        "--include-workspace",
+                        "-o",
+                    ])
+                    .arg(&stub);
+                    run_checked(pack, "smolvm filesystem pack")
+                        .await
+                        .map_err(|error| {
+                            if cli_says::storage_full(&error.to_string()) {
+                                anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOSPC))
+                                    .context(error)
+                            } else {
+                                error
+                            }
+                        })?;
+                }
                 let request = handle.request.clone();
                 let root = handle.snapshot_root.clone();
                 let guard = Arc::clone(&snapshot_guard);
                 tokio::task::spawn_blocking(move || {
                     let _guard = guard;
                     let _lease = staging_lease;
-                    filesystem::publish(&root, staging, &request, budget)
+                    filesystem::publish(&root, staging, &request, disks, budget)
                 })
                 .await
                 .map_err(anyhow::Error::from)?
@@ -1545,6 +1657,28 @@ impl ManagedSandboxHandle for SmolvmWarmHandle {
 
 #[cfg(unix)]
 impl SmolvmWarmHandle {
+    /// Describes the machine's disks, or returns `None` when a copy of them could not start
+    /// again. That is the case for machines restored from a pack, which have no other image.
+    async fn disk_source(&self) -> Result<Option<filesystem::DiskSource>> {
+        let Some(image) = listed_machines(&self.binary)
+            .await?
+            .into_iter()
+            .find(|machine| machine.name == self.machine)
+            .and_then(|mut machine| machine.labels.remove(IMAGE_LABEL))
+        else {
+            return Ok(None);
+        };
+        let mut check = Command::new(&self.binary);
+        check
+            .args(["machine", "exec", "--name", &self.machine, "--"])
+            .args(["test", "-d", &root_changes(&self.machine)]);
+        let check = check.output().await.context("spawn smolvm machine exec")?;
+        Ok(check.status.success().then(|| filesystem::DiskSource {
+            machine: self.machine.clone(),
+            image: image.into(),
+        }))
+    }
+
     fn validate_filesystem_snapshot(&self, kind: crate::SnapshotKind) -> Result<()> {
         ensure!(
             kind == crate::SnapshotKind::Filesystem,
@@ -2725,6 +2859,7 @@ esac"#
             &binary,
             r#"
 root=$(dirname "$0")
+[ "$1 $2" != 'machine ls' ] || { printf '[]'; exit 0; }
 printf '%s\n' "$1 $2" >> "$root/events"
 case "$1 $2" in
   'machine stop'|'machine start') exit 0;;
@@ -2801,6 +2936,7 @@ esac"#,
             r#"
 root=$(dirname "$0")
 case "$1 $2" in
+  'machine ls') printf '[]';;
   'machine stop') printf 'stop\n' >> "$root/events";;
   'pack create')
     mkdir "$root/packing" || exit 23

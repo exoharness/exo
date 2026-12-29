@@ -346,6 +346,13 @@ walking historical mount trees. Deleting a conversation or agent releases its
 retained captures before deleting their references. Busy captures or cleanup
 failures keep the owner metadata available for retry.
 
+A SmolVM capture stops the machine, clones its overlay and storage disks, and starts
+it again. The clones share unchanged blocks with the source. They hold only changes to
+the machine's local image, so the capture records the image's path and restore fails if
+the image is gone. Exo packs the whole machine with `smolvm pack create` instead when it
+uses a registry image, was itself restored from a pack, or when the filesystem cannot
+clone the disks. Packs do not need the image, but saving and restoring them is slower.
+
 SmolVM's `SmolvmBackendConfig::snapshot_root` configures retained capture storage.
 The harness uses `cache/smolvm/filesystem-snapshots`; standalone backends default
 beside `image_cache`, or to `.exo/smolvm/filesystem-snapshots`. These paths resolve

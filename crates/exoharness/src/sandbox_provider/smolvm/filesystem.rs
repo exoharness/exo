@@ -5,12 +5,27 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 
 const MAX_CAPTURE_MOUNTS: usize = 21;
+const DISKS: [&str; 2] = ["overlay.raw", "storage.raw"];
+/// Files that tell smolvm how it set up the disks beside them.
+const DISK_MARKERS: [&str; 3] = ["overlay.formatted", "storage.formatted", "storage.seed"];
+
+/// What a machine's copied disks need in order to start again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DiskSource {
+    /// The machine that the disks came from. Its name is part of a path on them.
+    pub machine: String,
+    /// The local image under the root filesystem. The disks hold only changes to it.
+    pub image: PathBuf,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Manifest {
     key: String,
     workdir: String,
     volumes: Vec<Volume>,
+    /// Absent in captures that hold a machine pack instead of its disks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disks: Option<DiskSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,10 +97,18 @@ pub(super) fn open(root: &Path, manifest: &Manifest) -> Result<Lease> {
         saved == *manifest,
         "capture manifest differs from published state"
     );
-    ensure!(
-        directory.join("machine.smolmachine").is_file(),
-        "filesystem pack is missing"
-    );
+    match &manifest.disks {
+        Some(source) => {
+            mount_image(&source.image)?;
+            for disk in DISKS {
+                ensure!(directory.join(disk).is_file(), "captured disk is missing");
+            }
+        }
+        None => ensure!(
+            directory.join("machine.smolmachine").is_file(),
+            "filesystem pack is missing"
+        ),
+    }
     for index in 0..manifest.volumes.len() {
         ensure!(
             directory.join(format!("volume-{index}")).is_dir(),
@@ -96,6 +119,45 @@ pub(super) fn open(root: &Path, manifest: &Manifest) -> Result<Lease> {
         directory,
         _lease: lease,
     })
+}
+
+/// Mounts the cached volume that holds an image, which a host restart unmounts.
+fn mount_image(image: &Path) -> Result<()> {
+    if !image.try_exists()?
+        && let Some(volume) = image
+            .ancestors()
+            .find(|path| path.join("volume.sparseimage").is_file())
+    {
+        crate::local_volume::mount_read_only(volume)?;
+    }
+    ensure!(
+        image.try_exists()?,
+        "the image that the capture depends on is missing: {}",
+        image.display()
+    );
+    Ok(())
+}
+
+/// Clones a stopped machine's disks into `target`, sharing unchanged blocks. Fails without
+/// leaving files behind when the filesystem cannot clone between the two directories.
+pub(super) fn clone_disks(source: &Path, target: &Path) -> Result<()> {
+    let result = DISKS.iter().chain(&DISK_MARKERS).try_for_each(|name| {
+        if DISK_MARKERS.contains(name) && !source.join(name).try_exists()? {
+            return Ok(());
+        }
+        crate::local_volume::clone_path(&source.join(name), &target.join(name))
+    });
+    if result.is_err() {
+        for name in DISKS.iter().chain(&DISK_MARKERS) {
+            match fs::remove_file(target.join(name)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error).context("removing partly cloned disks");
+                }
+                Ok(()) | Err(_) => {}
+            }
+        }
+    }
+    result
 }
 
 fn volume_root(path: &Path) -> Option<&Path> {
@@ -119,6 +181,7 @@ pub(super) fn publish(
     root: &Path,
     staging: tempfile::TempDir,
     request: &SandboxRequest,
+    disks: Option<DiskSource>,
     limit_bytes: u64,
 ) -> SandboxResult<SnapshotPayload> {
     let mut volumes = Vec::new();
@@ -150,6 +213,7 @@ pub(super) fn publish(
         key: uuid::Uuid::new_v4().simple().to_string(),
         workdir: request.spec.default_workdir.clone(),
         volumes,
+        disks,
     };
     let mut file = File::create(staging.path().join("manifest.json"))?;
     serde_json::to_writer(&mut file, &manifest)?;
@@ -532,7 +596,7 @@ esac"#
     ) -> Result<(crate::SandboxRequest, SnapshotPayload)> {
         let request = capture_request(mounts)?;
         let (staging, _lease) = staged_pack(root)?;
-        let payload = publish(root, staging, &request, TEST_BUDGET)?;
+        let payload = publish(root, staging, &request, None, TEST_BUDGET)?;
         Ok((request, payload))
     }
 
@@ -600,7 +664,13 @@ esac"#
             .write(true)
             .open(staging.path().join("machine.smolmachine"))?
             .set_len(1024 * 1024 * 1024)?;
-        let payload = publish(root.path(), staging, &capture_request(vec![])?, TEST_BUDGET)?;
+        let payload = publish(
+            root.path(),
+            staging,
+            &capture_request(vec![])?,
+            None,
+            TEST_BUDGET,
+        )?;
         drop(staging_lease);
         let lease = open(root.path(), &Manifest::parse(&payload)?)?;
         let expected = capture_store::allocated(&lease.directory)?;
@@ -625,6 +695,43 @@ esac"#
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_disk_clone_leaves_no_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::create_dir(&source)?;
+        fs::create_dir(&target)?;
+        fs::write(source.join(DISKS[0]), b"disk")?;
+        assert!(clone_disks(&source, &target).is_err());
+        assert_eq!(fs::read_dir(&target)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn disk_captures_require_the_image_they_were_made_from() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let captures = root.path().join("captures");
+        let image = root.path().join("image.tar");
+        fs::write(&image, b"image")?;
+        let (staging, staging_lease) = staging_directory(&captures, TEST_BUDGET)?;
+        for disk in DISKS {
+            fs::write(staging.path().join(disk), b"disk")?;
+        }
+        let source = DiskSource {
+            machine: "source".into(),
+            image: image.clone(),
+        };
+        let request = capture_request(vec![])?;
+        let payload = publish(&captures, staging, &request, Some(source), TEST_BUDGET)?;
+        drop(staging_lease);
+        let manifest = Manifest::parse(&payload)?;
+        open(&captures, &manifest)?;
+        fs::remove_file(image)?;
+        assert!(open(&captures, &manifest).is_err());
         Ok(())
     }
 
@@ -659,7 +766,7 @@ esac"#
         let root_for_publish = captures.clone();
         let publisher = std::thread::spawn(move || {
             let _lease = staging_lease;
-            publish(&root_for_publish, staging, &request, TEST_BUDGET)
+            publish(&root_for_publish, staging, &request, None, TEST_BUDGET)
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !directory.join("manifest.json").is_file() && std::time::Instant::now() < deadline {
