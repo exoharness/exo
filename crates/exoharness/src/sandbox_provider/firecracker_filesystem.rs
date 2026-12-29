@@ -626,6 +626,9 @@ struct FilesystemManifestMetadata {
     resource_grant: Option<SandboxResourceShape>,
     template: bool,
     key: String,
+    // Imports get a new local key. Recovery still identifies the original checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_checkpoint_key: Option<String>,
     sandbox_id: SandboxId,
     base_image_sha256: String,
     layout: FilesystemLayout,
@@ -693,6 +696,9 @@ impl FilesystemManifest {
             validate_resource_shape(grant)?;
         }
         validate_snapshot_key(&metadata.key)?;
+        if let Some(key) = &metadata.original_checkpoint_key {
+            validate_snapshot_key(key)?;
+        }
         validate_snapshot_key(&metadata.base_image_sha256)?;
         let layout = &metadata.layout;
         ensure!(
@@ -1301,7 +1307,11 @@ impl FirecrackerSandboxBackend {
     ) -> crate::SandboxResult<SnapshotPayload> {
         let config = self.shared.config.clone();
         tokio::task::spawn_blocking(move || {
-            manifest.metadata.key = new_capture_key();
+            let previous_key = std::mem::replace(&mut manifest.metadata.key, new_capture_key());
+            manifest
+                .metadata
+                .original_checkpoint_key
+                .get_or_insert(previous_key);
             manifest.metadata.source_workspace = None;
             let (temporary, _staging_lease) = manifest.staging_directory(&config)?;
             prepare_imported_base(
@@ -1469,7 +1479,12 @@ impl FirecrackerSandboxBackend {
         let mut resolved = prepare_request(request)?;
         validate_resource_shape(resolved.spec.resources.unwrap_or_default())?;
         let resource_grant = manifest.metadata.resource_grant;
-        let checkpoint_key = manifest.metadata.key.clone();
+        let checkpoint_key = manifest
+            .metadata
+            .original_checkpoint_key
+            .as_ref()
+            .unwrap_or(&manifest.metadata.key)
+            .clone();
         let shared = Arc::clone(&self.shared);
         let (capture, image) = tokio::task::spawn_blocking(move || {
             let capture = open_capture_manifest(&shared.config, &manifest)?;
@@ -1759,6 +1774,7 @@ pub(super) async fn snapshot_filesystem(
                     resource_grant: source_for_capture.live_resource_grant()?,
                     template,
                     key: new_capture_key(),
+                    original_checkpoint_key: None,
                     sandbox_id: request.sandbox_id,
                     base_image_sha256: capture_shared.base_image_digest(
                         &jail_root(&capture_shared.config, &source_for_capture.machine_id)

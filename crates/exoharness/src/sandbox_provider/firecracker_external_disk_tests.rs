@@ -1844,7 +1844,7 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
         let result: Result<()> = async {
             let controller = backend.as_ref().unwrap();
             let mut request = native_request(&config, "external-workspace", &image)?;
-            let snapshot =
+            let mut snapshot =
                 local_checkpoint(controller, &request, "printf checkpoint > /workspace/proof")
                     .await?;
             let view = controller.filesystem_snapshot(snapshot.clone()).await?;
@@ -1944,6 +1944,16 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
             assert!(marker.is_file());
 
             if matches!(loss, WorkspaceLoss::InterruptedRestore) {
+                let files = controller
+                    .filesystem_snapshot_files(snapshot.clone())
+                    .await?;
+                let first = controller
+                    .import_filesystem_snapshot(
+                        snapshot.clone(),
+                        files.base_image.clone(),
+                        files.disks.clone(),
+                    )
+                    .await?;
                 let acquisition = Arc::new(AcquisitionGuard {
                     shared: Arc::clone(&controller.shared),
                     claim: StdMutex::default(),
@@ -1951,7 +1961,7 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
                 let interrupted = controller
                     .acquire_filesystem_request(
                         FirecrackerRequest::from(request.clone()),
-                        snapshot.clone(),
+                        first.clone(),
                         None,
                         Arc::clone(&acquisition),
                     )
@@ -1962,6 +1972,7 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
                 let slot = resource_slot_path(&config.state_root, record.slot);
                 let pid_path = controller.shared.pid_path(&record.machine_id);
                 let pid = fs::read_to_string(&pid_path)?;
+                let different = interrupted.snapshot(SnapshotKind::Filesystem).await?;
                 // Drop the controller's claim without commit or rollback, as on a crash.
                 assert!(acquisition.claim.lock().unwrap().take().is_some());
                 drop((interrupted, acquisition));
@@ -1972,18 +1983,28 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
                     controller.acquire(request.clone()).await,
                     "requires a filesystem checkpoint restore",
                 )?;
+                assert_error_contains(
+                    controller
+                        .acquire_from_snapshot(request.clone(), different)
+                        .await,
+                    "filesystem restore target already has an allocation",
+                )?;
+                assert_eq!(fs::read_to_string(&pid_path)?, pid);
 
                 // A replacement slot with the same owner text is a different allocation.
                 let saved_slot = slot.with_extension("saved");
                 fs::rename(&slot, &saved_slot)?;
                 fs::copy(&saved_slot, &slot)?;
                 let retry = controller
-                    .acquire_from_snapshot(request.clone(), snapshot.clone())
+                    .acquire_from_snapshot(request.clone(), first)
                     .await;
                 fs::rename(saved_slot, slot)?;
                 assert_error_contains(retry, "no longer owns its resource slot")?;
                 assert_eq!(fs::read_to_string(pid_path)?, pid);
                 assert!(marker.is_file());
+                snapshot = controller
+                    .import_filesystem_snapshot(snapshot, files.base_image, files.disks)
+                    .await?;
             }
             let controller = backend.as_ref().unwrap();
             let recovered = controller
