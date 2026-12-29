@@ -70,6 +70,11 @@ impl State {
         }
         let host = canonical_egress_host(target.host_str().context("missing redirect host")?)?;
         self.check_port(443)?;
+        if self.http_streams.contains_key(&host) {
+            return Err(
+                anyhow!("cannot follow a download redirect to a private HTTP stream").into(),
+            );
+        }
         drop(response);
         // Only this upstream-provided URL bypasses the host allowlist. Using the
         // normal client keeps DNS filtering/pinning and disables redirects.
