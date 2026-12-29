@@ -1,16 +1,33 @@
 use super::*;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use std::collections::BTreeMap;
+use std::os::unix::fs::OpenOptionsExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 static CLAIMED_DEVICES: std::sync::LazyLock<StdMutex<HashSet<(u64, u64)>>> =
     std::sync::LazyLock::new(StdMutex::default);
-static CAPTURE_PARALLELISM: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::thread::available_parallelism()
-        .unwrap_or(NonZeroUsize::MIN)
-        .get()
+static CAPTURE_SLOTS: std::sync::LazyLock<Arc<Semaphore>> = std::sync::LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    Arc::new(Semaphore::new(cpus.get()))
 });
-static CAPTURE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(*CAPTURE_PARALLELISM)));
+
+async fn reserve_capture_slots(
+    slots: &Arc<Semaphore>,
+    jobs: usize,
+) -> Result<Vec<OwnedSemaphorePermit>> {
+    let first = Arc::clone(slots)
+        .acquire_owned()
+        .await
+        .context("reserving Firecracker filesystem capture capacity")?;
+    let mut permits = vec![first];
+    while permits.len() < jobs {
+        let Ok(spare) = Arc::clone(slots).try_acquire_owned() else {
+            break;
+        };
+        permits.push(spare);
+    }
+    Ok(permits)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,13 +169,13 @@ impl AttachedDisks {
         Ok(())
     }
 
-    async fn flush(self: &Arc<Self>) -> Result<()> {
+    async fn flush(self: &Arc<Self>, parallelism: usize) -> Result<()> {
         let jobs = (0..self.disks.len()).map(|index| {
             let disks = Arc::clone(self);
             async move { tokio::task::spawn_blocking(move || disks.disks[index].flush()).await? }
         });
         futures::stream::iter(jobs)
-            .buffer_unordered(*CAPTURE_PARALLELISM)
+            .buffer_unordered(parallelism.min(self.disks.len()))
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -176,38 +193,6 @@ impl AttachedDisks {
         for disk in &self.disks {
             disk.detach(true);
         }
-    }
-
-    async fn capture(
-        self: &Arc<Self>,
-        attempt_id: &str,
-        directory: &Path,
-        mut first_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    ) -> Result<Vec<DiskManifest>> {
-        let jobs = self.disks.iter().enumerate().map(|(index, disk)| {
-            let disks = Arc::clone(self);
-            let attempt = attempt_id.to_owned();
-            let destination = directory.join(disk.role.file_name(false));
-            let permit = first_permit.take();
-            async move {
-                let permit = match permit {
-                    Some(permit) => permit,
-                    None => Arc::clone(&CAPTURE_SLOTS).acquire_owned().await?,
-                };
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    let disk = &disks.disks[index];
-                    Ok(DiskManifest {
-                        role: disk.role,
-                        capacity: disk.capacity,
-                        capture: disk.capture(&attempt, &destination)?,
-                    })
-                })
-                .await?
-            }
-        });
-        // Collect all results before a failed attempt is rolled back.
-        futures::future::join_all(jobs).await.into_iter().collect()
     }
 }
 
@@ -299,9 +284,17 @@ impl AttachedDisk {
 
     fn install(&self, root: &Path, uid: u32) -> Result<()> {
         let jailed = root.join(self.role.file_name(false));
-        if let Some((backing, _, _)) = &self.backing {
+        if let Some((backing, device, inode)) = &self.backing {
             fs::hard_link(backing, &jailed)?;
-            fs::set_permissions(&jailed, Permissions::from_mode(0o600))?;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&jailed)?;
+            let metadata = file.metadata()?;
+            self.validate_backing(&metadata, *device, *inode)?;
+            if metadata.mode() & 0o7777 != 0o600 {
+                file.set_permissions(Permissions::from_mode(0o600))?;
+            }
         }
         install_block_device(
             self.owner.device_path(),
@@ -338,7 +331,7 @@ impl AttachedDisk {
             .context("flushing external block device before filesystem capture")
     }
 
-    fn capture(&self, attempt_id: &str, destination: &Path) -> Result<FirecrackerDiskCapture> {
+    fn capture(&self, attempt_id: &str, destination: &Path) -> Result<DiskManifest> {
         let capture = self.owner.capture(attempt_id, destination)?;
         capture.validate()?;
         if capture.has_file() {
@@ -349,7 +342,21 @@ impl AttachedDisk {
                 destination.display()
             );
         }
-        Ok(capture)
+        Ok(DiskManifest {
+            role: self.role,
+            capacity: self.capacity,
+            capture,
+        })
+    }
+
+    fn validate_backing(&self, metadata: &fs::Metadata, device: u64, inode: u64) -> Result<()> {
+        ensure!(
+            metadata.is_file()
+                && (metadata.dev(), metadata.ino(), metadata.len())
+                    == (device, inode, self.capacity),
+            "external filesystem backing was replaced"
+        );
+        Ok(())
     }
 
     fn validate(&self, jailed: &Path) -> Result<()> {
@@ -362,13 +369,7 @@ impl AttachedDisk {
         );
         if let Some((backing, device, inode)) = &self.backing {
             for path in [backing.as_path(), jailed] {
-                let metadata = fs::symlink_metadata(path)?;
-                ensure!(
-                    metadata.is_file()
-                        && (metadata.dev(), metadata.ino(), metadata.len())
-                            == (*device, *inode, self.capacity),
-                    "external filesystem backing was replaced"
-                );
+                self.validate_backing(&fs::symlink_metadata(path)?, *device, *inode)?;
             }
         }
         ensure!(
@@ -900,7 +901,7 @@ async fn capture_disks(
     manifest: FilesystemManifest,
     suspend: bool,
     attached: Option<Arc<AttachedDisks>>,
-    first_permit: tokio::sync::OwnedSemaphorePermit,
+    parallelism: usize,
 ) -> crate::SandboxResult<(SnapshotPayload, SnapshotLease)> {
     let workspace_requirement = if suspend {
         shared.external_workspace_requirement(
@@ -926,58 +927,37 @@ async fn capture_disks(
         .map_err(anyhow::Error::from)??;
     let captured_disks = async {
         if let Some(disks) = &attached {
-            disks.flush().await?;
+            disks.flush(parallelism).await?;
         }
-        let local_roles = manifest
-            .metadata
-            .layout
-            .disk_roles()
-            .filter(|role| !source.is_external_disk(*role))
-            .collect::<Vec<_>>();
-        let from = root.clone();
-        let to = temporary.path().to_owned();
-        let (local_permit, external_permit) = if local_roles.is_empty() {
-            (None, Some(first_permit))
-        } else {
-            (Some(first_permit), None)
-        };
-        let local = async {
-            let Some(permit) = local_permit else {
-                return Ok(Vec::new());
-            };
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                local_roles
-                    .into_iter()
-                    .map(|role| {
-                        let name = role.file_name(false);
-                        let destination = to.join(&name);
-                        copy_sparse_reflink(&from.join(&name), &destination).with_context(
-                            || format!("capturing required filesystem disk {name}"),
-                        )?;
-                        Ok(DiskManifest {
-                            role,
-                            capacity: fs::metadata(&destination)?.len(),
-                            capture: FirecrackerDiskCapture::CompleteFile,
-                        })
+        let jobs = manifest.metadata.layout.disk_roles().map(|role| {
+            let attached = attached.clone();
+            let attempt = manifest.metadata.key.clone();
+            let name = role.file_name(false);
+            let source = root.join(&name);
+            let destination = temporary.path().join(&name);
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    if let Some(disk) = attached.as_ref().and_then(|disks| disks.disk(role)) {
+                        return disk.capture(&attempt, &destination);
+                    }
+                    copy_sparse_reflink(&source, &destination)
+                        .with_context(|| format!("capturing required filesystem disk {name}"))?;
+                    Ok(DiskManifest {
+                        role,
+                        capacity: fs::metadata(&destination)?.len(),
+                        capture: FirecrackerDiskCapture::CompleteFile,
                     })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .await?
-        };
-        let external = async {
-            match &attached {
-                Some(disks) => {
-                    disks
-                        .capture(&manifest.metadata.key, temporary.path(), external_permit)
-                        .await
-                }
-                None => Ok(Vec::new()),
+                })
+                .await?
             }
-        };
-        let (local, external) = tokio::join!(local, external);
-        let mut disks = local?;
-        disks.extend(external?);
+        });
+        // Drain all jobs before reporting failure so rollback cannot race a provider capture.
+        let mut disks = futures::stream::iter(jobs)
+            .buffer_unordered(parallelism)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
         disks.sort_unstable_by_key(|disk| disk.role);
         Ok::<_, anyhow::Error>(disks)
     }
@@ -1236,35 +1216,25 @@ impl FirecrackerSandboxBackend {
         base_image: PathBuf,
         disks: Vec<(DiskRole, FirecrackerFilesystemImportDisk)>,
     ) -> crate::SandboxResult<SnapshotPayload> {
-        let manifest = FilesystemManifest::from_payload(&payload)?;
+        let mut manifest = FilesystemManifest::from_payload(&payload)?;
         let mut by_role = BTreeMap::new();
         for (role, disk) in disks {
             if by_role.insert(role, disk).is_some() {
                 return Err(anyhow!("duplicate filesystem import role: {role:?}").into());
             }
         }
-        let ordered = manifest
-            .disks
-            .iter()
-            .map(|saved| {
-                by_role
-                    .remove(&saved.role)
-                    .with_context(|| format!("missing filesystem import role: {:?}", saved.role))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(role) = by_role.keys().next() {
+        for saved in &manifest.disks {
+            if !by_role.contains_key(&saved.role) {
+                return Err(anyhow!("missing filesystem import role: {:?}", saved.role).into());
+            }
+        }
+        if by_role.len() != manifest.disks.len()
+            && let Some(role) = by_role
+                .keys()
+                .find(|role| !manifest.disks.iter().any(|saved| saved.role == **role))
+        {
             return Err(anyhow!("unknown filesystem import role: {role:?}").into());
         }
-        self.import_filesystem_manifest(manifest, base_image, ordered)
-            .await
-    }
-
-    async fn import_filesystem_manifest(
-        &self,
-        mut manifest: FilesystemManifest,
-        base_image: PathBuf,
-        disks: Vec<FirecrackerFilesystemImportDisk>,
-    ) -> crate::SandboxResult<SnapshotPayload> {
         let config = self.shared.config.clone();
         tokio::task::spawn_blocking(move || {
             let previous_key = std::mem::replace(&mut manifest.metadata.key, new_capture_key());
@@ -1280,7 +1250,10 @@ impl FirecrackerSandboxBackend {
                 &manifest.metadata.base_image_sha256,
                 &temporary.path().join("base.ext4"),
             )?;
-            for (disk, saved) in disks.into_iter().zip(&mut manifest.disks) {
+            for saved in &mut manifest.disks {
+                let disk = by_role
+                    .remove(&saved.role)
+                    .with_context(|| format!("missing filesystem import role: {:?}", saved.role))?;
                 let name = saved.role.file_name(false);
                 let capture = &mut saved.capture;
                 let file = match disk {
@@ -1503,10 +1476,11 @@ impl FirecrackerSandboxBackend {
                 && record.machine_id == id
                 && record.spec_hash == spec_hash
                 && record.workspace_id == workspace
-                && !record.has_external_disks()
+                && !record.is_external_disk(DiskRole::Workspace)
                 && let Some(recovery) = &record.workspace_recovery
                 && recovery.checkpoint_key == checkpoint_key
                 && self.shared.uncommitted_allocation(&id).is_none()
+                && !self.shared.has_active_filesystem_disks(&id)
             {
                 // The controller lock excludes an earlier controller. The persisted
                 // intent and slot identity distinguish its unfinished restore from a
@@ -1516,7 +1490,12 @@ impl FirecrackerSandboxBackend {
                     .await?;
                 self.shared.teardown_machine(&id, Some(record)).await?;
             } else if record.has_external_disks()
+                && (!needs_recovery || record.workspace_recovery.is_none())
                 && !self.shared.has_active_filesystem_disks(&record.machine_id)
+                && self
+                    .shared
+                    .uncommitted_allocation(&record.machine_id)
+                    .is_none()
                 && observe_machine_process(&self.shared.pid_path(&record.machine_id))?
                     == Some(false)
             {
@@ -1539,7 +1518,7 @@ impl FirecrackerSandboxBackend {
         let external_disks = attached
             .as_ref()
             .map_or_else(Vec::new, |disks| disks.roles());
-        let recovery = (needs_recovery && external_disks.is_empty())
+        let recovery = (needs_recovery && !external_disks.contains(&DiskRole::Workspace))
             .then_some(SnapshotMachineRecord::WorkspaceRecovery(checkpoint_key));
         let (record, claim) = self
             .shared
@@ -1707,10 +1686,12 @@ pub(super) async fn snapshot_filesystem(
                 .await?;
         }
         let layout = FilesystemLayout::from_spec(&request.spec);
-        let first_permit = Arc::clone(&CAPTURE_SLOTS)
-            .acquire_owned()
-            .await
-            .context("reserving Firecracker filesystem capture capacity")?;
+        let sync_count = layout.sync_paths().count();
+        let work = layout.disk_roles().count().max(sync_count);
+        // Keep capacity through sync, flush, and capture. A paused VM never waits
+        // for another permit, even when the worker can run only one job.
+        let permits = reserve_capture_slots(&CAPTURE_SLOTS, work).await?;
+        let parallelism = permits.len();
         if process_running(&shared.pid_path(&machine_id)) {
             let guest = GuestClient::new(
                 Arc::clone(&shared),
@@ -1722,9 +1703,11 @@ pub(super) async fn snapshot_filesystem(
                     .map(|path| guest.sync_filesystem(path))
                     .collect::<Vec<_>>(),
             )
-            .buffer_unordered(8)
-            .try_collect::<Vec<_>>()
+            .buffer_unordered(parallelism.min(sync_count))
+            .collect::<Vec<_>>()
             .await
+            .into_iter()
+            .collect::<Result<()>>()
             .context("syncing filesystem capture source")?;
         }
         let capture_shared = Arc::clone(&shared);
@@ -1750,7 +1733,8 @@ pub(super) async fn snapshot_filesystem(
         .await
         .map_err(anyhow::Error::from)??;
         let (payload, _capture_lease) =
-            capture_disks(&shared, &source, manifest, suspend, attached, first_permit).await?;
+            capture_disks(&shared, &source, manifest, suspend, attached, parallelism).await?;
+        drop(permits);
         if suspend {
             // The capture is published and the source is paused. Cleanup can
             // be retried independently if exit cannot be confirmed.

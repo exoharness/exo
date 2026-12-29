@@ -359,6 +359,24 @@ fn explicit_empty_capture_list_is_rejected() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn concurrent_captures_share_worker_slots() -> Result<()> {
+    let slots = Arc::new(Semaphore::new(2));
+    let first = reserve_capture_slots(&slots, 1).await?;
+    let second = reserve_capture_slots(&slots, 3).await?;
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1);
+    let mut waiting = std::pin::pin!(reserve_capture_slots(&slots, 3));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    drop(first);
+    let resumed = waiting.await?;
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(slots.available_permits(), 0);
+    drop((second, resumed));
+    assert_eq!(slots.available_permits(), 2);
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 pub(in super::super) fn native_request(
     config: &FirecrackerConfig,

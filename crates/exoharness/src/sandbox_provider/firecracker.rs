@@ -2015,6 +2015,26 @@ impl FirecrackerSandboxBackend {
                 )
                 .into());
             }
+            if fresh_disks
+                .as_ref()
+                .and_then(|disks| disks.workspace_capacity())
+                .is_some()
+                && let Some(workspace) = request.spec.durable_file_systems.first()
+            {
+                let path = workspace_disk(
+                    &self.shared.config,
+                    &workspace_id(&request.sandbox_id, &workspace.name),
+                );
+                match tokio::fs::symlink_metadata(path).await {
+                    Ok(_) => {
+                        return Err(crate::SandboxFailure::InvalidRequest {
+                            message: "attaching an external device to an existing workspace requires a filesystem checkpoint restore".into(),
+                        }.into());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             for record in family {
                 record.validate_replacement()?;
             }
@@ -3289,8 +3309,10 @@ impl Shared {
                 if !id.starts_with(&prefix) || path.extension().is_none_or(|ext| ext != "json") {
                     continue;
                 }
-                let record: MachineRecord = serde_json::from_reader(File::open(&path)?)
+                let bytes = fs::read(&path)
                     .with_context(|| format!("reading Firecracker manifest {}", path.display()))?;
+                let record: MachineRecord = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("decoding Firecracker manifest {}", path.display()))?;
                 ensure!(
                     record.machine_id == id,
                     "mismatched Firecracker manifest {}",
@@ -7128,6 +7150,8 @@ fn stop_machine_process_blocking(
     cgroup: &Path,
     timeout: Duration,
 ) -> Result<()> {
+    let started = Instant::now();
+    let remaining = || timeout.saturating_sub(started.elapsed());
     let pid = match fs::read_to_string(pid_path) {
         Ok(pid) => pid,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -7145,12 +7169,14 @@ fn stop_machine_process_blocking(
         .context("invalid Firecracker pid")?;
     let pidfd = match pidfd_open(rustix_pid, PidfdFlags::empty()) {
         Ok(pidfd) => pidfd,
-        Err(rustix::io::Errno::SRCH) => return ensure_firecracker_cgroup_empty(cgroup),
+        Err(rustix::io::Errno::SRCH) => {
+            return wait_for_firecracker_cgroup_empty(cgroup, remaining);
+        }
         Err(error) => return Err(error).context("opening Firecracker pidfd"),
     };
     let proc_dir = PathBuf::from(format!("/proc/{pid}"));
     if wait_for_pidfd(&pidfd, Duration::ZERO)? {
-        return ensure_firecracker_cgroup_empty(cgroup);
+        return wait_for_firecracker_cgroup_empty(cgroup, remaining);
     }
     let cmdline = fs::read(proc_dir.join("cmdline"))?;
     let arguments = cmdline
@@ -7175,23 +7201,42 @@ fn stop_machine_process_blocking(
     if !is_firecracker || !has_machine_id || !in_machine_cgroup {
         bail!("refusing to stop pid {pid}: it does not match Firecracker machine {machine_id}");
     }
-    if !signal_pidfd(&pidfd, Signal::KILL)? || wait_for_pidfd(&pidfd, timeout)? {
-        return ensure_firecracker_cgroup_empty(cgroup);
+    if !signal_pidfd(&pidfd, Signal::KILL)? || wait_for_pidfd(&pidfd, remaining())? {
+        return wait_for_firecracker_cgroup_empty(cgroup, remaining);
     }
     bail!("Firecracker process {pid} remained after SIGKILL")
 }
 
 fn ensure_firecracker_cgroup_empty(cgroup: &Path) -> Result<()> {
-    match fs::read_to_string(cgroup.join("cgroup.events")) {
-        Ok(events) => ensure!(
-            events.lines().any(|line| line == "populated 0"),
+    wait_for_firecracker_cgroup_empty(cgroup, || Duration::ZERO)
+}
+
+fn wait_for_firecracker_cgroup_empty(
+    cgroup: &Path,
+    remaining: impl Fn() -> Duration,
+) -> Result<()> {
+    let events = cgroup.join("cgroup.events");
+    loop {
+        let state = match fs::read_to_string(&events) {
+            Ok(state) => state,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && !cgroup.try_exists()? =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error).context("checking Firecracker cgroup"),
+        };
+        if state.lines().any(|line| line == "populated 0") {
+            return Ok(());
+        }
+        let time_left = remaining();
+        ensure!(
+            !time_left.is_zero() && state.lines().any(|line| line == "populated 1"),
             "cannot establish Firecracker exit: populated cgroup {}",
             cgroup.display()
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !cgroup.try_exists()? => {}
-        Err(error) => return Err(error).context("checking Firecracker cgroup"),
+        );
+        std::thread::sleep(time_left.min(Duration::from_millis(1)));
     }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]

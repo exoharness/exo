@@ -50,7 +50,7 @@ pub(super) fn read_manifest<M: DeserializeOwned>(directory: &Path) -> Result<M> 
         file.metadata()?.len() <= MAX_MANIFEST_BYTES as u64,
         "capture manifest exceeds its limit"
     );
-    Ok(serde_json::from_reader(file)?)
+    Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
 }
 
 pub(super) fn directories(root: &Path) -> Result<impl Iterator<Item = Result<PathBuf>>> {

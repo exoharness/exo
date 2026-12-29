@@ -955,22 +955,23 @@ async fn external_capture_and_detach_flush_buffered_host_writes() -> Result<()> 
     device.write_all_at(b"last write", 4096)?;
     let captured = root.path().join("captured");
     fs::create_dir(&captured)?;
-    attached.flush().await?;
+    let permits = reserve_capture_slots(&CAPTURE_SLOTS, 1).await?;
+    attached.flush(permits.len()).await?;
+    let destination = captured.join(DiskRole::Overlay.file_name(false));
+    let capture_path = destination.clone();
+    let capture_disks = Arc::clone(&attached);
     assert_eq!(
-        attached
-            .capture(
-                "attempt",
-                &captured,
-                Some(Arc::clone(&CAPTURE_SLOTS).acquire_owned().await?)
-            )
-            .await?,
-        vec![DiskManifest {
+        tokio::task::spawn_blocking(
+            move || capture_disks.disks[0].capture("attempt", &capture_path)
+        )
+        .await??,
+        DiskManifest {
             role: DiskRole::Overlay,
             capacity: size,
             capture: FirecrackerDiskCapture::CompleteFile
-        }],
+        },
     );
-    let destination = captured.join("overlay.ext4");
+    drop(permits);
     let mut bytes = [0; 10];
     File::open(destination)?.read_exact_at(&mut bytes, 4096)?;
     assert_eq!(&bytes, b"last write");
@@ -994,6 +995,14 @@ fn external_disk_rejects_a_device_larger_than_its_backing() -> Result<()> {
         .open(&disk.backing)?
         .set_len(size)?;
     assert!(AttachedDisk::open(disk.clone(), DiskRole::Overlay, Some(size)).is_err());
+    let file = OpenOptions::new().write(true).open(&disk.backing)?;
+    file.set_len(size * 2)?;
+    let identity = AttachedDisk::open(disk.clone(), DiskRole::Overlay, Some(size * 2))?;
+    fs::rename(&disk.backing, root.path().join("original"))?;
+    File::create(&disk.backing)?.set_len(size * 2)?;
+    fs::set_permissions(&disk.backing, Permissions::from_mode(0o640))?;
+    assert_error_contains(identity.install(root.path(), 65534), "backing was replaced")?;
+    assert_eq!(fs::symlink_metadata(&disk.backing)?.mode() & 0o777, 0o640);
     Ok(())
 }
 
@@ -1853,18 +1862,24 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
         Expiry,
         Stop,
         ControllerRestart,
-        InterruptedRestore,
+        InterruptedRestore { external_repo: bool },
     }
     for loss in [
         WorkspaceLoss::Expiry,
         WorkspaceLoss::Stop,
         WorkspaceLoss::ControllerRestart,
-        WorkspaceLoss::InterruptedRestore,
+        WorkspaceLoss::InterruptedRestore {
+            external_repo: false,
+        },
+        WorkspaceLoss::InterruptedRestore {
+            external_repo: true,
+        },
     ] {
         let temp = tempfile::Builder::new().prefix("x").tempdir()?;
         let image = std::env::var("FIRECRACKER_IMAGE")?;
         let config = config(temp.path(), &image);
         let mut backend = Some(FirecrackerSandboxBackend::new(config.clone()).await?);
+        let mut orphaned_disks = None;
         let result: Result<()> = async {
             let controller = backend.as_ref().unwrap();
             let mut request = native_request(&config, "external-workspace", &image)?;
@@ -1898,7 +1913,9 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
             let record = restored_machine(controller, restored.as_ref()).await?;
             match loss {
                 WorkspaceLoss::Expiry => controller.reap_expired_machines().await?,
-                WorkspaceLoss::Stop | WorkspaceLoss::InterruptedRestore => restored.stop().await?,
+                WorkspaceLoss::Stop | WorkspaceLoss::InterruptedRestore { .. } => {
+                    restored.stop().await?
+                }
                 WorkspaceLoss::ControllerRestart => {
                     controller.shutdown_external_filesystems().await?
                 }
@@ -1967,7 +1984,7 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
             }
             assert!(marker.is_file());
 
-            if matches!(loss, WorkspaceLoss::InterruptedRestore) {
+            let _retry_binding = if let WorkspaceLoss::InterruptedRestore { external_repo } = loss {
                 let files = controller.filesystem_snapshot(snapshot.clone()).await?;
                 let first = controller
                     .import_filesystem_snapshot_disks(
@@ -1976,6 +1993,26 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
                         materialized_imports(&files)?,
                     )
                     .await?;
+                let repo_file = files
+                    .disks
+                    .iter()
+                    .find(|disk| disk.role == DiskRole::Resource(0))
+                    .context("captured repo is missing")
+                    .and_then(captured_file)?;
+                let binding_guard = if external_repo {
+                    let repo = SnapshotOnlyDisk::new(repo_file, temp.path(), None)?;
+                    Some(
+                        controller
+                            .register_filesystem_disk_bindings(
+                                request.sandbox_id.clone(),
+                                Some(first.clone()),
+                                vec![binding(DiskRole::Resource(0), &repo)],
+                            )
+                            .await?,
+                    )
+                } else {
+                    None
+                };
                 let acquisition = Arc::new(AcquisitionGuard {
                     shared: Arc::clone(&controller.shared),
                     claim: StdMutex::default(),
@@ -1991,12 +2028,45 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
                 assert_eq!(interrupted.is_running().await?, Some(true));
                 assert!(marker.is_file());
                 let record = &interrupted.machine.record;
+                assert_eq!(record.has_external_disks(), external_repo);
+                assert!(!record.is_external_disk(DiskRole::Workspace));
+                let machine_id = record.machine_id.clone();
                 let slot = resource_slot_path(&config.state_root, record.slot);
-                let pid_path = controller.shared.pid_path(&record.machine_id);
+                let pid_path = controller.shared.pid_path(&machine_id);
                 let pid = fs::read_to_string(&pid_path)?;
-                let different = interrupted.snapshot(SnapshotKind::Filesystem).await?;
+                let different = if external_repo {
+                    let mut other = FilesystemManifest::from_payload(&snapshot)?;
+                    other.metadata.key = new_capture_key();
+                    controller
+                        .import_filesystem_snapshot_disks(
+                            other.payload()?,
+                            files.base_image.clone(),
+                            materialized_imports(&files)?,
+                        )
+                        .await?
+                } else {
+                    interrupted.snapshot(SnapshotKind::Filesystem).await?
+                };
                 // Drop the controller's claim without commit or rollback, as on a crash.
                 assert!(acquisition.claim.lock().unwrap().take().is_some());
+                if external_repo {
+                    assert_error_contains(
+                        controller
+                            .acquire_from_snapshot(request.clone(), first.clone())
+                            .await,
+                        "filesystem restore target already has an allocation",
+                    )?;
+                    // Keep the test's device server alive while bypassing the old controller's
+                    // graceful shutdown. The replacement controller has no active owner.
+                    orphaned_disks = controller
+                        .shared
+                        .active_filesystem_disks
+                        .lock()
+                        .unwrap()
+                        .remove(&machine_id);
+                    assert!(orphaned_disks.is_some());
+                }
+                drop(binding_guard);
                 drop((interrupted, acquisition));
                 drop(backend.take());
                 let controller =
@@ -2031,7 +2101,23 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
                         materialized_imports(&files)?,
                     )
                     .await?;
-            }
+                if external_repo {
+                    let repo = SnapshotOnlyDisk::new(repo_file, temp.path(), None)?;
+                    Some(
+                        controller
+                            .register_filesystem_disk_bindings(
+                                request.sandbox_id.clone(),
+                                Some(snapshot.clone()),
+                                vec![binding(DiskRole::Resource(0), &repo)],
+                            )
+                            .await?,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let controller = backend.as_ref().unwrap();
             let recovered = controller
                 .acquire_from_snapshot(request.clone(), snapshot)
@@ -2050,6 +2136,7 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
         };
         result.with_context(|| format!("recovering external workspace after {loss:?}"))?;
         cleanup?;
+        tokio::task::spawn_blocking(move || drop(orphaned_disks)).await?;
     }
     Ok(())
 }
@@ -2073,6 +2160,18 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         let size = gib_bytes(config.workspace_size_gib, "workspace")?;
         first.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(size);
         let seed = first.spec.mounts[0].host_path.join("volume.ext4");
+        let local = backend.acquire(first.clone()).await?;
+        shell(&local, "printf existing > /workspace/existing").await?;
+        local.stop().await?;
+        let workspace = SnapshotOnlyDisk::new(&seed, &store, None)?;
+        let binding_guard = backend.register_filesystem_disk_bindings(
+            first.sandbox_id.clone(), None, vec![binding(DiskRole::Workspace, &workspace)],
+        ).await?;
+        assert_error_contains(backend.acquire(first.clone()).await, "existing workspace requires a filesystem checkpoint restore")?;
+        drop(binding_guard);
+        let local = backend.acquire(first.clone()).await?;
+        assert_eq!(shell(&local, "cat /workspace/existing").await?, "existing");
+        local.stop().await?;
         fs::set_permissions(&seed, Permissions::from_mode(0o444))?;
         let repo_a = SnapshotOnlyDisk::new(&seed, &store, None)?;
         let repo_b = SnapshotOnlyDisk::new(&seed, &store, None)?;
@@ -2098,10 +2197,17 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         let a = backend.acquire(first.clone()).await?;
         let b = backend.acquire(second).await?;
         drop((first_binding, second_binding));
+        assert_eq!(shell(&a, "cat /workspace/existing").await?, "existing");
         shell(&a, "test ! -e /repo/proof && printf first > /repo/proof && printf local > /workspace/proof && printf resource > /local/proof && sync").await?;
         shell(&b, "test ! -e /repo/proof && printf second > /repo/proof").await?;
         assert_eq!(shell(&a, "cat /repo/proof").await?, "first");
         assert_eq!(shell(&b, "cat /repo/proof").await?, "second");
+        let (a_capture, b_capture) = tokio::join!(
+            a.snapshot(SnapshotKind::Filesystem),
+            b.snapshot(SnapshotKind::Filesystem),
+        );
+        backend.delete_snapshot(a_capture?).await?;
+        backend.delete_snapshot(b_capture?).await?;
 
         let record = restored_machine(&backend, a.as_ref()).await?;
         let disk = workspace_disk(&config, record.workspace_id.as_deref().context("local workspace ID")?);
@@ -2165,6 +2271,23 @@ fn cleanup_recognizes_an_exited_process_before_its_parent_reaps_it() -> Result<(
     fs::write(&cgroup_events, "populated 1\n")?;
     let populated =
         stop_machine_process_blocking("already-stopped", &pid_path, root.path(), Duration::ZERO);
+    std::thread::scope(|threads| -> Result<()> {
+        let updater = threads.spawn(|| -> Result<()> {
+            std::thread::sleep(Duration::from_millis(20));
+            let next = root.path().join("next.events");
+            fs::write(&next, "populated 0\n")?;
+            fs::rename(next, &cgroup_events)?;
+            Ok(())
+        });
+        let stopped = stop_machine_process_blocking(
+            "already-stopped",
+            &pid_path,
+            root.path(),
+            Duration::from_secs(2),
+        );
+        updater.join().expect("cgroup event writer panicked")?;
+        stopped
+    })?;
     fs::write(&cgroup_events, "populated 0\n")?;
     let empty =
         stop_machine_process_blocking("already-stopped", &pid_path, root.path(), Duration::ZERO);
