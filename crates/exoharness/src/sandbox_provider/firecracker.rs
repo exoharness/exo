@@ -75,8 +75,7 @@ mod balloon;
 mod filesystem;
 pub(super) use filesystem::is_format as is_filesystem_snapshot;
 pub use filesystem::{
-    DiskRole as FirecrackerFilesystemDiskRole, FirecrackerDiskCapture,
-    FirecrackerFilesystemBaseVerification, FirecrackerFilesystemCapture, FirecrackerFilesystemDisk,
+    DiskRole as FirecrackerFilesystemDiskRole, FirecrackerDiskCapture, FirecrackerFilesystemDisk,
     FirecrackerFilesystemDiskBinding, FirecrackerFilesystemDisks, FirecrackerFilesystemImportDisk,
     FirecrackerFilesystemSnapshot, FirecrackerFilesystemSnapshotDisk, FirecrackerProviderSnapshot,
     FirecrackerSnapshotDurability,
@@ -195,7 +194,7 @@ pub struct FirecrackerTimeouts {
     pub pid_file_startup_timeout_ms: u64,
     /// Wait for the process to stop and for its cgroup to become removable.
     pub process_stop_timeout_ms: u64,
-    /// Default deadline for a request to the guest agent.
+    /// Deadline for a guest agent request or an individual workspace growth tool.
     pub guest_request_timeout_ms: u64,
     /// Wait before pinging the guest agent while a readiness command is pending.
     pub guest_liveness_probe_delay_ms: u64,
@@ -819,6 +818,7 @@ enum ResolvedAcquisition {
     Restore {
         capacity: MachineCapacityReservation,
         preparation: DiskPreparation,
+        record: Box<MachineRecord>,
     },
 }
 
@@ -1569,28 +1569,28 @@ impl FirecrackerSandboxBackend {
             };
             let state_root = self.shared.config.state_root.clone();
             let machine_id_for_check = machine_id.clone();
-            let still_expired = tokio::task::spawn_blocking(move || {
-                machine_lease_expired(&state_root, &machine_id_for_check, SystemTime::now())
+            let expired = tokio::task::spawn_blocking(move || {
+                expired_machine_record(&state_root, &machine_id_for_check, SystemTime::now())
             })
             .await
             .context("joining Firecracker lease revalidation")??;
-            if !still_expired {
+            let Some(record) = expired else {
                 continue;
-            }
+            };
             if self.shared.machine_teardown_pending(&machine_id) {
                 continue;
             }
-            if let Some(record) = self.shared.load_machine_record(&machine_id).await? {
-                self.shared
-                    .preserve_external_workspace(&record, &machine_lifecycle_key(&machine_id))
-                    .await?;
-            }
+            self.shared
+                .preserve_external_workspace(&record, &machine_lifecycle_key(&machine_id))
+                .await?;
             self.shared
                 .warm_machines
                 .lock()
                 .await
                 .retain(|_, entry| entry.machine_id != machine_id);
-            self.shared.cleanup_machine(&machine_id, true).await?;
+            self.shared
+                .cleanup_machine_with_record(&machine_id, true, Some(record))
+                .await?;
         }
         Ok(())
     }
@@ -1873,6 +1873,7 @@ impl FirecrackerSandboxBackend {
                 ResolvedAcquisition::Restore {
                     capacity: capacity_reservation,
                     preparation: DiskPreparation::Fresh,
+                    record: Box::new(record),
                 },
                 acquisition,
             )
@@ -1978,16 +1979,21 @@ impl FirecrackerSandboxBackend {
         let stable_machine_id = machine_id(request.sandbox_id.as_str(), &spec_hash);
         let machine_key_prefix = format!("fc-{}-", stable_id(request.sandbox_id.as_str()));
         let resources = request.spec.resources.unwrap_or_default();
-        let mut existing = self.shared.load_machine_record(&target_machine_id).await?;
         if self.shared.machine_teardown_pending(&target_machine_id) {
             return Err(anyhow!("Firecracker machine teardown is pending").into());
         }
-        let (mut fresh_disks, capacity_reservation, preparation) = match launch {
-            ResolvedAcquisition::Ordinary(disks) => (disks, None, DiskPreparation::Fresh),
+        let (mut existing, mut fresh_disks, capacity_reservation, preparation) = match launch {
+            ResolvedAcquisition::Ordinary(disks) => (
+                self.shared.load_machine_record(&target_machine_id).await?,
+                disks,
+                None,
+                DiskPreparation::Fresh,
+            ),
             ResolvedAcquisition::Restore {
                 capacity,
                 preparation,
-            } => (None, Some(capacity), preparation),
+                record,
+            } => (Some(*record), None, Some(capacity), preparation),
         };
         if let Some(record) = &existing {
             if let Some(disks) = fresh_disks.take()
@@ -2865,7 +2871,7 @@ impl Shared {
         let state_root = self.config.state_root.clone();
         let machine_id = machine_id.to_owned();
         tokio::task::spawn_blocking(move || {
-            if machine_lease_expired(&state_root, &machine_id, SystemTime::now())? {
+            if expired_machine_record(&state_root, &machine_id, SystemTime::now())?.is_some() {
                 return Ok(Some(false));
             }
             observe_machine_process(&pid_path)
@@ -3475,22 +3481,18 @@ impl Shared {
             let _entered = span.enter();
             let network = record.network();
             let result = (|| {
-                if let Some(attached) = attached {
-                    let root = jail_root(&config, &record.machine_id);
-                    match preparation {
-                        DiskPreparation::Fresh => {
+                let root = jail_root(&config, &record.machine_id);
+                match preparation {
+                    DiskPreparation::Fresh => {
+                        if let Some(attached) = attached {
                             attached.install(&root, jailer_uid(&config, &record)?)?
                         }
-                        DiskPreparation::Staged | DiskPreparation::Restart => {
+                    }
+                    DiskPreparation::Staged | DiskPreparation::Restart => {
+                        if let Some(attached) = attached {
                             attached.validate(&root)?;
-                            validate_local_disks(
-                                &config,
-                                &request,
-                                &record,
-                                &root,
-                                preparation == DiskPreparation::Staged,
-                            )?;
                         }
+                        validate_local_disks(&config, &request, &record, &root, preparation)?;
                     }
                 }
                 if record.network_enabled {
@@ -3502,12 +3504,7 @@ impl Shared {
                         jailer_uid(&config, &record)?,
                     )?;
                 }
-                prepare_and_launch_blocking(
-                    &config,
-                    &request,
-                    &record,
-                    preparation != DiskPreparation::Fresh,
-                )
+                prepare_and_launch_blocking(&config, &request, &record, preparation)
             })();
             if result.is_err() && record.network_enabled {
                 cleanup_network_blocking(&network);
@@ -3613,6 +3610,16 @@ impl Shared {
         delete_rootfs: bool,
     ) -> Result<()> {
         let record = self.load_machine_record(machine_id).await?;
+        self.cleanup_machine_with_record(machine_id, delete_rootfs, record)
+            .await
+    }
+
+    async fn cleanup_machine_with_record(
+        self: &Arc<Self>,
+        machine_id: &str,
+        delete_rootfs: bool,
+        record: Option<MachineRecord>,
+    ) -> Result<()> {
         if let Some(record) = &record
             && !record.resource_paths.is_empty()
             && process_running(&self.pid_path(machine_id))
@@ -3861,11 +3868,8 @@ impl Shared {
         record: &MachineRecord,
         family: &str,
     ) -> Result<()> {
-        if let Some((marker, workspace)) = self.external_workspace_requirement(record, family)? {
-            tokio::task::spawn_blocking(move || {
-                write_workspace_restore_requirement(&marker, &workspace)
-            })
-            .await??;
+        if let Some(requirement) = self.external_workspace_requirement(record, family)? {
+            requirement.save_async().await?;
         }
         Ok(())
     }
@@ -3874,7 +3878,7 @@ impl Shared {
         &self,
         record: &MachineRecord,
         family: &str,
-    ) -> Result<Option<(PathBuf, String)>> {
+    ) -> Result<Option<WorkspaceRestoreRequirement>> {
         if !record.is_external_disk(filesystem::DiskRole::Workspace) {
             return Ok(None);
         }
@@ -3883,7 +3887,7 @@ impl Shared {
             .clone()
             .context("external workspace allocation has no workspace ID")?;
         let marker = workspace_restore_marker(&self.config.state_root, family);
-        Ok(Some((marker, workspace)))
+        Ok(Some(WorkspaceRestoreRequirement { marker, workspace }))
     }
 
     async fn validate_persisted_local_disks(
@@ -3899,7 +3903,7 @@ impl Shared {
         let record = record.clone();
         tokio::task::spawn_blocking(move || {
             let root = jail_root(&config, &record.machine_id);
-            validate_local_disks(&config, &request, &record, &root, false)
+            validate_local_disks(&config, &request, &record, &root, DiskPreparation::Restart)
         })
         .await
         .context("joining Firecracker persisted disk validation")?
@@ -4376,21 +4380,33 @@ fn workspace_restore_marker(state_root: &Path, family: &str) -> PathBuf {
         .join(format!("{family}.restore-required"))
 }
 
-fn write_workspace_restore_requirement(path: &Path, workspace: &str) -> Result<()> {
-    (|| -> Result<()> {
-        let directory = path
-            .parent()
-            .context("missing workspace recovery directory")?;
-        let mut temporary = tempfile::Builder::new()
-            .suffix(".tmp")
-            .tempfile_in(directory)?;
-        temporary.write_all(workspace.as_bytes())?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(path)?;
-        File::open(directory)?.sync_all()?;
-        Ok(())
-    })()
-    .context("saving external workspace recovery requirement")
+struct WorkspaceRestoreRequirement {
+    marker: PathBuf,
+    workspace: String,
+}
+
+impl WorkspaceRestoreRequirement {
+    async fn save_async(self) -> Result<()> {
+        tokio::task::spawn_blocking(move || self.save()).await?
+    }
+
+    fn save(self) -> Result<()> {
+        (|| -> Result<()> {
+            let directory = self
+                .marker
+                .parent()
+                .context("missing workspace recovery directory")?;
+            let mut temporary = tempfile::Builder::new()
+                .suffix(".tmp")
+                .tempfile_in(directory)?;
+            temporary.write_all(self.workspace.as_bytes())?;
+            temporary.as_file().sync_all()?;
+            temporary.persist(&self.marker)?;
+            File::open(directory)?.sync_all()?;
+            Ok(())
+        })()
+        .context("saving external workspace recovery requirement")
+    }
 }
 
 fn clear_workspace_restore_requirement(path: &Path) -> Result<()> {
@@ -4628,14 +4644,18 @@ fn expired_machine_ids(state_root: &Path, now: SystemTime) -> Result<Vec<String>
     Ok(expired)
 }
 
-fn machine_lease_expired(state_root: &Path, machine_id: &str, now: SystemTime) -> Result<bool> {
+fn expired_machine_record(
+    state_root: &Path,
+    machine_id: &str,
+    now: SystemTime,
+) -> Result<Option<MachineRecord>> {
     if !valid_machine_id(machine_id) {
         bail!("invalid Firecracker machine id: {machine_id}");
     }
     let manifest = manifest_path(state_root, machine_id);
     let bytes = match fs::read(&manifest) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("reading Firecracker manifest {}", manifest.display()));
@@ -4647,7 +4667,7 @@ fn machine_lease_expired(state_root: &Path, machine_id: &str, now: SystemTime) -
         bail!("mismatched Firecracker manifest {}", manifest.display());
     }
     let Some(idle_ttl_seconds) = record.idle_ttl_seconds else {
-        return Ok(false);
+        return Ok(None);
     };
     let last_used = match fs::metadata(lease_path(state_root, machine_id)) {
         Ok(metadata) => metadata.modified()?,
@@ -4658,7 +4678,8 @@ fn machine_lease_expired(state_root: &Path, machine_id: &str, now: SystemTime) -
     };
     Ok(last_used
         .checked_add(Duration::from_secs(idle_ttl_seconds))
-        .is_some_and(|deadline| deadline <= now))
+        .is_some_and(|deadline| deadline <= now)
+        .then_some(record))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5606,7 +5627,7 @@ fn prepare_and_launch_blocking(
     config: &FirecrackerConfig,
     request: &FirecrackerRequest,
     record: &MachineRecord,
-    pre_staged: bool,
+    preparation: DiskPreparation,
 ) -> Result<GuestReadiness> {
     if let Some(template) = record.snapshot_template.as_ref()
         && prepare_snapshot_overlay(config, record, &template.key)?
@@ -5648,7 +5669,10 @@ fn prepare_and_launch_blocking(
     let local_overlay = !record.is_external_disk(filesystem::DiskRole::Overlay);
     let created_overlay = local_overlay && !overlay.try_exists()?;
     if created_overlay {
-        ensure!(!pre_staged, "missing staged overlay disk");
+        ensure!(
+            matches!(preparation, DiskPreparation::Fresh),
+            "missing staged overlay disk"
+        );
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -5681,7 +5705,7 @@ fn prepare_and_launch_blocking(
     {
         let workspace = workspace_disk(config, workspace_id);
         let jailed_workspace = root.join("workspace.ext4");
-        if !pre_staged && !workspace.try_exists()? {
+        if matches!(preparation, DiskPreparation::Fresh) && !workspace.try_exists()? {
             let size = match request.spec.durable_file_systems[0].size_bytes {
                 Some(size) => size.get(),
                 None => gib_bytes(config.workspace_size_gib, "workspace")?,
@@ -5693,11 +5717,11 @@ fn prepare_and_launch_blocking(
             staged.as_file().sync_all()?;
             staged.persist_noclobber(&workspace)?;
         }
-        link_durable_disk(&workspace, &jailed_workspace, pre_staged)?;
+        link_durable_disk(&workspace, &jailed_workspace, preparation)?;
         chown(&jailed_workspace, Some(host_uid), Some(host_uid))?;
     }
 
-    prepare_resource_drives(config, request, record, &root, pre_staged)?;
+    prepare_resource_drives(config, request, record, &root, preparation)?;
     let vm_config = firecracker_vm_configuration(config, request, record)?;
     let vm_config_path = root.join("vm-config.json");
     fs::write(&vm_config_path, serde_json::to_vec(&vm_config)?)?;
@@ -5716,7 +5740,7 @@ fn validate_local_disks(
     request: &SandboxRequest,
     record: &MachineRecord,
     root: &Path,
-    pre_staged: bool,
+    preparation: DiskPreparation,
 ) -> Result<()> {
     use filesystem::DiskRole;
 
@@ -5728,7 +5752,7 @@ fn validate_local_disks(
         let validate = || {
             let disk = fs::symlink_metadata(&jailed)?;
             ensure!(disk.is_file(), "jailed disk is not a regular file");
-            if pre_staged {
+            if matches!(preparation, DiskPreparation::Staged) {
                 // A restore has staged its own files. The durable links are
                 // installed when that restore commits.
                 return Ok(());
@@ -5770,16 +5794,18 @@ fn validate_local_disks(
     Ok(())
 }
 
-fn link_durable_disk(source: &Path, target: &Path, pre_staged: bool) -> Result<()> {
-    if pre_staged {
-        ensure!(
-            target.is_file(),
-            "missing staged disk: {}",
-            target.display()
-        );
-        return Ok(());
+fn link_durable_disk(source: &Path, target: &Path, preparation: DiskPreparation) -> Result<()> {
+    match preparation {
+        DiskPreparation::Fresh => replace_hard_link(source, target),
+        DiskPreparation::Staged | DiskPreparation::Restart => {
+            ensure!(
+                target.is_file(),
+                "missing staged disk: {}",
+                target.display()
+            );
+            Ok(())
+        }
     }
-    replace_hard_link(source, target)
 }
 
 fn prepare_resource_drives(
@@ -5787,7 +5813,7 @@ fn prepare_resource_drives(
     request: &FirecrackerRequest,
     record: &MachineRecord,
     root: &Path,
-    pre_staged: bool,
+    preparation: DiskPreparation,
 ) -> Result<()> {
     let host_uid = jailer_uid(config, record)?;
     for (index, mount) in request.spec.mounts.iter().enumerate() {
@@ -5797,20 +5823,21 @@ fn prepare_resource_drives(
         }
         let source = resource_disk(config, request.scope, &mount.host_path)?;
         let target = root.join(role.file_name(false));
-        let _lock = if pre_staged {
-            None
-        } else {
-            let lock = capture_store::exclusive_lock(&source.with_extension("lock"))?;
-            if target.try_exists()? {
-                fs::remove_file(&target)?;
+        let _lock = match preparation {
+            DiskPreparation::Fresh => {
+                let lock = capture_store::exclusive_lock(&source.with_extension("lock"))?;
+                if target.try_exists()? {
+                    fs::remove_file(&target)?;
+                }
+                ensure!(
+                    fs::metadata(&source)?.nlink() == 1,
+                    "resource disk is already attached to another sandbox"
+                );
+                Some(lock)
             }
-            ensure!(
-                fs::metadata(&source)?.nlink() == 1,
-                "resource disk is already attached to another sandbox"
-            );
-            Some(lock)
+            DiskPreparation::Staged | DiskPreparation::Restart => None,
         };
-        link_durable_disk(&source, &target, pre_staged)?;
+        link_durable_disk(&source, &target, preparation)?;
         chown(&target, Some(host_uid), Some(host_uid))?;
         fs::set_permissions(&target, Permissions::from_mode(0o600))?;
     }
@@ -6984,7 +7011,7 @@ fn launch_snapshot_clone(
     template_key: &str,
 ) -> Result<GuestReadiness> {
     let root = prepare_snapshot_jail_files(config, request, record)?;
-    prepare_resource_drives(config, request, record, &root, false)?;
+    prepare_resource_drives(config, request, record, &root, DiskPreparation::Fresh)?;
     let host_uid = jailer_uid(config, record)?;
     prepare_api_run_dir(&root, host_uid)?;
     let snapshot = root.join("snapshot");

@@ -1,10 +1,29 @@
 use super::*;
 
+pub(super) fn captured_file(disk: &FirecrackerFilesystemSnapshotDisk) -> Result<&Path> {
+    disk.file.as_deref().context("missing local capture")
+}
+
+pub(super) fn materialized_imports(
+    snapshot: &FirecrackerFilesystemSnapshot,
+) -> Result<Vec<(DiskRole, FirecrackerFilesystemImportDisk)>> {
+    snapshot
+        .disks
+        .iter()
+        .map(|disk| {
+            Ok((
+                disk.role,
+                FirecrackerFilesystemImportDisk::CapturedFile(captured_file(disk)?.to_owned()),
+            ))
+        })
+        .collect()
+}
+
 fn open_capture(
     config: &FirecrackerConfig,
     payload: SnapshotPayload,
-) -> Result<FirecrackerFilesystemCapture> {
-    open_capture_manifest(config, &FilesystemManifest::from_payload(&payload)?)?.into_files()
+) -> Result<FirecrackerFilesystemSnapshot> {
+    open_capture_manifest(config, &FilesystemManifest::from_payload(&payload)?)
 }
 
 fn fixture(config: &FirecrackerConfig) -> Result<SnapshotPayload> {
@@ -100,8 +119,8 @@ fn required_disks_are_validated_and_upload_lease_prevents_deletion() -> Result<(
     let payload = fixture(&config)?;
     let capture = open_capture(&config, payload.clone())?;
     assert!(delete_capture(&config, payload.clone()).is_err());
-    assert!(capture.disks[0].exists());
-    let disk = capture.disks[0].clone();
+    let disk = captured_file(&capture.disks[0])?.to_owned();
+    assert!(disk.exists());
     drop(capture);
     fs::set_permissions(&disk, Permissions::from_mode(0o644))?;
     assert!(open_capture(&config, payload.clone()).is_err());
@@ -170,14 +189,26 @@ fn imported_base_cache_hit_does_not_read_the_supplied_image() -> Result<()> {
     let cached = cache_base_image(&config, &source, &digest)?;
     fs::remove_file(&source)?;
     let imported = root.path().join("imported.ext4");
-    prepare_imported_base(
-        &config,
-        &source,
-        &digest,
-        &imported,
-        FirecrackerFilesystemBaseVerification::Verify,
-    )?;
+    prepare_imported_base(&config, &source, &digest, &imported)?;
     assert_eq!(fs::metadata(&cached)?.ino(), fs::metadata(&imported)?.ino());
+    let rejected = root.path().join("rejected.ext4");
+    fs::set_permissions(&cached, Permissions::from_mode(0o644))?;
+    assert!(
+        prepare_imported_base(&config, &source, &digest, &rejected)
+            .unwrap_err()
+            .to_string()
+            .contains("cached filesystem base is invalid")
+    );
+    fs::set_permissions(&imported, Permissions::from_mode(0o444))?;
+    fs::remove_file(&cached)?;
+    std::os::unix::fs::symlink(&imported, &cached)?;
+    assert!(
+        link_cached_base(&cached, &rejected)
+            .unwrap_err()
+            .to_string()
+            .contains("cached filesystem base is invalid")
+    );
+    assert!(!rejected.exists());
     Ok(())
 }
 
@@ -210,10 +241,10 @@ async fn filesystem_import_budget_rejection_cleans_up_and_allows_retry() -> Resu
         egress: Arc::new(EgressRuntime::new(None, Arc::new(PublicUpstreamResolver))),
     };
     let error = backend
-        .import_filesystem_snapshot(
+        .import_filesystem_snapshot_disks(
             payload.clone(),
             files.base_image.clone(),
-            files.disks.clone(),
+            materialized_imports(&files)?,
         )
         .await
         .unwrap_err()
@@ -242,19 +273,26 @@ async fn filesystem_import_budget_rejection_cleans_up_and_allows_retry() -> Resu
         .config
         .snapshot_budget_bytes = accounted_bytes;
     let imported = backend
-        .import_filesystem_snapshot(payload, files.base_image.clone(), files.disks.clone())
+        .import_filesystem_snapshot_disks(
+            payload,
+            files.base_image.clone(),
+            materialized_imports(&files)?,
+        )
         .await?;
     let imported_manifest = FilesystemManifest::from_payload(&imported)?;
     assert_ne!(imported_manifest.metadata.key, manifest.metadata.key);
     assert_eq!(fs::read_dir(&captures)?.count(), 1);
-    let imported_files = backend.filesystem_snapshot_files(imported.clone()).await?;
+    let imported_files = backend.filesystem_snapshot(imported.clone()).await?;
     assert_eq!(
         fs::read(&imported_files.base_image)?,
         fs::read(&files.base_image)?
     );
     assert_eq!(imported_files.disks.len(), files.disks.len());
     for (imported, source) in imported_files.disks.iter().zip(&files.disks) {
-        assert_eq!(fs::read(imported)?, fs::read(source)?);
+        assert_eq!(
+            fs::read(captured_file(imported)?)?,
+            fs::read(captured_file(source)?)?
+        );
     }
     assert_eq!(retained_snapshot_bytes(&config)?, accounted_bytes);
     drop(imported_files);
@@ -496,13 +534,14 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
         ),
     );
     assert!(workspace.is_file());
-    let capture = backend.filesystem_snapshot_files(snapshot.clone()).await?;
-    let missing = capture.disks[1].with_extension("missing");
-    fs::rename(&capture.disks[1], &missing)?;
+    let capture = backend.filesystem_snapshot(snapshot.clone()).await?;
+    let file = captured_file(&capture.disks[1])?;
+    let missing = file.with_extension("missing");
+    fs::rename(file, &missing)?;
     let rejected = backend
         .reclaim_suspended_workspace(&request.sandbox_id, snapshot.clone())
         .await;
-    fs::rename(missing, &capture.disks[1])?;
+    fs::rename(missing, file)?;
     assert!(rejected.is_err());
     assert!(workspace.is_file());
     drop(capture);
@@ -538,8 +577,11 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
     )
     .await?;
 
-    let saved = backend.filesystem_snapshot_files(snapshot.clone()).await?;
-    assert_eq!(fs::metadata(&saved.disks[1])?.len(), 128 * MIB);
+    let saved = backend.filesystem_snapshot(snapshot.clone()).await?;
+    assert_eq!(
+        fs::metadata(captured_file(&saved.disks[1])?)?.len(),
+        128 * MIB
+    );
     drop(saved);
     target.provider_state = grown.provider_state();
     let grown_snapshot = backend
@@ -648,7 +690,7 @@ async fn filesystem_snapshot_suspend_restart_and_import_round_trip() -> Result<(
     backend.terminate(request.clone()).await?;
     drop(restored);
 
-    let files = backend.filesystem_snapshot_files(snapshot.clone()).await?;
+    let files = backend.filesystem_snapshot(snapshot.clone()).await?;
     let config_b = FirecrackerConfig {
         state_root: temp.join("b"),
         ..config.clone()
@@ -656,22 +698,16 @@ async fn filesystem_snapshot_suspend_restart_and_import_round_trip() -> Result<(
     let worker_b = FirecrackerSandboxBackend::new(config_b.clone()).await?;
     let mismatched = config_b.state_root.join("mismatched-base.ext4");
     let wrong_digest = "0".repeat(64);
-    let error = prepare_imported_base(
-        &config_b,
-        &files.base_image,
-        &wrong_digest,
-        &mismatched,
-        FirecrackerFilesystemBaseVerification::Verify,
-    )
-    .unwrap_err();
+    let error = prepare_imported_base(&config_b, &files.base_image, &wrong_digest, &mismatched)
+        .unwrap_err();
     assert!(error.to_string().contains("base image does not match"));
     assert!(!base_image_cache_path(&config_b, &wrong_digest).exists());
     fs::remove_file(mismatched)?;
     let imported = worker_b
-        .import_filesystem_snapshot(
+        .import_filesystem_snapshot_disks(
             snapshot.clone(),
             files.base_image.clone(),
-            files.disks.clone(),
+            materialized_imports(&files)?,
         )
         .await?;
     let target = native_request(&config_b, "imported", &image)?;
@@ -858,7 +894,11 @@ fn partial_capture_format_and_completeness_round_trip() -> Result<()> {
     };
     let mut payload = fixture(&config)?;
     let mut manifest = FilesystemManifest::from_payload(&payload)?;
-    assert!(open_capture(&config, payload.clone())?.complete);
+    assert!(
+        open_capture(&config, payload.clone())?.disks[0]
+            .capture
+            .is_complete()
+    );
     payload.format = SnapshotFormat::FirecrackerLazyFilesystemRef;
     assert!(FilesystemManifest::from_payload(&payload).is_err());
     manifest.disks[0].capture = FirecrackerDiskCapture::CallerManagedFile;
@@ -868,7 +908,11 @@ fn partial_capture_format_and_completeness_round_trip() -> Result<()> {
     )?;
     let mut partial = manifest.payload()?;
     assert_eq!(partial.format, SnapshotFormat::FirecrackerLazyFilesystemRef);
-    assert!(!open_capture(&config, partial.clone())?.complete);
+    assert!(
+        !open_capture(&config, partial.clone())?.disks[0]
+            .capture
+            .is_complete()
+    );
     partial.format = SnapshotFormat::FirecrackerFilesystemRef;
     assert!(FilesystemManifest::from_payload(&partial).is_err());
     Ok(())

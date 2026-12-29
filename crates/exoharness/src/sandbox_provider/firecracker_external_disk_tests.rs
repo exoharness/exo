@@ -1,5 +1,5 @@
 use super::super::tests::{native_request, shell};
-use super::tests::native_config;
+use super::tests::{captured_file, materialized_imports, native_config};
 use super::*;
 use crate::SnapshotKind;
 use std::os::unix::fs::FileTypeExt;
@@ -363,12 +363,7 @@ async fn register_loop_disks(
             .map(|disk| FirecrackerFilesystemImportDisk::CallerManagedFile(disk.backing.clone())),
     )?;
     let partial = backend
-        .import_filesystem_snapshot_disks(
-            snapshot,
-            base_image,
-            imports,
-            FirecrackerFilesystemBaseVerification::Verify,
-        )
+        .import_filesystem_snapshot_disks(snapshot, base_image, imports)
         .await?;
     let owners = disks
         .iter()
@@ -423,7 +418,6 @@ async fn native_filesystem_import_restores_reversed_resources() -> Result<()> {
                 snapshot.clone(),
                 view.base_image.clone(),
                 disks,
-                FirecrackerFilesystemBaseVerification::Verify,
             )
         };
         let mut duplicate = imports()?;
@@ -472,11 +466,11 @@ impl ProviderDiskFixture {
         let snapshot = backend
             .suspend(request.clone(), SnapshotKind::Filesystem)
             .await?;
-        let files = backend.filesystem_snapshot_files(snapshot.clone()).await?;
+        let files = backend.filesystem_snapshot(snapshot.clone()).await?;
         let devices = files
             .disks
             .iter()
-            .map(|path| SnapshotOnlyDisk::new(path, &store, None))
+            .map(|disk| SnapshotOnlyDisk::new(captured_file(disk)?, &store, None))
             .collect::<Result<_>>()?;
         Ok(Self {
             temp,
@@ -837,18 +831,12 @@ async fn native_provider_snapshot_restores_without_backing_files() -> Result<()>
                     worker_local.payload()?,
                     storage.base_image.clone(),
                     imports(),
-                    FirecrackerFilesystemBaseVerification::Verify,
                 )
                 .await,
             "worker-local",
         )?;
         let imported = destination
-            .import_filesystem_snapshot_disks(
-                suspended,
-                storage.base_image.clone(),
-                imports(),
-                FirecrackerFilesystemBaseVerification::Verify,
-            )
+            .import_filesystem_snapshot_disks(suspended, storage.base_image.clone(), imports())
             .await?;
         let resolve = || {
             references
@@ -969,7 +957,13 @@ async fn external_capture_and_detach_flush_buffered_host_writes() -> Result<()> 
     fs::create_dir(&captured)?;
     attached.flush().await?;
     assert_eq!(
-        attached.capture("attempt", &captured).await?,
+        attached
+            .capture(
+                "attempt",
+                &captured,
+                Some(Arc::clone(&CAPTURE_SLOTS).acquire_owned().await?)
+            )
+            .await?,
         vec![DiskManifest {
             role: DiskRole::Overlay,
             capacity: size,
@@ -1003,40 +997,73 @@ fn external_disk_rejects_a_device_larger_than_its_backing() -> Result<()> {
     Ok(())
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "requires root, XFS TMPDIR, loop devices and ext4 utilities"]
-fn external_workspace_growth_uses_the_device_and_preserves_sparse_backing() -> Result<()> {
-    use std::os::unix::fs::FileExt;
-    let root = tempfile::tempdir()?;
-    let source = root.path().join("source");
-    let image = root.path().join("image");
-    let size = 64 * 1024 * 1024;
-    File::create(&source)?.set_len(size / 2)?;
-    ensure!(
-        Command::new("mkfs.ext4")
-            .args(["-q", "-F", "-b", "4096"])
-            .arg(&source)
-            .status()?
-            .success()
-    );
-    copy_sparse_reflink(&source, &image)?;
-    File::options().write(true).open(&image)?.set_len(size)?;
-    let disk = LoopDisk::new(root.path(), 0, &image)?;
-    assert!(AttachedDisk::open(disk.clone(), DiskRole::Overlay, Some(size / 2)).is_err());
-    let identity = AttachedDisk::open(disk.clone(), DiskRole::Workspace, Some(size / 2))?;
-    let other = LoopDisk::new(root.path(), 1, &image)?;
-    let node = disk.backing.with_extension("block");
-    install_block_device(&other.device, &node, 65534)?;
-    assert!(grow_workspace(&disk.backing, size, 65534, Some((size / 2, &identity))).is_err());
-    fs::remove_file(&node)?;
-    install_block_device(&disk.device, &disk.backing.with_extension("block"), 65534)?;
-    grow_workspace(&disk.backing, size, 65534, Some((size / 2, &identity)))?;
-    let mut count = [0; 4];
-    File::open(&disk.device)?.read_exact_at(&mut count, 1028)?;
-    assert_eq!(u64::from(u32::from_le_bytes(count)) * 4096, size);
-    File::open(&disk.backing)?.read_exact_at(&mut count, 1028)?;
-    assert_eq!(count, [0; 4]);
-    Ok(())
+async fn external_workspace_growth_uses_the_device_and_preserves_sparse_backing() -> Result<()> {
+    tokio::task::spawn_blocking(|| {
+        use std::os::unix::fs::FileExt;
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let image = root.path().join("image");
+        let size = 64 * 1024 * 1024;
+        File::create(&source)?.set_len(size / 2)?;
+        ensure!(
+            Command::new("mkfs.ext4")
+                .args(["-q", "-F", "-b", "4096"])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        copy_sparse_reflink(&source, &image)?;
+        File::options().write(true).open(&image)?.set_len(size)?;
+        let disk = LoopDisk::new(root.path(), 0, &image)?;
+        assert!(AttachedDisk::open(disk.clone(), DiskRole::Overlay, Some(size / 2)).is_err());
+        let identity = AttachedDisk::open(disk.clone(), DiskRole::Workspace, Some(size / 2))?;
+        let other = LoopDisk::new(root.path(), 1, &image)?;
+        let node = disk
+            .backing
+            .with_file_name(DiskRole::Workspace.file_name(true));
+        let timeout =
+            Duration::from_millis(FirecrackerTimeouts::default().guest_request_timeout_ms);
+        install_block_device(&other.device, &node, 65534)?;
+        assert!(
+            grow_workspace(
+                &disk.backing,
+                size,
+                65534,
+                Some((size / 2, &identity)),
+                timeout
+            )
+            .is_err()
+        );
+        fs::remove_file(&node)?;
+        install_block_device(&disk.device, &node, 65534)?;
+        assert_error_contains(
+            run_workspace_tool(
+                &File::open(&node)?,
+                65534,
+                "sh",
+                &["-c", "exec /bin/sleep 60"],
+                &[0],
+                Duration::from_millis(50),
+            ),
+            "timed out",
+        )?;
+        grow_workspace(
+            &disk.backing,
+            size,
+            65534,
+            Some((size / 2, &identity)),
+            timeout,
+        )?;
+        let mut count = [0; 4];
+        File::open(&disk.device)?.read_exact_at(&mut count, 1028)?;
+        assert_eq!(u64::from(u32::from_le_bytes(count)) * 4096, size);
+        File::open(&disk.backing)?.read_exact_at(&mut count, 1028)?;
+        assert_eq!(count, [0; 4]);
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -1054,35 +1081,37 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
         let snapshot = backend.suspend(request.clone(), SnapshotKind::Filesystem).await?;
         drop(source);
         request.provider_state = None;
-        let files = backend.filesystem_snapshot_files(snapshot.clone()).await?;
+        let files = backend.filesystem_snapshot(snapshot.clone()).await?;
         // An unverified lazy base must never poison the shared digest cache.
         let mut wrong = FilesystemManifest::from_payload(&snapshot)?;
         wrong.metadata.base_image_sha256 = "0".repeat(64);
+        let lazy_imports = || files.disks.iter().map(|disk| {
+            Ok((disk.role, FirecrackerFilesystemImportDisk::CallerManagedFile(captured_file(disk)?.to_owned())))
+        }).collect::<Result<Vec<_>>>();
         for lazy in [true, false] {
             let result = if lazy {
-                backend.import_filesystem_snapshot_disks(wrong.payload()?, files.base_image.clone(), by_capture_order(&snapshot, files.disks.iter().cloned().map(FirecrackerFilesystemImportDisk::CallerManagedFile))?, FirecrackerFilesystemBaseVerification::Verify).await
+                backend.import_filesystem_snapshot_disks(wrong.payload()?, files.base_image.clone(), lazy_imports()?).await
             } else {
-                backend.import_filesystem_snapshot(wrong.payload()?, files.base_image.clone(), files.disks.clone()).await
+                backend.import_filesystem_snapshot_disks(wrong.payload()?, files.base_image.clone(), materialized_imports(&files)?).await
             };
             assert!(result.unwrap_err().to_string().contains("base image does not match"));
             assert!(!base_image_cache_path(config, &wrong.metadata.base_image_sha256).exists());
         }
         let grown_workspace = root.join("grown-workspace.ext4");
-        copy_sparse_reflink(&files.disks[1], &grown_workspace)?;
+        copy_sparse_reflink(captured_file(&files.disks[1])?, &grown_workspace)?;
         let grown_size = workspace_size * 2;
         File::options().write(true).open(&grown_workspace)?.set_len(grown_size)?;
         request.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(grown_size);
         let disks = files.disks.iter().enumerate()
             .map(|(i, source)| {
-                let source = if i == 1 { &grown_workspace } else { source };
+                let source = if source.role == DiskRole::Workspace { &grown_workspace } else { captured_file(source)? };
                 LoopDisk::new(root, i, source)
             }).collect::<Result<Vec<_>>>()?;
-        let imports = by_capture_order(&snapshot, files.disks.iter().cloned().map(FirecrackerFilesystemImportDisk::CallerManagedFile))?;
+        let imports = lazy_imports()?;
         let partial = backend.import_filesystem_snapshot_disks(
             snapshot,
             files.base_image.clone(),
             imports,
-            FirecrackerFilesystemBaseVerification::Verify,
         ).await?;
         let registration = register_fixture_disks(backend,
             request.sandbox_id.clone(),
@@ -1137,11 +1166,11 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
         assert!(weak.iter().all(|disk| disk.upgrade().is_some()));
         let partial = handle.snapshot(SnapshotKind::Filesystem).await?;
         assert_eq!(partial.format, SnapshotFormat::FirecrackerLazyFilesystemRef);
-        assert!(!backend.filesystem_snapshot_files(partial.clone()).await?.complete);
+        assert!(backend.filesystem_snapshot(partial.clone()).await?.disks.iter().any(|disk| !disk.capture.is_complete()));
         assert_error_contains(backend.acquire_from_snapshot(request.clone(), partial).await, "requires external disks")?;
         for disk in &weak { disk.upgrade().context("disk owner lost")?.complete.store(true, Ordering::SeqCst); }
         let full = handle.snapshot(SnapshotKind::Filesystem).await?;
-        assert!(backend.filesystem_snapshot_files(full.clone()).await?.complete);
+        assert!(backend.filesystem_snapshot(full.clone()).await?.disks.iter().all(|disk| disk.capture.is_complete()));
         handle.stop().await?;
         drop(handle);
         assert!(weak.iter().all(|disk| disk.upgrade().is_none()));
@@ -1172,8 +1201,8 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
             .suspend(request.clone(), SnapshotKind::Filesystem)
             .await?;
         drop(source);
-        let files = backend.filesystem_snapshot_files(snapshot.clone()).await?;
-        let disk = LoopDisk::new(temp.path(), 0, &files.disks[0])?;
+        let files = backend.filesystem_snapshot(snapshot.clone()).await?;
+        let disk = LoopDisk::new(temp.path(), 0, captured_file(&files.disks[0])?)?;
         let (partial, registration) = register_loop_disks(
             &backend,
             &request.sandbox_id,
@@ -1232,7 +1261,7 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
         assert_eq!(shell(&restarted, "cat /tmp/overlay-proof").await?, "latest");
         backend.shared.stop_machine_process(&id).await?;
         // A node pointing to another live block device cannot be reused on restart.
-        let other = LoopDisk::new(temp.path(), 1, &files.disks[0])?;
+        let other = LoopDisk::new(temp.path(), 1, captured_file(&files.disks[0])?)?;
         let node = jail_root(&config, &id).join("overlay.block");
         fs::remove_file(&node)?;
         install_block_device(&other.device, &node, jailer_uid(&config, &record)?)?;
@@ -1281,8 +1310,8 @@ async fn native_external_restart_and_stale_registration() -> Result<()> {
     cleanup?;
 
     // The last controller owner must stop its VMM before releasing device owners.
-    let files = backend.filesystem_snapshot_files(snapshot.clone()).await?;
-    let disk = LoopDisk::new(temp.path(), 2, &files.disks[0])?;
+    let files = backend.filesystem_snapshot(snapshot.clone()).await?;
+    let disk = LoopDisk::new(temp.path(), 2, captured_file(&files.disks[0])?)?;
     let (partial, registration) = register_loop_disks(
         &backend,
         &request.sandbox_id,
@@ -1445,12 +1474,7 @@ async fn native_mixed_filesystem_restores_without_source_worker() -> Result<()> 
         let mut request = native_request(&destination_config, "mixed", &image)?;
         add_local_resource(&mut request)?;
         let imported = destination
-            .import_filesystem_snapshot_disks(
-                snapshot,
-                base,
-                disks,
-                FirecrackerFilesystemBaseVerification::Verify,
-            )
+            .import_filesystem_snapshot_disks(snapshot, base, disks)
             .await?;
         assert_error_contains(
             destination
@@ -1944,14 +1968,12 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
             assert!(marker.is_file());
 
             if matches!(loss, WorkspaceLoss::InterruptedRestore) {
-                let files = controller
-                    .filesystem_snapshot_files(snapshot.clone())
-                    .await?;
+                let files = controller.filesystem_snapshot(snapshot.clone()).await?;
                 let first = controller
-                    .import_filesystem_snapshot(
+                    .import_filesystem_snapshot_disks(
                         snapshot.clone(),
                         files.base_image.clone(),
-                        files.disks.clone(),
+                        materialized_imports(&files)?,
                     )
                     .await?;
                 let acquisition = Arc::new(AcquisitionGuard {
@@ -2003,7 +2025,11 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
                 assert_eq!(fs::read_to_string(pid_path)?, pid);
                 assert!(marker.is_file());
                 snapshot = controller
-                    .import_filesystem_snapshot(snapshot, files.base_image, files.disks)
+                    .import_filesystem_snapshot_disks(
+                        snapshot,
+                        files.base_image.clone(),
+                        materialized_imports(&files)?,
+                    )
                     .await?;
             }
             let controller = backend.as_ref().unwrap();

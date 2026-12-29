@@ -373,21 +373,14 @@ disks, requiring the same guest mount layout. Missing or truncated disks and
 already allocated targets are rejected. A capture outlives the source
 allocation and is released explicitly with `delete_snapshot`.
 
-On native Firecracker, `filesystem_snapshot_files` returns immutable base
-and disk paths with a lease that prevents deletion during upload.
-`import_filesystem_snapshot` publishes verified disk files on another
-worker's XFS, returning a new local reference. Disk paths are ordered as
-root overlay, optional workspace, then resource mounts in specification
-order. The caller must checksum downloaded files before importing them.
-The imported base is pinned in the destination image cache. Restored sandboxes
-keep using this cache path after the capture is deleted.
-Exo does not upload to S3 or publish/fence the service's durable checkpoint.
-
-Native integrations use `import_filesystem_snapshot_disks` to import one
-materialized file, caller-managed sparse file, or provider reference per disk role.
-The caller can pass roles in any order. `CallerVerified`
-skips base hashing when the caller has already verified the base against trusted
-metadata. The caller verifies disk data and keeps files stable during import.
+On native Firecracker, `filesystem_snapshot` returns the immutable base and each
+disk's role, file, and provider dependencies. Its lease prevents deletion during
+upload. Use `import_filesystem_snapshot_disks` to import one materialized file,
+caller-managed sparse file, or provider reference per disk role in any order.
+The caller verifies disk data and keeps input files stable during import.
+Exo verifies the base on a cache miss and pins it in the destination image cache.
+Restored sandboxes keep using this cache path after the capture is deleted.
+The caller uploads and publishes the durable checkpoint.
 
 Use `register_filesystem_disk_bindings` to attach block devices to any subset of
 the overlay, workspace, and indexed resource mounts. Pass no snapshot for a fresh
@@ -404,9 +397,10 @@ before dropping the controller. If device ownership is lost, recover the VM
 from a filesystem checkpoint. Changing an external VM's specification requires
 filesystem suspend and restore.
 
-Capture syncs the guest and flushes all attached disks. While the guest is paused,
-Exo reflinks local disks and runs provider hooks under one attempt ID. The hooks
-share a CPU-based concurrency limit. Exo publishes after all disks succeed and
+Capture reserves capacity and syncs the guest before pausing it. While the guest
+is paused, Exo flushes attached devices in parallel, reflinks local disks, and runs
+provider hooks under one attempt ID. The work uses CPU-based concurrency limits.
+Exo publishes after all disks succeed and
 aborts provider work if any disk fails. The caller publishes a durable checkpoint
 once every dependency is available on another worker. Incomplete captures use
 `firecracker-lazy-filesystem-ref-v1`. Sparse ranges may refer to data in the

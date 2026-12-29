@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 
 static CLAIMED_DEVICES: std::sync::LazyLock<StdMutex<HashSet<(u64, u64)>>> =
     std::sync::LazyLock::new(StdMutex::default);
+static CAPTURE_PARALLELISM: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::thread::available_parallelism()
+        .unwrap_or(NonZeroUsize::MIN)
+        .get()
+});
 static CAPTURE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| {
-        let cpus = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-        Arc::new(tokio::sync::Semaphore::new(cpus.get()))
-    });
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(*CAPTURE_PARALLELISM)));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,9 +153,16 @@ impl AttachedDisks {
     }
 
     async fn flush(self: &Arc<Self>) -> Result<()> {
-        let disks = Arc::clone(self);
-        tokio::task::spawn_blocking(move || disks.disks.iter().try_for_each(AttachedDisk::flush))
-            .await?
+        let jobs = (0..self.disks.len()).map(|index| {
+            let disks = Arc::clone(self);
+            async move { tokio::task::spawn_blocking(move || disks.disks[index].flush()).await? }
+        });
+        futures::stream::iter(jobs)
+            .buffer_unordered(*CAPTURE_PARALLELISM)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect()
     }
 
     pub(super) fn validate(&self, root: &Path) -> Result<()> {
@@ -173,13 +182,18 @@ impl AttachedDisks {
         self: &Arc<Self>,
         attempt_id: &str,
         directory: &Path,
+        mut first_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Vec<DiskManifest>> {
         let jobs = self.disks.iter().enumerate().map(|(index, disk)| {
             let disks = Arc::clone(self);
             let attempt = attempt_id.to_owned();
             let destination = directory.join(disk.role.file_name(false));
+            let permit = first_permit.take();
             async move {
-                let permit = Arc::clone(&CAPTURE_SLOTS).acquire_owned().await?;
+                let permit = match permit {
+                    Some(permit) => permit,
+                    None => Arc::clone(&CAPTURE_SLOTS).acquire_owned().await?,
+                };
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let disk = &disks.disks[index];
@@ -361,7 +375,9 @@ impl AttachedDisk {
             fs::metadata(self.owner.device_path())?.rdev() == self.device_number,
             "external block device generation changed"
         );
-        self.validate_device(&File::open(jailed.with_extension("block"))?)
+        self.validate_device(&File::open(
+            jailed.with_file_name(self.role.file_name(true)),
+        )?)
     }
 
     fn detach(&self, flush: bool) {
@@ -467,8 +483,12 @@ impl Drop for FirecrackerFilesystemDisks {
             .lock()
             .expect("filesystem disks poisoned")
             .remove(&self.sandbox_id);
-        // Device owners may stop servers when dropped; never do that under the map lock.
-        drop(detached);
+        if let Some(disks) = detached.and_then(Arc::into_inner) {
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn_blocking(move || drop(disks))),
+                Err(_) => drop(disks),
+            }
+        }
     }
 }
 
@@ -788,14 +808,6 @@ impl FilesystemManifest {
     }
 }
 
-/// Immutable disk files for checkpoint upload. Holding this guard prevents deletion.
-pub struct FirecrackerFilesystemCapture {
-    pub complete: bool,
-    pub base_image: PathBuf,
-    pub disks: Vec<PathBuf>,
-    _lease: SnapshotLease,
-}
-
 pub struct FirecrackerFilesystemSnapshotDisk {
     pub role: DiskRole,
     pub file: Option<PathBuf>,
@@ -808,24 +820,6 @@ pub struct FirecrackerFilesystemSnapshot {
     pub base_image: PathBuf,
     pub disks: Vec<FirecrackerFilesystemSnapshotDisk>,
     _lease: SnapshotLease,
-}
-
-impl FirecrackerFilesystemSnapshot {
-    fn into_files(self) -> Result<FirecrackerFilesystemCapture> {
-        Ok(FirecrackerFilesystemCapture {
-            complete: captures_complete(self.disks.iter().map(|disk| &disk.capture)),
-            base_image: self.base_image,
-            disks: self
-                .disks
-                .into_iter()
-                .map(|disk| {
-                    disk.file
-                        .context("provider snapshot has no materialized disk file")
-                })
-                .collect::<Result<_>>()?,
-            _lease: self._lease,
-        })
-    }
 }
 
 fn open_capture_manifest(
@@ -906,6 +900,7 @@ async fn capture_disks(
     manifest: FilesystemManifest,
     suspend: bool,
     attached: Option<Arc<AttachedDisks>>,
+    first_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> crate::SandboxResult<(SnapshotPayload, SnapshotLease)> {
     let workspace_requirement = if suspend {
         shared.external_workspace_requirement(
@@ -941,11 +936,15 @@ async fn capture_disks(
             .collect::<Vec<_>>();
         let from = root.clone();
         let to = temporary.path().to_owned();
+        let (local_permit, external_permit) = if local_roles.is_empty() {
+            (None, Some(first_permit))
+        } else {
+            (Some(first_permit), None)
+        };
         let local = async {
-            if local_roles.is_empty() {
+            let Some(permit) = local_permit else {
                 return Ok(Vec::new());
-            }
-            let permit = Arc::clone(&CAPTURE_SLOTS).acquire_owned().await?;
+            };
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 local_roles
@@ -970,7 +969,7 @@ async fn capture_disks(
             match &attached {
                 Some(disks) => {
                     disks
-                        .capture(&manifest.metadata.key, temporary.path())
+                        .capture(&manifest.metadata.key, temporary.path(), external_permit)
                         .await
                 }
                 None => Ok(Vec::new()),
@@ -994,8 +993,8 @@ async fn capture_disks(
             let payload = manifest.payload()?;
             if suspend {
                 publish_capture(&config, temporary.path(), &manifest, &payload.bytes)?;
-                if let Some((marker, workspace)) = workspace_requirement {
-                    write_workspace_restore_requirement(&marker, &workspace)?;
+                if let Some(requirement) = workspace_requirement {
+                    requirement.save()?;
                 }
             }
             Ok(payload)
@@ -1074,15 +1073,9 @@ impl FirecrackerSandboxBackend {
         let config = self.shared.config.clone();
         tokio::task::spawn_blocking(move || {
             let cached = base_image_cache_path(&config, &manifest.metadata.base_image_sha256);
-            match fs::symlink_metadata(&cached) {
-                Ok(metadata) => ensure!(
-                    metadata.is_file() && metadata.mode() & 0o222 == 0,
-                    "cached filesystem base is invalid"
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(error.into()),
+            if !link_cached_base(&cached, &destination)? {
+                return Ok(false);
             }
-            fs::hard_link(cached, &destination)?;
             File::open(
                 destination
                     .parent()
@@ -1168,14 +1161,6 @@ impl FirecrackerSandboxBackend {
         })
     }
 
-    /// Opens the immutable files referenced by a filesystem snapshot for upload.
-    pub async fn filesystem_snapshot_files(
-        &self,
-        payload: SnapshotPayload,
-    ) -> Result<FirecrackerFilesystemCapture> {
-        self.filesystem_snapshot(payload).await?.into_files()
-    }
-
     /// Pin the local files and expose each disk's capture kind and provider references.
     pub async fn filesystem_snapshot(
         &self,
@@ -1242,29 +1227,6 @@ impl FirecrackerSandboxBackend {
         .await?
     }
 
-    /// Imports the materialized disk files in capture order and verifies the base.
-    pub async fn import_filesystem_snapshot(
-        &self,
-        payload: SnapshotPayload,
-        base_image: PathBuf,
-        disks: Vec<PathBuf>,
-    ) -> crate::SandboxResult<SnapshotPayload> {
-        let manifest = FilesystemManifest::from_payload(&payload)?;
-        if manifest.disks.len() != disks.len() {
-            return Err(anyhow!("filesystem import disk set is incomplete").into());
-        }
-        self.import_filesystem_manifest(
-            manifest,
-            base_image,
-            disks
-                .into_iter()
-                .map(FirecrackerFilesystemImportDisk::CapturedFile)
-                .collect(),
-            FirecrackerFilesystemBaseVerification::Verify,
-        )
-        .await
-    }
-
     /// Import one disk per captured role, then register the devices needed for restore.
     /// Referenced snapshots must be portable. The caller authenticates the payload
     /// and verifies its disk data. Input files must remain stable through import.
@@ -1273,7 +1235,6 @@ impl FirecrackerSandboxBackend {
         payload: SnapshotPayload,
         base_image: PathBuf,
         disks: Vec<(DiskRole, FirecrackerFilesystemImportDisk)>,
-        verification: FirecrackerFilesystemBaseVerification,
     ) -> crate::SandboxResult<SnapshotPayload> {
         let manifest = FilesystemManifest::from_payload(&payload)?;
         let mut by_role = BTreeMap::new();
@@ -1294,7 +1255,7 @@ impl FirecrackerSandboxBackend {
         if let Some(role) = by_role.keys().next() {
             return Err(anyhow!("unknown filesystem import role: {role:?}").into());
         }
-        self.import_filesystem_manifest(manifest, base_image, ordered, verification)
+        self.import_filesystem_manifest(manifest, base_image, ordered)
             .await
     }
 
@@ -1303,7 +1264,6 @@ impl FirecrackerSandboxBackend {
         mut manifest: FilesystemManifest,
         base_image: PathBuf,
         disks: Vec<FirecrackerFilesystemImportDisk>,
-        verification: FirecrackerFilesystemBaseVerification,
     ) -> crate::SandboxResult<SnapshotPayload> {
         let config = self.shared.config.clone();
         tokio::task::spawn_blocking(move || {
@@ -1319,7 +1279,6 @@ impl FirecrackerSandboxBackend {
                 &base_image,
                 &manifest.metadata.base_image_sha256,
                 &temporary.path().join("base.ext4"),
-                verification,
             )?;
             for (disk, saved) in disks.into_iter().zip(&mut manifest.disks) {
                 let name = saved.role.file_name(false);
@@ -1561,16 +1520,12 @@ impl FirecrackerSandboxBackend {
                 && observe_machine_process(&self.shared.pid_path(&record.machine_id))?
                     == Some(false)
             {
-                if let Some((marker, saved)) = self
+                if let Some(requirement) = self
                     .shared
                     .external_workspace_requirement(&record, &family)?
                 {
-                    validate_workspace(&saved)?;
-                    tokio::task::spawn_blocking(move || {
-                        write_workspace_restore_requirement(&marker, &saved)
-                    })
-                    .await
-                    .map_err(anyhow::Error::from)??;
+                    validate_workspace(&requirement.workspace)?;
+                    requirement.save_async().await?;
                     needs_recovery = true;
                 }
                 self.shared
@@ -1616,15 +1571,16 @@ impl FirecrackerSandboxBackend {
             let config = self.shared.config.clone();
             let request_for_disks = resolved.clone();
             let capture_for_disks = Arc::clone(&capture);
-            let disks = tokio::task::spawn_blocking(move || {
-                install_disks(
+            let (record, disks) = tokio::task::spawn_blocking(move || {
+                let disks = install_disks(
                     &config,
                     &record,
                     &request_for_disks,
                     &capture_for_disks,
                     template,
                     attached.as_deref(),
-                )
+                )?;
+                Ok::<_, anyhow::Error>((record, disks))
             })
             .await
             .map_err(anyhow::Error::from)??;
@@ -1641,6 +1597,7 @@ impl FirecrackerSandboxBackend {
                     ResolvedAcquisition::Restore {
                         capacity: reservation,
                         preparation,
+                        record: Box::new(record),
                     },
                     acquisition,
                 )
@@ -1750,6 +1707,10 @@ pub(super) async fn snapshot_filesystem(
                 .await?;
         }
         let layout = FilesystemLayout::from_spec(&request.spec);
+        let first_permit = Arc::clone(&CAPTURE_SLOTS)
+            .acquire_owned()
+            .await
+            .context("reserving Firecracker filesystem capture capacity")?;
         if process_running(&shared.pid_path(&machine_id)) {
             let guest = GuestClient::new(
                 Arc::clone(&shared),
@@ -1789,7 +1750,7 @@ pub(super) async fn snapshot_filesystem(
         .await
         .map_err(anyhow::Error::from)??;
         let (payload, _capture_lease) =
-            capture_disks(&shared, &source, manifest, suspend, attached).await?;
+            capture_disks(&shared, &source, manifest, suspend, attached, first_permit).await?;
         if suspend {
             // The capture is published and the source is paused. Cleanup can
             // be retried independently if exit cannot be confirmed.
@@ -1867,37 +1828,44 @@ pub enum FirecrackerFilesystemImportDisk {
     CallerManagedFile(PathBuf),
 }
 
-#[derive(Clone, Copy)]
-pub enum FirecrackerFilesystemBaseVerification {
-    Verify,
-    /// The caller has verified the base image against the digest in the payload.
-    CallerVerified,
-}
-
 fn prepare_imported_base(
     config: &FirecrackerConfig,
     source: &Path,
     digest: &str,
     target: &Path,
-    verification: FirecrackerFilesystemBaseVerification,
 ) -> Result<()> {
     let cached = base_image_cache_path(config, digest);
-    match fs::hard_link(&cached, target) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("linking cached filesystem base"),
+    if link_cached_base(&cached, target)? {
+        return Ok(());
     }
     copy_sparse_reflink(source, target)?;
-    if matches!(verification, FirecrackerFilesystemBaseVerification::Verify) {
-        ensure!(
-            super::super::firecracker_image::sha256_hex_of_file(target)? == digest,
-            "filesystem import base image does not match"
-        );
-    }
+    ensure!(
+        super::super::firecracker_image::sha256_hex_of_file(target)? == digest,
+        "filesystem import base image does not match"
+    );
     fs::set_permissions(target, Permissions::from_mode(0o444))?;
     cache_base_image(config, target, digest)?;
     fs::remove_file(target)?;
-    fs::hard_link(cached, target)?;
+    fs::hard_link(cached, target).context("linking cached filesystem base")?;
+    Ok(())
+}
+
+fn link_cached_base(cached: &Path, target: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(cached) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    validate_cached_base(&metadata)?;
+    fs::hard_link(cached, target).context("linking cached filesystem base")?;
+    Ok(true)
+}
+
+fn validate_cached_base(metadata: &fs::Metadata) -> Result<()> {
+    ensure!(
+        metadata.is_file() && metadata.mode() & 0o222 == 0,
+        "cached filesystem base is invalid"
+    );
     Ok(())
 }
 
@@ -1910,7 +1878,9 @@ fn cache_base_image(config: &FirecrackerConfig, source: &Path, digest: &str) -> 
             File::open(&cached)?.sync_all()?;
             File::open(parent)?.sync_all()?;
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            validate_cached_base(&fs::symlink_metadata(&cached)?)?;
+        }
         Err(error) => return Err(error).context("pinning filesystem capture base image"),
     }
     Ok(cached.canonicalize()?)
@@ -2023,6 +1993,7 @@ fn run_workspace_tool(
     program: &str,
     args: &[&str],
     allowed_status: &[i32],
+    timeout: Duration,
 ) -> Result<()> {
     use std::os::fd::AsRawFd;
 
@@ -2045,20 +2016,61 @@ fn run_workspace_tool(
             Ok(())
         });
     }
-    let output = command
-        .output()
-        .with_context(|| format!("running {program}"))?;
-    ensure!(
-        output
-            .status
-            .code()
-            .is_some_and(|code| allowed_status.contains(&code)),
-        "{program} failed for the staged Firecracker workspace ({}): {}{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(())
+    // Workspace installation already runs on the blocking pool. Use the
+    // runtime's process pipes here so output and exit share the same deadline.
+    tokio::runtime::Handle::current().block_on(async {
+        let mut child = tokio::process::Command::from(command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("running {program}"))?;
+        let stdout = child.stdout.take().expect("workspace tool stdout is piped");
+        let stderr = child.stderr.take().expect("workspace tool stderr is piped");
+        let output = tokio::time::timeout(timeout, async {
+            tokio::try_join!(
+                child.wait(),
+                workspace_tool_output(stdout),
+                workspace_tool_output(stderr)
+            )
+        })
+        .await
+        .with_context(|| format!("{program} timed out after {timeout:?}"))
+        .and_then(|output| output.with_context(|| format!("waiting for {program}")));
+        if output.is_err() {
+            let killed = child.start_kill();
+            child
+                .wait()
+                .await
+                .with_context(|| format!("reaping {program}"))?;
+            killed.with_context(|| format!("stopping {program}"))?;
+        }
+        let (status, stdout, stderr) = output?;
+        ensure!(
+            status
+                .code()
+                .is_some_and(|code| allowed_status.contains(&code)),
+            "{program} failed for the staged Firecracker workspace ({status}): {}{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn workspace_tool_output(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+) -> std::io::Result<Vec<u8>> {
+    const MAX_DIAGNOSTIC_BYTES: u64 = 16 * 1024;
+    let mut output = Vec::new();
+    (&mut pipe)
+        .take(MAX_DIAGNOSTIC_BYTES)
+        .read_to_end(&mut output)
+        .await?;
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(output)
 }
 
 #[cfg(target_os = "linux")]
@@ -2067,6 +2079,7 @@ fn grow_workspace(
     size: u64,
     uid: u32,
     external: Option<(u64, &AttachedDisk)>,
+    timeout: Duration,
 ) -> Result<()> {
     let device;
     let path = if let Some((original, identity)) = external {
@@ -2078,7 +2091,7 @@ fn grow_workspace(
         if capacity == original {
             return Ok(());
         }
-        device = path.with_extension("block");
+        device = path.with_file_name(DiskRole::Workspace.file_name(true));
         device.as_path()
     } else {
         if fs::metadata(path)?.len() >= size {
@@ -2093,11 +2106,11 @@ fn grow_workspace(
     // The parsers operate on guest-controlled data. Give the VM's unprivileged
     // UID access to this copy via an open descriptor, leaving the parent private.
     chown(path, Some(uid), Some(uid))?;
-    run_workspace_tool(&disk, uid, "e2fsck", &["-pf"], &[0, 1])?;
+    run_workspace_tool(&disk, uid, "e2fsck", &["-pf"], &[0, 1], timeout)?;
     if external.is_none() {
         disk.set_len(size)?;
     }
-    run_workspace_tool(&disk, uid, "resize2fs", &[], &[0])
+    run_workspace_tool(&disk, uid, "resize2fs", &[], &[0], timeout)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2106,6 +2119,7 @@ fn grow_workspace(
     _size: u64,
     _uid: u32,
     _external: Option<(u64, &AttachedDisk)>,
+    _timeout: Duration,
 ) -> Result<()> {
     bail!("Firecracker workspace growth requires Linux")
 }
@@ -2189,6 +2203,7 @@ fn install_disks(
                 size.get(),
                 host_uid,
                 external.map(|disk| (source.capacity_bytes, disk)),
+                Duration::from_millis(config.timeouts.guest_request_timeout_ms),
             )?;
         }
         if has_file {

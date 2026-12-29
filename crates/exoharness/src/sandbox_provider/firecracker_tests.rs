@@ -81,14 +81,14 @@ fn ordinary_launch_relinks_durable_disks_after_an_uncommitted_restore() -> Resul
     let jailed = root.path().join("workspace.ext4");
     fs::write(&durable, b"previous")?;
     fs::write(&jailed, b"restored")?;
-    link_durable_disk(&durable, &jailed, true)?;
+    link_durable_disk(&durable, &jailed, DiskPreparation::Staged)?;
     assert_eq!(fs::read(&jailed)?, b"restored");
     assert_eq!(fs::read(&durable)?, b"previous");
-    link_durable_disk(&durable, &jailed, false)?;
+    link_durable_disk(&durable, &jailed, DiskPreparation::Fresh)?;
     assert_eq!(fs::read(&jailed)?, b"previous");
     assert_eq!(fs::metadata(&durable)?.ino(), fs::metadata(&jailed)?.ino());
     fs::remove_file(&jailed)?;
-    assert!(link_durable_disk(&durable, &jailed, true).is_err());
+    assert!(link_durable_disk(&durable, &jailed, DiskPreparation::Staged).is_err());
     Ok(())
 }
 
@@ -576,20 +576,22 @@ fn persisted_lease_expires_machine_after_idle_ttl() {
             .is_empty()
     );
     assert!(
-        !machine_lease_expired(
+        expired_machine_record(
             directory.path(),
             &record.machine_id,
             last_used + Duration::from_secs(59)
         )
         .unwrap()
+        .is_none()
     );
     assert!(
-        machine_lease_expired(
+        expired_machine_record(
             directory.path(),
             &record.machine_id,
             last_used + Duration::from_secs(60)
         )
         .unwrap()
+        .is_some()
     );
     assert_eq!(
         expired_machine_ids(directory.path(), last_used + Duration::from_secs(60)).unwrap(),
@@ -1587,7 +1589,7 @@ async fn expired_external_allocation_releases_slot_and_backing_file() -> Result<
     fs::write(&backing, b"overlay")?;
     fs::hard_link(&backing, jail.join(role.file_name(false)))?;
     backend.shared.touch_machine_lease(&id).await?;
-    assert!(machine_lease_expired(root, &id, SystemTime::now())?);
+    assert!(expired_machine_record(root, &id, SystemTime::now())?.is_some());
 
     backend.reap_expired_machines().await?;
 
