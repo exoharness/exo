@@ -443,6 +443,7 @@ mod tests {
             idle_ttl_seconds: None,
             snapshot_template: None,
             snapshot_network_slot: None,
+            workspace_recovery: None,
         }
     }
 

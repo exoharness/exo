@@ -1779,6 +1779,20 @@ async fn native_controller_adoption_requires_matching_durable_disks() -> Result<
             controller.acquire(request.clone()).await,
             "invalid local disk",
         )?;
+        assert_error_contains(
+            controller
+                .suspend(request.clone(), SnapshotKind::Filesystem)
+                .await,
+            "invalid local disk",
+        )?;
+        assert!(
+            !config
+                .state_root
+                .join("filesystem-snapshots")
+                .join(stable_id(&request.sandbox_id))
+                .exists()
+        );
+        assert_eq!(fs::read_to_string(&pid_path)?, pid);
         assert_eq!(fs::read(&workspace)?, b"previous workspace");
         fs::rename(previous_workspace, workspace)?;
         let previous_resource = resource.with_extension("saved");
@@ -1815,11 +1829,13 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
         Expiry,
         Stop,
         ControllerRestart,
+        InterruptedRestore,
     }
     for loss in [
         WorkspaceLoss::Expiry,
         WorkspaceLoss::Stop,
         WorkspaceLoss::ControllerRestart,
+        WorkspaceLoss::InterruptedRestore,
     ] {
         let temp = tempfile::Builder::new().prefix("x").tempdir()?;
         let image = std::env::var("FIRECRACKER_IMAGE")?;
@@ -1858,7 +1874,7 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
             let record = restored_machine(controller, restored.as_ref()).await?;
             match loss {
                 WorkspaceLoss::Expiry => controller.reap_expired_machines().await?,
-                WorkspaceLoss::Stop => restored.stop().await?,
+                WorkspaceLoss::Stop | WorkspaceLoss::InterruptedRestore => restored.stop().await?,
                 WorkspaceLoss::ControllerRestart => {
                     controller.shutdown_external_filesystems().await?
                 }
@@ -1927,6 +1943,49 @@ async fn native_external_workspace_recovers_from_checkpoint() -> Result<()> {
             }
             assert!(marker.is_file());
 
+            if matches!(loss, WorkspaceLoss::InterruptedRestore) {
+                let acquisition = Arc::new(AcquisitionGuard {
+                    shared: Arc::clone(&controller.shared),
+                    claim: StdMutex::default(),
+                });
+                let interrupted = controller
+                    .acquire_filesystem_request(
+                        FirecrackerRequest::from(request.clone()),
+                        snapshot.clone(),
+                        None,
+                        Arc::clone(&acquisition),
+                    )
+                    .await?;
+                assert_eq!(interrupted.is_running().await?, Some(true));
+                assert!(marker.is_file());
+                let record = &interrupted.machine.record;
+                let slot = resource_slot_path(&config.state_root, record.slot);
+                let pid_path = controller.shared.pid_path(&record.machine_id);
+                let pid = fs::read_to_string(&pid_path)?;
+                // Drop the controller's claim without commit or rollback, as on a crash.
+                assert!(acquisition.claim.lock().unwrap().take().is_some());
+                drop((interrupted, acquisition));
+                drop(backend.take());
+                let controller =
+                    backend.insert(FirecrackerSandboxBackend::new(config.clone()).await?);
+                assert_error_contains(
+                    controller.acquire(request.clone()).await,
+                    "requires a filesystem checkpoint restore",
+                )?;
+
+                // A replacement slot with the same owner text is a different allocation.
+                let saved_slot = slot.with_extension("saved");
+                fs::rename(&slot, &saved_slot)?;
+                fs::copy(&saved_slot, &slot)?;
+                let retry = controller
+                    .acquire_from_snapshot(request.clone(), snapshot.clone())
+                    .await;
+                fs::rename(saved_slot, slot)?;
+                assert_error_contains(retry, "no longer owns its resource slot")?;
+                assert_eq!(fs::read_to_string(pid_path)?, pid);
+                assert!(marker.is_file());
+            }
+            let controller = backend.as_ref().unwrap();
             let recovered = controller
                 .acquire_from_snapshot(request.clone(), snapshot)
                 .await?;

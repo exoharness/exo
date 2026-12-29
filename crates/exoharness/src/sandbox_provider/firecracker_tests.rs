@@ -478,6 +478,7 @@ fn capacity_scan_counts_processes_instead_of_manifests() {
         idle_ttl_seconds: Some(60),
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     let dead = MachineRecord {
         machine_id: "fc-dead".to_string(),
@@ -526,6 +527,7 @@ fn manifest_publish_does_not_replace_an_existing_machine() {
         idle_ttl_seconds: Some(60),
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     let second = MachineRecord {
         spec_hash: "second".to_string(),
@@ -559,6 +561,7 @@ fn persisted_lease_expires_machine_after_idle_ttl() {
         idle_ttl_seconds: Some(60),
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     write_manifest(directory.path(), &record).unwrap();
     touch_machine_lease(directory.path(), &record.machine_id).unwrap();
@@ -655,6 +658,7 @@ fn snapshot_gc_reaps_only_unreferenced_fork_templates() {
                 lifecycle: SnapshotTemplateLifecycle::Machine,
             }),
             snapshot_network_slot: Some(0),
+            workspace_recovery: None,
         },
     )
     .unwrap();
@@ -723,6 +727,7 @@ fn snapshot_gc_does_not_delete_fork_between_capture_and_manifest_publish() {
                 lifecycle: SnapshotTemplateLifecycle::Machine,
             }),
             snapshot_network_slot: Some(0),
+            workspace_recovery: None,
         },
     )
     .unwrap();
@@ -772,6 +777,7 @@ fn fork_snapshots_are_unique_per_target() {
             lifecycle: SnapshotTemplateLifecycle::Machine,
         }),
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
 
     let first = fork_snapshot_template_key(&source, "fc-target-1");
@@ -802,6 +808,7 @@ fn explicit_snapshots_are_unique_and_reusable() {
         idle_ttl_seconds: Some(60),
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     let first_id = Uuid::from_u128(1);
     let second_id = Uuid::from_u128(2);
@@ -1750,6 +1757,7 @@ async fn idle_reap_closes_egress_before_machine_cleanup_can_fail() -> Result<()>
         idle_ttl_seconds: Some(0),
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     write_manifest(directory.path(), &record)?;
     let shared = test_shared(config, HashMap::new())?;
@@ -1841,6 +1849,7 @@ impl DurableStopFixture {
             idle_ttl_seconds: None,
             snapshot_template: None,
             snapshot_network_slot: None,
+            workspace_recovery: None,
         };
         write_manifest(directory.path(), &record)?;
         let shared = test_shared(
@@ -2169,6 +2178,7 @@ fn resource_disks_have_independent_guest_mounts_and_read_only_drives() -> Result
         idle_ttl_seconds: None,
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     let configuration =
         firecracker_vm_configuration(&FirecrackerConfig::default(), &request, &record)?;

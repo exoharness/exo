@@ -671,6 +671,10 @@ impl FilesystemManifest {
             is_format(&payload.format),
             "not a Firecracker filesystem snapshot"
         );
+        ensure!(
+            payload.bytes.len() <= capture_store::MAX_MANIFEST_BYTES,
+            "capture manifest exceeds its limit"
+        );
         let manifest = Self::from_wire(serde_json::from_slice(&payload.bytes)?)?;
         ensure!(
             manifest.format() == payload.format,
@@ -897,6 +901,16 @@ async fn capture_disks(
     suspend: bool,
     attached: Option<Arc<AttachedDisks>>,
 ) -> crate::SandboxResult<(SnapshotPayload, SnapshotLease)> {
+    let workspace_requirement = if suspend {
+        shared.external_workspace_requirement(
+            source,
+            &sandbox_lifecycle_key(&manifest.metadata.sandbox_id),
+        )?
+    } else {
+        None
+    };
+    let local_workspace =
+        suspend && source.workspace_id.is_some() && workspace_requirement.is_none();
     let config = shared.config.clone();
     let machine_id = source.machine_id.clone();
     let root = jail_root(&config, &machine_id);
@@ -963,25 +977,20 @@ async fn capture_disks(
         Ok::<_, anyhow::Error>(disks)
     }
     .await;
-    let local_workspace =
-        source.workspace_id.is_some() && !source.is_external_disk(DiskRole::Workspace);
-    let suspended_source = suspend.then(|| source.clone());
-    let shared = Arc::clone(shared);
     tokio::task::spawn_blocking(move || {
         let captured = (|| {
             manifest.disks = captured_disks?;
-            if suspend && local_workspace {
+            if local_workspace {
                 manifest.metadata.source_workspace = Some(WorkspaceSource::from(&fs::metadata(
                     root.join(DiskRole::Workspace.file_name(false)),
                 )?));
             }
             let payload = manifest.payload()?;
-            if let Some(source) = &suspended_source {
+            if suspend {
                 publish_capture(&config, temporary.path(), &manifest, &payload.bytes)?;
-                shared.preserve_external_workspace_blocking(
-                    source,
-                    &sandbox_lifecycle_key(&manifest.metadata.sandbox_id),
-                )?;
+                if let Some((marker, workspace)) = workspace_requirement {
+                    write_workspace_restore_requirement(&marker, &workspace)?;
+                }
             }
             Ok(payload)
         })();
@@ -1460,6 +1469,7 @@ impl FirecrackerSandboxBackend {
         let mut resolved = prepare_request(request)?;
         validate_resource_shape(resolved.spec.resources.unwrap_or_default())?;
         let resource_grant = manifest.metadata.resource_grant;
+        let checkpoint_key = manifest.metadata.key.clone();
         let shared = Arc::clone(&self.shared);
         let (capture, image) = tokio::task::spawn_blocking(move || {
             let capture = open_capture_manifest(&shared.config, &manifest)?;
@@ -1486,29 +1496,27 @@ impl FirecrackerSandboxBackend {
             .lifecycle_locks
             .lock_sandbox(&resolved.sandbox_id)
             .await;
-        let marker = self.shared.workspace_restore_marker(&resolved.sandbox_id);
+        let family = sandbox_lifecycle_key(&resolved.sandbox_id);
+        let marker = workspace_restore_marker(&self.shared.config.state_root, &family);
+        let workspace = resolved
+            .spec
+            .durable_file_systems
+            .first()
+            .map(|workspace| workspace_id(&resolved.sandbox_id, &workspace.name));
         let validate_workspace = |saved: &str| {
-            if template
-                || !resolved
-                    .spec
-                    .durable_file_systems
-                    .first()
-                    .is_some_and(|workspace| {
-                        workspace_id(&resolved.sandbox_id, &workspace.name) == saved
-                    })
-            {
+            if template || workspace.as_deref() != Some(saved) {
                 return Err(crate::SandboxFailure::InvalidRequest {
                     message: "filesystem checkpoint must restore the external workspace".into(),
                 });
             }
             Ok(())
         };
-        let mut workspace_marker = match tokio::fs::read_to_string(&marker).await {
+        let mut needs_recovery = match tokio::fs::read_to_string(&marker).await {
             Ok(saved) => {
                 validate_workspace(&saved)?;
-                Some(marker.clone())
+                true
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
         self.shared.finish_machine_teardown(&id).await?;
@@ -1517,25 +1525,38 @@ impl FirecrackerSandboxBackend {
                 self.shared
                     .finish_machine_teardown(&record.machine_id)
                     .await?;
+            } else if needs_recovery
+                && record.machine_id == id
+                && record.spec_hash == spec_hash
+                && record.workspace_id == workspace
+                && !record.has_external_disks()
+                && let Some(recovery) = &record.workspace_recovery
+                && recovery.checkpoint_key == checkpoint_key
+                && self.shared.uncommitted_allocation(&id).is_none()
+            {
+                // The controller lock excludes an earlier controller. The persisted
+                // intent and slot identity distinguish its unfinished restore from a
+                // live VM that merely shares the sandbox's recovery marker.
+                recovery
+                    .verify_slot(&self.shared.config.state_root, &record)
+                    .await?;
+                self.shared.teardown_machine(&id, Some(record)).await?;
             } else if record.has_external_disks()
                 && !self.shared.has_active_filesystem_disks(&record.machine_id)
                 && observe_machine_process(&self.shared.pid_path(&record.machine_id))?
                     == Some(false)
             {
-                if record.is_external_disk(DiskRole::Workspace) {
-                    validate_workspace(
-                        record
-                            .workspace_id
-                            .as_deref()
-                            .context("external workspace allocation has no workspace ID")?,
-                    )?;
-                    self.shared
-                        .preserve_external_workspace(
-                            &record,
-                            &sandbox_lifecycle_key(&resolved.sandbox_id),
-                        )
-                        .await?;
-                    workspace_marker = Some(marker.clone());
+                if let Some((marker, saved)) = self
+                    .shared
+                    .external_workspace_requirement(&record, &family)?
+                {
+                    validate_workspace(&saved)?;
+                    tokio::task::spawn_blocking(move || {
+                        write_workspace_restore_requirement(&marker, &saved)
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)??;
+                    needs_recovery = true;
                 }
                 self.shared
                     .cleanup_machine(&record.machine_id, true)
@@ -1545,24 +1566,27 @@ impl FirecrackerSandboxBackend {
             }
         }
         let reservation = self.shared.reserve_machine_capacity(&id).await?;
+        let external_disks = attached
+            .as_ref()
+            .map_or_else(Vec::new, |disks| disks.roles());
+        let recovery = (needs_recovery && external_disks.is_empty())
+            .then_some(SnapshotMachineRecord::WorkspaceRecovery(checkpoint_key));
         let (record, claim) = self
             .shared
             .new_machine_record(
                 &resolved,
                 &id,
                 &spec_hash,
-                None,
+                recovery,
                 resource_grant,
-                attached
-                    .as_ref()
-                    .map_or_else(Vec::new, |disks| disks.roles()),
+                external_disks,
             )
             .await?;
         acquisition.arm(
             &record,
             claim,
             Some(StagedRestore {
-                workspace_marker,
+                workspace_marker: needs_recovery.then_some(marker),
                 ..Default::default()
             }),
         );
@@ -1669,6 +1693,7 @@ pub(super) async fn snapshot_filesystem(
             .await
             .get(&request.sandbox_id)
             .cloned();
+        let persisted = entry.is_none();
         let machine_id = match entry {
             Some(entry) => entry.machine_id,
             None => {
@@ -1704,6 +1729,11 @@ pub(super) async fn snapshot_filesystem(
             .into());
         }
         let attached = shared.attached_disks(&source).await?;
+        if persisted {
+            shared
+                .validate_persisted_local_disks(&request, &source)
+                .await?;
+        }
         let layout = FilesystemLayout::from_spec(&request.spec);
         if process_running(&shared.pid_path(&machine_id)) {
             let guest = GuestClient::new(
