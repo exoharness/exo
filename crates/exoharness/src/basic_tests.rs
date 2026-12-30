@@ -306,7 +306,7 @@ async fn local_process_sandbox_contract_start_process_long_running_protocol() {
 
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "firecracker")]
-#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or nested virtualization through Lima on macOS"]
+#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or the Firecracker VM on macOS"]
 async fn firecracker_sandbox_contract_start_process_stdio_and_env() {
     let handle = firecracker_contract_handle("stdio-and-env").await;
     crate::contract_tests::sandbox_handle_start_process_supports_interactive_stdio_and_env(
@@ -373,7 +373,7 @@ async fn firecracker_sandbox_contract_start_process_stdio_and_env() {
 
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "firecracker")]
-#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or nested virtualization through Lima on macOS"]
+#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or the Firecracker VM on macOS"]
 async fn firecracker_sandbox_contract_start_process_long_running_protocol() {
     let handle = firecracker_contract_handle("long-running-protocol").await;
     crate::contract_tests::sandbox_handle_start_process_supports_long_running_request_response_protocol(
@@ -385,7 +385,7 @@ async fn firecracker_sandbox_contract_start_process_long_running_protocol() {
 
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "firecracker")]
-#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or nested virtualization through Lima on macOS"]
+#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or the Firecracker VM on macOS"]
 async fn firecracker_fork_captures_current_source_state() {
     let config = firecracker_test_config();
     let backend = crate::sandbox_provider::firecracker_backend_for_test(config)
@@ -452,7 +452,7 @@ async fn firecracker_fork_captures_current_source_state() {
 
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "firecracker")]
-#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or nested virtualization through Lima on macOS"]
+#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or the Firecracker VM on macOS"]
 async fn firecracker_snapshot_restores_multiple_independent_targets() {
     let config = firecracker_test_config();
     let backend = crate::sandbox_provider::firecracker_backend_for_test(config)
@@ -537,7 +537,7 @@ async fn firecracker_snapshot_restores_multiple_independent_targets() {
 
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "firecracker")]
-#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or nested virtualization through Lima on macOS"]
+#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or the Firecracker VM on macOS"]
 async fn firecracker_adopts_running_machine_after_backend_restart() {
     let config = firecracker_test_config();
     let mut request = provider_contract_request(
@@ -581,7 +581,7 @@ async fn firecracker_adopts_running_machine_after_backend_restart() {
     drop(machine);
     drop(backend);
 
-    // On macOS the first Lima bridge exits asynchronously after its final
+    // On macOS the first VM bridge exits asynchronously after its final
     // client is dropped. A new CLI process naturally incurs this delay too.
     tokio::time::sleep(Duration::from_millis(250)).await;
     let backend = crate::sandbox_provider::firecracker_backend_for_test(config)
@@ -614,7 +614,7 @@ async fn firecracker_adopts_running_machine_after_backend_restart() {
 
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "firecracker")]
-#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or nested virtualization through Lima on macOS"]
+#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or the Firecracker VM on macOS"]
 async fn firecracker_sandbox_contract_durable_file_system_survives_stop_and_reacquire() {
     crate::contract_tests::sandbox_backend_durable_file_system_survives_stop_and_reacquire(
         firecracker_contract_backend().await,
@@ -626,7 +626,7 @@ async fn firecracker_sandbox_contract_durable_file_system_survives_stop_and_reac
 
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "firecracker")]
-#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or nested virtualization through Lima on macOS"]
+#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or the Firecracker VM on macOS"]
 async fn firecracker_sandbox_contract_workdir_survives_stop_and_reacquire() {
     crate::contract_tests::sandbox_backend_workdir_survives_stop_and_reacquire(
         firecracker_contract_backend().await,
@@ -638,7 +638,7 @@ async fn firecracker_sandbox_contract_workdir_survives_stop_and_reacquire() {
 
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "firecracker")]
-#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or nested virtualization through Lima on macOS"]
+#[ignore = "uses a real Firecracker sandbox; requires Linux KVM or the Firecracker VM on macOS"]
 async fn firecracker_sandbox_contract_long_running_process_and_workdir_survive_stop_and_reacquire()
 {
     crate::contract_tests::sandbox_backend_long_running_process_and_workdir_survive_stop_and_reacquire(

@@ -1,16 +1,12 @@
-//! macOS transport for the Linux Firecracker backend.
+//! macOS client for the Linux Firecracker backend.
 //!
-//! Firecracker only runs on Linux/KVM. On Apple silicon that supports nested
-//! virtualization, Lima can provide the Linux/KVM boundary while the Exo caller
-//! remains a native macOS process:
-//! https://developer.apple.com/documentation/virtualization/vzgenericplatformconfiguration/isnestedvirtualizationsupported
-//! https://github.com/lima-vm/lima/blob/master/templates/default.yaml
+//! Firecracker needs Linux and KVM, so `support/firecracker/vm/vm.py` runs the
+//! backend in a Linux VM and exposes its bridge on a Unix socket.
 
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
@@ -24,8 +20,8 @@ use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadBuf};
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::UnixStream;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -43,7 +39,7 @@ use crate::sandbox::{
 use crate::{FirecrackerRequest, SandboxRequest, SandboxResult};
 use crate::{SandboxAttachment, SandboxProcessParts};
 
-use super::FirecrackerLimaConfig;
+use super::FirecrackerMacosConfig;
 use super::firecracker::FirecrackerConfig;
 use super::firecracker_bridge::{
     FirecrackerBridgeClientFrame, FirecrackerBridgeRequest, FirecrackerBridgeResponse,
@@ -58,20 +54,16 @@ static CONSUMABLE_SNAPSHOT_FORMATS: [SnapshotFormat; 2] = [
 
 const BRIDGE_FRAME_QUEUE_DEPTH: usize = 16;
 const BRIDGE_STREAM_QUEUE_DEPTH: usize = 16;
-static LIMA_ONE_SHOT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-// The bridge runs as root inside Lima. Install the locally built executable to
-// a root-owned path before sudo executes it so the build user cannot swap it.
-const BRIDGE_INSTALL_PATH: &str = "/usr/local/libexec/exo-firecracker-bridge";
-
+static ONE_SHOT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
-pub struct LimaFirecrackerSandboxBackend {
+pub struct MacosFirecrackerSandboxBackend {
     external_proxy: Option<crate::egress::ExternalProxyConfig>,
-    egress: Arc<EgressRuntime<LimaFirecrackerSandboxHandle>>,
+    egress: Arc<EgressRuntime<MacosFirecrackerSandboxHandle>>,
     config: FirecrackerConfig,
-    bridge: Arc<LimaBridgeManager>,
+    bridge: Arc<MacosBridgeManager>,
 }
 
-impl LimaFirecrackerSandboxBackend {
+impl MacosFirecrackerSandboxBackend {
     async fn terminate_request(&self, request: SandboxRequest) -> Result<()> {
         match self
             .request(FirecrackerBridgeRequest::Terminate {
@@ -81,7 +73,7 @@ impl LimaFirecrackerSandboxBackend {
             .await?
         {
             FirecrackerBridgeResponse::Unit => Ok(()),
-            _ => bail!("Firecracker Lima bridge returned the wrong response to terminate"),
+            _ => bail!("Firecracker VM bridge returned the wrong response to terminate"),
         }
     }
 
@@ -114,9 +106,9 @@ impl LimaFirecrackerSandboxBackend {
             })
             .await?
         else {
-            bail!("Lima bridge did not return egress listeners");
+            bail!("Firecracker VM bridge did not return egress listeners");
         };
-        Ok(Arc::new(LimaEgressTransport::new(
+        Ok(Arc::new(MacosEgressTransport::new(
             connection,
             listener_id,
             endpoints,
@@ -128,7 +120,7 @@ impl LimaFirecrackerSandboxBackend {
         request: SandboxRequest,
         snapshot: Option<SnapshotPayload>,
         egress: Option<Arc<SandboxEgress>>,
-    ) -> crate::SandboxResult<LimaFirecrackerSandboxHandle> {
+    ) -> crate::SandboxResult<MacosFirecrackerSandboxHandle> {
         let restoring = snapshot.is_some();
         let mut handle = self
             .acquire_request(
@@ -169,15 +161,15 @@ impl LimaFirecrackerSandboxBackend {
         &self,
         request: FirecrackerRequest,
         snapshot: Option<SnapshotPayload>,
-    ) -> crate::SandboxResult<LimaFirecrackerSandboxHandle> {
+    ) -> crate::SandboxResult<MacosFirecrackerSandboxHandle> {
         // A one-shot Firecracker handle destroys its VM after the command. Do
         // not eagerly acquire it here and then acquire a second VM when the
         // command crosses the bridge.
         if request.lifecycle.idle_ttl.is_none() {
-            let sequence = LIMA_ONE_SHOT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            return Ok(LimaFirecrackerSandboxHandle {
+            let sequence = ONE_SHOT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            return Ok(MacosFirecrackerSandboxHandle {
                 egress: None,
-                id: format!("firecracker-lima-oneshot:{sequence}"),
+                id: format!("firecracker-macos-oneshot:{sequence}"),
                 provider_state: None,
                 effective_image: None,
                 source_ipv4: None,
@@ -207,32 +199,24 @@ impl LimaFirecrackerSandboxBackend {
         } = response
         else {
             return Err(anyhow::anyhow!(
-                "Firecracker Lima bridge returned the wrong response to acquire"
+                "Firecracker VM bridge returned the wrong response to acquire"
             )
             .into());
         };
         Ok(self.bound_handle(request, id, provider_state, effective_image, source_ipv4)?)
     }
 
-    pub async fn new(config: FirecrackerConfig, lima: FirecrackerLimaConfig) -> Result<Self> {
-        Self::new_with_egress(config, lima, None, Arc::new(PublicUpstreamResolver)).await
+    pub async fn new(config: FirecrackerConfig, macos: FirecrackerMacosConfig) -> Result<Self> {
+        Self::new_with_egress(config, macos, None, Arc::new(PublicUpstreamResolver)).await
     }
 
     pub(crate) async fn new_with_egress(
         config: FirecrackerConfig,
-        lima: FirecrackerLimaConfig,
+        macos: FirecrackerMacosConfig,
         resolver: Option<Arc<dyn EgressCredentialResolver>>,
         upstream: Arc<dyn UpstreamResolver>,
     ) -> Result<Self> {
-        let build_bridge = lima.bridge_binary.is_none();
-        let bridge = Arc::new(LimaBridgeManager::new(
-            lima.limactl,
-            lima.instance,
-            lima.bridge_binary
-                .unwrap_or_else(|| PathBuf::from(BRIDGE_INSTALL_PATH)),
-            build_bridge,
-        ));
-        bridge.prepare_bridge(&lima.target_dir).await?;
+        let bridge = Arc::new(MacosBridgeManager::new(macos.socket));
         bridge.connection().await?;
         Ok(Self {
             external_proxy: None,
@@ -256,12 +240,12 @@ impl LimaFirecrackerSandboxBackend {
         provider_state: Option<serde_json::Value>,
         effective_image: Option<String>,
         source_ipv4: Option<std::net::Ipv4Addr>,
-    ) -> Result<LimaFirecrackerSandboxHandle> {
+    ) -> Result<MacosFirecrackerSandboxHandle> {
         let effective_image = effective_image
-            .context("Firecracker Lima bridge did not return a resolved image for its handle")?;
+            .context("Firecracker VM bridge did not return a resolved image for its handle")?;
         request.spec.image.clone_from(&effective_image);
         request.provider_state.clone_from(&provider_state);
-        Ok(LimaFirecrackerSandboxHandle {
+        Ok(MacosFirecrackerSandboxHandle {
             egress: None,
             id,
             provider_state,
@@ -275,7 +259,7 @@ impl LimaFirecrackerSandboxBackend {
 }
 
 #[async_trait]
-impl ManagedSandboxBackend for LimaFirecrackerSandboxBackend {
+impl ManagedSandboxBackend for MacosFirecrackerSandboxBackend {
     fn with_external_proxy(
         &self,
         proxy: crate::egress::ExternalProxyConfig,
@@ -299,9 +283,9 @@ impl ManagedSandboxBackend for LimaFirecrackerSandboxBackend {
             .await?
         {
             FirecrackerBridgeResponse::Resources { mounts } => Ok(mounts),
-            _ => bail!(
-                "Firecracker Lima bridge returned the wrong response to materialize_resources"
-            ),
+            _ => {
+                bail!("Firecracker VM bridge returned the wrong response to materialize_resources")
+            }
         }
     }
 
@@ -319,7 +303,7 @@ impl ManagedSandboxBackend for LimaFirecrackerSandboxBackend {
             .await?
         {
             FirecrackerBridgeResponse::Unit => Ok(()),
-            _ => bail!("Firecracker Lima bridge returned the wrong response to remove_resources"),
+            _ => bail!("Firecracker VM bridge returned the wrong response to remove_resources"),
         }
     }
 
@@ -348,7 +332,7 @@ impl ManagedSandboxBackend for LimaFirecrackerSandboxBackend {
             .await?
         {
             FirecrackerBridgeResponse::Image(image) => Ok(image),
-            _ => bail!("Firecracker Lima bridge returned the wrong response to resolve_image"),
+            _ => bail!("Firecracker VM bridge returned the wrong response to resolve_image"),
         }
     }
 
@@ -402,7 +386,7 @@ impl ManagedSandboxBackend for LimaFirecrackerSandboxBackend {
                     .await?;
                 let FirecrackerBridgeResponse::Snapshot { format, payload } = response else {
                     return Err(anyhow!(
-                        "Firecracker Lima bridge returned the wrong response to suspend"
+                        "Firecracker VM bridge returned the wrong response to suspend"
                     )
                     .into());
                 };
@@ -435,7 +419,7 @@ impl ManagedSandboxBackend for LimaFirecrackerSandboxBackend {
             .policy
             .validate_basic("Firecracker snapshot target")?;
         if target.lifecycle.idle_ttl.is_none() {
-            bail!("Firecracker Lima forks require a managed sandbox lifecycle");
+            bail!("Firecracker VM forks require a managed sandbox lifecycle");
         }
         let response = self
             .request(FirecrackerBridgeRequest::Fork {
@@ -451,7 +435,7 @@ impl ManagedSandboxBackend for LimaFirecrackerSandboxBackend {
             source_ipv4,
         } = response
         else {
-            bail!("Firecracker Lima bridge returned the wrong response to fork");
+            bail!("Firecracker VM bridge returned the wrong response to fork");
         };
         Ok(Arc::new(self.bound_handle(
             target.into(),
@@ -470,7 +454,7 @@ impl ManagedSandboxBackend for LimaFirecrackerSandboxBackend {
         request.spec.resources.get_or_insert_with(Default::default);
         if request.lifecycle.idle_ttl.is_none() {
             return Err(anyhow!(
-                "Firecracker Lima snapshot restores require a managed sandbox lifecycle"
+                "Firecracker VM snapshot restores require a managed sandbox lifecycle"
             )
             .into());
         }
@@ -496,7 +480,7 @@ impl ManagedSandboxBackend for LimaFirecrackerSandboxBackend {
     }
 }
 
-struct LimaFirecrackerSandboxHandle {
+struct MacosFirecrackerSandboxHandle {
     egress: Option<Arc<SandboxEgress>>,
     source_ipv4: Option<std::net::Ipv4Addr>,
     id: String,
@@ -504,11 +488,11 @@ struct LimaFirecrackerSandboxHandle {
     effective_image: Option<String>,
     request: FirecrackerRequest,
     config: FirecrackerConfig,
-    bridge: Arc<LimaBridgeManager>,
+    bridge: Arc<MacosBridgeManager>,
 }
 
 #[async_trait]
-impl ManagedSandboxHandle for LimaFirecrackerSandboxHandle {
+impl ManagedSandboxHandle for MacosFirecrackerSandboxHandle {
     fn id(&self) -> &str {
         &self.id
     }
@@ -531,7 +515,7 @@ impl ManagedSandboxHandle for LimaFirecrackerSandboxHandle {
             .await?
         {
             FirecrackerBridgeResponse::Running { running } => Ok(running),
-            _ => bail!("Firecracker Lima bridge returned the wrong response to is_running"),
+            _ => bail!("Firecracker VM bridge returned the wrong response to is_running"),
         }
     }
 
@@ -547,7 +531,7 @@ impl ManagedSandboxHandle for LimaFirecrackerSandboxHandle {
             })
             .await?;
         let FirecrackerBridgeResponse::Exec { output } = response else {
-            bail!("Firecracker Lima bridge returned the wrong response to exec");
+            bail!("Firecracker VM bridge returned the wrong response to exec");
         };
         Ok(output)
     }
@@ -570,7 +554,7 @@ impl ManagedSandboxHandle for LimaFirecrackerSandboxHandle {
 
     async fn connect_tcp(&self, port: u16) -> Result<Option<BoxSandboxTcpStream>> {
         if self.request.lifecycle.idle_ttl.is_none() {
-            bail!("one-shot Firecracker Lima sandboxes do not support TCP connections");
+            bail!("one-shot Firecracker VM sandboxes do not support TCP connections");
         }
         let stream = self
             .bridge
@@ -585,7 +569,7 @@ impl ManagedSandboxHandle for LimaFirecrackerSandboxHandle {
 
     async fn stop(&self) -> Result<()> {
         if self.request.lifecycle.idle_ttl.is_none() {
-            bail!("one-shot Firecracker Lima sandboxes cannot be stopped independently");
+            bail!("one-shot Firecracker VM sandboxes cannot be stopped independently");
         }
         match self
             .bridge
@@ -601,7 +585,7 @@ impl ManagedSandboxHandle for LimaFirecrackerSandboxHandle {
                 }
                 Ok(())
             }
-            _ => bail!("Firecracker Lima bridge returned the wrong response to stop"),
+            _ => bail!("Firecracker VM bridge returned the wrong response to stop"),
         }
     }
 
@@ -620,9 +604,7 @@ impl ManagedSandboxHandle for LimaFirecrackerSandboxHandle {
             return Err(anyhow!(super::firecracker::PROXIED_SNAPSHOT_UNSUPPORTED).into());
         }
         if self.request.lifecycle.idle_ttl.is_none() {
-            return Err(
-                anyhow!("one-shot Firecracker Lima sandboxes cannot be snapshotted").into(),
-            );
+            return Err(anyhow!("one-shot Firecracker VM sandboxes cannot be snapshotted").into());
         }
         let response = self
             .bridge
@@ -634,7 +616,7 @@ impl ManagedSandboxHandle for LimaFirecrackerSandboxHandle {
             .await?;
         let FirecrackerBridgeResponse::Snapshot { format, payload } = response else {
             return Err(
-                anyhow!("Firecracker Lima bridge returned the wrong response to snapshot").into(),
+                anyhow!("Firecracker VM bridge returned the wrong response to snapshot").into(),
             );
         };
         let bytes = BASE64
@@ -647,15 +629,12 @@ impl ManagedSandboxHandle for LimaFirecrackerSandboxHandle {
     }
 }
 
-struct LimaBridgeManager {
-    limactl: PathBuf,
-    instance: String,
-    bridge_binary: PathBuf,
-    build_bridge: bool,
-    connection: Mutex<Option<Arc<LimaBridgeConnection>>>,
+struct MacosBridgeManager {
+    socket: PathBuf,
+    connection: Mutex<Option<Arc<MacosBridgeConnection>>>,
 }
 
-impl LimaBridgeManager {
+impl MacosBridgeManager {
     async fn delete_snapshot(
         &self,
         config: FirecrackerConfig,
@@ -670,197 +649,30 @@ impl LimaBridgeManager {
             .await?
         {
             FirecrackerBridgeResponse::Unit => Ok(()),
-            _ => bail!("Firecracker Lima bridge returned the wrong response to delete snapshot"),
+            _ => bail!("Firecracker VM bridge returned the wrong response to delete snapshot"),
         }
     }
 
-    fn new(limactl: PathBuf, instance: String, bridge_binary: PathBuf, build_bridge: bool) -> Self {
+    fn new(socket: PathBuf) -> Self {
         Self {
-            limactl,
-            instance,
-            bridge_binary,
-            build_bridge,
+            socket,
             connection: Mutex::new(None),
         }
     }
 
-    async fn prepare_bridge(&self, target_dir: &Path) -> Result<()> {
-        // `limactl start <name>` silently provisions a brand-new VM from
-        // template:default when no instance with that name exists — and that
-        // template mounts the user's whole $HOME into the VM. A typo'd
-        // instance name must fail loudly rather than hand a root Firecracker
-        // stack an implicit home-directory mount; only the curated instance
-        // from the README (writable mount limited to the Exo checkout) is
-        // acceptable.
-        let instances = Command::new(&self.limactl)
-            .arg("list")
-            .arg("--format")
-            .arg("{{.Name}}")
-            .output()
-            .await
-            .context("listing Lima instances")?;
-        if !instances.status.success() {
-            bail!(
-                "listing Lima instances failed ({}): {}",
-                instances.status,
-                String::from_utf8_lossy(&instances.stderr).trim()
-            );
-        }
-        if !String::from_utf8_lossy(&instances.stdout)
-            .lines()
-            .any(|name| name.trim() == self.instance)
-        {
-            bail!(
-                "Lima instance {:?} does not exist; create the dedicated Firecracker VM first \
-                 (see support/firecracker/README.md, macOS development)",
-                self.instance
-            );
-        }
-        self.run_checked(
-            Command::new(&self.limactl).arg("start").arg(&self.instance),
-            "starting the Firecracker Lima VM",
-        )
-        .await?;
-        self.check_kvm_access().await?;
-        let mut storage = Command::new(&self.limactl);
-        storage.args(["shell", &self.instance, "--", "sh", "-c",
-            "if ! command -v mkfs.xfs >/dev/null; then sudo -n apt-get update && sudo -n apt-get install -y xfsprogs; fi"]);
-        self.run_checked(&mut storage, "installing Lima XFS tools")
-            .await?;
-        if !self.build_bridge {
-            return Ok(());
-        }
-        let source_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .context("resolving the Exo source root")?;
-        let mut command = Command::new(&self.limactl);
-        // Keep the one-time Linux build viable in the 4 GiB development VM:
-        // GNU ld retained multiple GiB while linking Exo, whereas LLVM lld is
-        // designed for lower-memory parallel linking. Debug info and incremental
-        // state are not useful for this executable-only bridge cache.
-        // https://lld.llvm.org/
-        command
-            .arg("shell")
-            .arg(&self.instance)
-            .arg("--")
-            .arg("env")
-            .arg(format!("CARGO_TARGET_DIR={}", target_dir.display()))
-            .arg("CARGO_BUILD_JOBS=1")
-            .arg("CARGO_INCREMENTAL=0")
-            .arg("CARGO_PROFILE_DEV_DEBUG=0")
-            .arg("RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld")
-            .arg("cargo")
-            .arg("build")
-            .arg("--manifest-path")
-            .arg(source_root.join("Cargo.toml"))
-            .arg("--package")
-            .arg("exoharness")
-            .arg("--features")
-            .arg("firecracker")
-            .arg("--example")
-            .arg("firecracker-bridge");
-        self.run_checked(&mut command, "building the Exo Firecracker bridge in Lima")
-            .await?;
-        // Copy the unprivileged build output to a root-owned path and execute
-        // only that: sudo must never run a binary that the build user (or any
-        // other uid, via the sticky-bit /var/tmp target directory) can still
-        // replace after this point. This also lets a hardened sudoers restrict
-        // the lima user to exactly this root-owned path.
-        let mut install = Command::new(&self.limactl);
-        install
-            .arg("shell")
-            .arg(&self.instance)
-            .arg("--")
-            .arg("sudo")
-            .arg("-n")
-            .arg("install")
-            .arg("-o")
-            .arg("root")
-            .arg("-g")
-            .arg("root")
-            .arg("-m")
-            .arg("0755")
-            .arg(target_dir.join("debug/examples/firecracker-bridge"))
-            .arg(BRIDGE_INSTALL_PATH);
-        self.run_checked(
-            &mut install,
-            "installing the Exo Firecracker bridge as root in Lima",
-        )
-        .await
-    }
-
-    async fn check_kvm_access(&self) -> Result<()> {
-        for mode in ["-r", "-w"] {
-            let mut command = Command::new(&self.limactl);
-            command
-                .arg("shell")
-                .arg(&self.instance)
-                .arg("--")
-                .arg("sudo")
-                .arg("-n")
-                .arg("test")
-                .arg(mode)
-                .arg("/dev/kvm");
-            self.run_checked(&mut command, "checking Lima /dev/kvm access")
-                .await
-                .with_context(|| {
-                    format!(
-                        "Lima instance {:?} does not provide read/write /dev/kvm access; \
-                         Firecracker on macOS requires Apple M3 or newer and a VZ Lima VM \
-                         created with --nested-virt",
-                        self.instance
-                    )
-                })?;
-        }
-        Ok(())
-    }
-
-    async fn run_checked(&self, command: &mut Command, description: &str) -> Result<()> {
-        let output = command.output().await?;
-        if output.status.success() {
-            return Ok(());
-        }
-        bail!(
-            "{description} failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-    }
-
-    fn bridge_command(&self) -> Command {
-        let mut command = Command::new(&self.limactl);
-        // The direct backend deliberately uses Firecracker's jailer and host
-        // network setup, both of which require root inside the Lima VM. `-n`
-        // prevents an invisible password prompt from hanging the host process.
-        // https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md
-        command
-            .arg("shell")
-            .arg(&self.instance)
-            .arg("--")
-            .arg("sudo")
-            .arg("-n")
-            .arg(&self.bridge_binary)
-            .arg("firecracker-bridge")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        command
-    }
-
-    async fn connection(&self) -> Result<Arc<LimaBridgeConnection>> {
+    async fn connection(&self) -> Result<Arc<MacosBridgeConnection>> {
         let mut connection = self.connection.lock().await;
         if let Some(active) = connection.as_ref()
             && !active.is_closed()
         {
             return Ok(Arc::clone(active));
         }
-        let active = Arc::new(LimaBridgeConnection::spawn(self.bridge_command()).await?);
+        let active = Arc::new(MacosBridgeConnection::connect(&self.socket).await?);
         *connection = Some(Arc::clone(&active));
         Ok(active)
     }
 
-    async fn invalidate(&self, failed: &Arc<LimaBridgeConnection>) {
+    async fn invalidate(&self, failed: &Arc<MacosBridgeConnection>) {
         let mut connection = self.connection.lock().await;
         if connection
             .as_ref()
@@ -886,14 +698,14 @@ impl LimaBridgeManager {
             .await
     }
 
-    async fn connect_tcp(&self, request: FirecrackerBridgeRequest) -> Result<LimaTcpStream> {
+    async fn connect_tcp(&self, request: FirecrackerBridgeRequest) -> Result<MacosTcpStream> {
         self.with_connection(|connection| Box::pin(connection.connect_tcp(request)))
             .await
     }
 
     async fn with_connection<T: Send, E: From<anyhow::Error> + Send>(
         &self,
-        operation: impl for<'a> FnOnce(&'a LimaBridgeConnection) -> BoxFuture<'a, Result<T, E>>,
+        operation: impl for<'a> FnOnce(&'a MacosBridgeConnection) -> BoxFuture<'a, Result<T, E>>,
     ) -> Result<T, E> {
         let connection = self.connection().await?;
         let result = operation(&connection).await;
@@ -908,7 +720,7 @@ impl LimaBridgeManager {
     }
 }
 
-impl Drop for LimaBridgeManager {
+impl Drop for MacosBridgeManager {
     fn drop(&mut self) {
         if let Ok(connection) = self.connection.try_lock()
             && let Some(connection) = connection.as_ref()
@@ -924,14 +736,14 @@ type ExitResult = std::result::Result<i32, String>;
 type BridgeReadResult = io::Result<Bytes>;
 type BridgeReadStream = StreamReader<ReceiverStream<BridgeReadResult>, Bytes>;
 
-struct LimaBridgeConnection {
+struct MacosBridgeConnection {
     outgoing: mpsc::Sender<FirecrackerBridgeClientFrame>,
-    state: Arc<LimaBridgeClientState>,
+    state: Arc<MacosBridgeClientState>,
     next_id: AtomicU64,
 }
 
 #[derive(Default)]
-struct LimaBridgeClientState {
+struct MacosBridgeClientState {
     requests: StdMutex<HashMap<u64, oneshot::Sender<RpcResult>>>,
     streams: StdMutex<HashMap<u64, ClientStreamRoutes>>,
     closed: AtomicBool,
@@ -947,29 +759,24 @@ struct ClientStreamRoutes {
     exited: Option<oneshot::Sender<ExitResult>>,
 }
 
-impl LimaBridgeConnection {
-    async fn spawn(mut command: Command) -> Result<Self> {
-        let mut child = command.spawn()?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .context("opening Firecracker bridge stdin")?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .context("opening Firecracker bridge stdout")?;
-        let mut stderr = child
-            .stderr
-            .take()
-            .context("opening Firecracker bridge stderr")?;
-        let state = Arc::new(LimaBridgeClientState::default());
+impl MacosBridgeConnection {
+    async fn connect(socket: &Path) -> Result<Self> {
+        let stream = UnixStream::connect(socket).await.with_context(|| {
+            format!(
+                "connecting to the Firecracker VM at {}; start it with \
+                 support/firecracker/vm/vm.py run",
+                socket.display()
+            )
+        })?;
+        let (mut reader, mut writer) = stream.into_split();
+        let state = Arc::new(MacosBridgeClientState::default());
         let (outgoing, mut outgoing_receiver) = mpsc::channel(BRIDGE_FRAME_QUEUE_DEPTH);
 
         let writer_state = Arc::clone(&state);
         tokio::spawn(async move {
             while let Some(frame) = outgoing_receiver.recv().await {
-                if let Err(error) = write_frame(&mut stdin, &frame).await {
-                    writer_state.fail(format!("writing Firecracker Lima bridge: {error:#}"));
+                if let Err(error) = write_frame(&mut writer, &frame).await {
+                    writer_state.fail(format!("writing Firecracker VM bridge: {error:#}"));
                     return;
                 }
             }
@@ -979,47 +786,19 @@ impl LimaBridgeConnection {
         let reader_outgoing = outgoing.clone();
         tokio::spawn(async move {
             loop {
-                match read_frame::<FirecrackerBridgeServerFrame>(&mut stdout).await {
+                match read_frame::<FirecrackerBridgeServerFrame>(&mut reader).await {
                     Ok(frame) => {
                         if let Err(error) = reader_state.handle_frame(frame, &reader_outgoing) {
-                            reader_state
-                                .fail(format!("decoding Firecracker Lima bridge: {error:#}"));
+                            reader_state.fail(format!("decoding Firecracker VM bridge: {error:#}"));
                             return;
                         }
                     }
                     Err(error) => {
-                        reader_state.fail(format!("reading Firecracker Lima bridge: {error:#}"));
+                        reader_state.fail(format!("reading Firecracker VM bridge: {error:#}"));
                         return;
                     }
                 }
             }
-        });
-
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(&mut stderr).lines();
-            loop {
-                match lines.next_line().await {
-                    Ok(Some(message)) => tracing::info!(
-                        target: "exo_firecracker_lima_bridge",
-                        %message,
-                        "Firecracker Lima bridge"
-                    ),
-                    Ok(None) => return,
-                    Err(error) => {
-                        tracing::debug!(%error, "failed to drain Firecracker Lima bridge stderr");
-                        return;
-                    }
-                }
-            }
-        });
-
-        let wait_state = Arc::clone(&state);
-        tokio::spawn(async move {
-            let reason = match child.wait().await {
-                Ok(status) => format!("Firecracker Lima bridge exited with {status}"),
-                Err(error) => format!("waiting for Firecracker Lima bridge: {error}"),
-            };
-            wait_state.fail(reason);
         });
 
         Ok(Self {
@@ -1040,7 +819,7 @@ impl LimaBridgeConnection {
     async fn send(&self, frame: FirecrackerBridgeClientFrame) -> Result<()> {
         self.outgoing.send(frame).await.map_err(|_| {
             anyhow!(
-                "Firecracker Lima bridge is closed: {}",
+                "Firecracker VM bridge is closed: {}",
                 self.state.close_reason()
             )
         })
@@ -1065,7 +844,7 @@ impl LimaBridgeConnection {
         }
         receiver
             .await
-            .map_err(|_| anyhow!("Firecracker Lima bridge dropped request {id}"))?
+            .map_err(|_| anyhow!("Firecracker VM bridge dropped request {id}"))?
     }
 
     async fn open_stream(
@@ -1087,7 +866,7 @@ impl LimaBridgeConnection {
         }
         opened
             .await
-            .map_err(|_| anyhow!("Firecracker Lima bridge dropped {kind} open {id}"))?
+            .map_err(|_| anyhow!("Firecracker VM bridge dropped {kind} open {id}"))?
             .map_err(|message| anyhow!(message))
     }
 
@@ -1118,7 +897,7 @@ impl LimaBridgeConnection {
             let mut cancel = cancel;
             let result = exit_receiver
                 .await
-                .map_err(|_| anyhow!("Firecracker Lima bridge dropped process exit {id}"))?
+                .map_err(|_| anyhow!("Firecracker VM bridge dropped process exit {id}"))?
                 .map_err(|message| anyhow!(message));
             cancel.disarm();
             result
@@ -1132,7 +911,7 @@ impl LimaBridgeConnection {
         })
     }
 
-    async fn connect_tcp(&self, request: FirecrackerBridgeRequest) -> Result<LimaTcpStream> {
+    async fn connect_tcp(&self, request: FirecrackerBridgeRequest) -> Result<MacosTcpStream> {
         let id = self.next_id();
         let (opened_sender, opened_receiver) = oneshot::channel();
         let (tcp_sender, tcp_receiver) = mpsc::channel(BRIDGE_STREAM_QUEUE_DEPTH);
@@ -1149,7 +928,7 @@ impl LimaBridgeConnection {
         self.open_stream(id, request, opened_receiver, "TCP")
             .await?;
         cancel.disarm();
-        Ok(LimaTcpStream {
+        Ok(MacosTcpStream {
             id,
             reader: bridge_read_stream(tcp_receiver),
             writer: BridgeWriteStream::new(id, self.outgoing.clone()),
@@ -1163,12 +942,12 @@ impl LimaBridgeConnection {
             .try_send(FirecrackerBridgeClientFrame::Shutdown)
             .is_err()
         {
-            tracing::debug!("Firecracker Lima bridge was already closed during shutdown");
+            tracing::debug!("Firecracker VM bridge was already closed during shutdown");
         }
     }
 }
 
-impl LimaBridgeClientState {
+impl MacosBridgeClientState {
     fn close_reason(&self) -> String {
         self.close_reason
             .lock()
@@ -1349,7 +1128,7 @@ impl LimaBridgeClientState {
             .insert(id, sender);
         if self.closed.load(Ordering::Acquire) {
             self.remove_request(id);
-            bail!("Firecracker Lima bridge is closed: {}", self.close_reason());
+            bail!("Firecracker VM bridge is closed: {}", self.close_reason());
         }
         Ok(())
     }
@@ -1366,7 +1145,7 @@ impl LimaBridgeClientState {
         }
         if self.closed.load(Ordering::Acquire) {
             self.remove_stream(id);
-            bail!("Firecracker Lima bridge is closed: {}", self.close_reason());
+            bail!("Firecracker VM bridge is closed: {}", self.close_reason());
         }
         Ok(())
     }
@@ -1516,7 +1295,7 @@ impl Drop for BridgeWriteStream {
 struct BridgeStreamCancel {
     id: u64,
     outgoing: mpsc::Sender<FirecrackerBridgeClientFrame>,
-    state: Arc<LimaBridgeClientState>,
+    state: Arc<MacosBridgeClientState>,
     armed: bool,
 }
 
@@ -1524,7 +1303,7 @@ impl BridgeStreamCancel {
     fn new(
         id: u64,
         outgoing: mpsc::Sender<FirecrackerBridgeClientFrame>,
-        state: Arc<LimaBridgeClientState>,
+        state: Arc<MacosBridgeClientState>,
     ) -> Self {
         Self {
             id,
@@ -1552,14 +1331,14 @@ impl Drop for BridgeStreamCancel {
     }
 }
 
-struct LimaTcpStream {
+struct MacosTcpStream {
     id: u64,
     reader: BridgeReadStream,
     writer: BridgeWriteStream,
-    state: Arc<LimaBridgeClientState>,
+    state: Arc<MacosBridgeClientState>,
 }
 
-impl AsyncRead for LimaTcpStream {
+impl AsyncRead for MacosTcpStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -1569,7 +1348,7 @@ impl AsyncRead for LimaTcpStream {
     }
 }
 
-impl AsyncWrite for LimaTcpStream {
+impl AsyncWrite for MacosTcpStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -1587,7 +1366,7 @@ impl AsyncWrite for LimaTcpStream {
     }
 }
 
-impl Drop for LimaTcpStream {
+impl Drop for MacosTcpStream {
     fn drop(&mut self) {
         self.state.remove_stream(self.id);
         send_bridge_frame_on_drop(
@@ -1619,8 +1398,8 @@ fn send_bridge_frame_on_drop(
     }
 }
 
-struct LimaEgressTransport {
-    connection: Arc<LimaBridgeConnection>,
+struct MacosEgressTransport {
+    connection: Arc<MacosBridgeConnection>,
     listener_id: String,
     endpoints: crate::SandboxEgressProxy,
     http: Mutex<mpsc::Receiver<Result<BoxSandboxTcpStream>>>,
@@ -1629,9 +1408,9 @@ struct LimaEgressTransport {
     cleanup: Shared<BoxFuture<'static, Result<(), Arc<anyhow::Error>>>>,
 }
 
-impl LimaEgressTransport {
+impl MacosEgressTransport {
     fn new(
-        connection: Arc<LimaBridgeConnection>,
+        connection: Arc<MacosBridgeConnection>,
         listener_id: String,
         endpoints: crate::SandboxEgressProxy,
     ) -> Self {
@@ -1685,7 +1464,7 @@ impl LimaEgressTransport {
                 .await?
             {
                 FirecrackerBridgeResponse::Unit => Ok(()),
-                _ => bail!("Lima bridge did not close egress listener"),
+                _ => bail!("Firecracker VM bridge did not close egress listener"),
             }
         }
         .map(|result: Result<()>| result.map_err(Arc::new))
@@ -1711,7 +1490,7 @@ impl LimaEgressTransport {
 }
 
 #[async_trait]
-impl crate::egress::EgressTransport for LimaEgressTransport {
+impl crate::egress::EgressTransport for MacosEgressTransport {
     fn endpoints(&self) -> crate::SandboxEgressProxy {
         self.endpoints
     }
@@ -1725,7 +1504,7 @@ impl crate::egress::EgressTransport for LimaEgressTransport {
             .await?
         {
             FirecrackerBridgeResponse::Unit => Ok(()),
-            _ => bail!("Lima bridge did not update egress policy"),
+            _ => bail!("Firecracker VM bridge did not update egress policy"),
         }
     }
     async fn bind_source(&self, source: std::net::Ipv4Addr) -> Result<()> {
@@ -1738,7 +1517,7 @@ impl crate::egress::EgressTransport for LimaEgressTransport {
             .await?
         {
             FirecrackerBridgeResponse::Unit => Ok(()),
-            _ => bail!("Lima bridge did not bind egress source"),
+            _ => bail!("Firecracker VM bridge did not bind egress source"),
         }
     }
     async fn accept(&self, tls: bool) -> Result<BoxSandboxTcpStream> {
@@ -1765,7 +1544,7 @@ impl crate::egress::EgressTransport for LimaEgressTransport {
     }
 }
 
-impl Drop for LimaEgressTransport {
+impl Drop for MacosEgressTransport {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
@@ -1777,7 +1556,7 @@ mod egress_cleanup_tests {
     use crate::egress::EgressTransport;
 
     #[tokio::test]
-    async fn sandbox_failures_survive_lima_rpc_without_classifying_plain_errors() -> Result<()> {
+    async fn sandbox_failures_survive_macos_rpc_without_classifying_plain_errors() -> Result<()> {
         for failure in [
             Some(crate::SandboxFailure::VmCapacityExhausted {
                 limit: 2,
@@ -1786,9 +1565,9 @@ mod egress_cleanup_tests {
             None,
         ] {
             let (outgoing, mut receiver) = mpsc::channel(8);
-            let connection = LimaBridgeConnection {
+            let connection = MacosBridgeConnection {
                 outgoing,
-                state: Arc::new(LimaBridgeClientState::default()),
+                state: Arc::new(MacosBridgeClientState::default()),
                 next_id: AtomicU64::new(1),
             };
             let expected = failure.clone();
@@ -1821,23 +1600,20 @@ mod egress_cleanup_tests {
     }
 
     #[tokio::test]
-    async fn failed_lima_egress_setup_terminates_the_allocated_vm() -> Result<()> {
+    async fn failed_macos_egress_setup_terminates_the_allocated_vm() -> Result<()> {
         for fail_proxy_cleanup in [false, true] {
             let (outgoing, mut receiver) = mpsc::channel(8);
-            let connection = Arc::new(LimaBridgeConnection {
+            let connection = Arc::new(MacosBridgeConnection {
                 outgoing,
-                state: Arc::new(LimaBridgeClientState::default()),
+                state: Arc::new(MacosBridgeClientState::default()),
                 next_id: AtomicU64::new(1),
             });
-            let backend = LimaFirecrackerSandboxBackend {
+            let backend = MacosFirecrackerSandboxBackend {
                 external_proxy: None,
                 egress: Arc::new(EgressRuntime::new(None, Arc::new(PublicUpstreamResolver))),
                 config: FirecrackerConfig::default(),
-                bridge: Arc::new(LimaBridgeManager {
-                    limactl: "unused-limactl".into(),
-                    instance: "test".into(),
-                    bridge_binary: "unused-bridge".into(),
-                    build_bridge: false,
+                bridge: Arc::new(MacosBridgeManager {
+                    socket: "unused".into(),
                     connection: Mutex::new(Some(connection.clone())),
                 }),
             };
@@ -1961,12 +1737,12 @@ mod egress_cleanup_tests {
     #[tokio::test]
     async fn concurrent_shutdown_and_drop_send_one_close_request() -> Result<()> {
         let (outgoing, mut receiver) = mpsc::channel(8);
-        let connection = Arc::new(LimaBridgeConnection {
+        let connection = Arc::new(MacosBridgeConnection {
             outgoing,
-            state: Arc::new(LimaBridgeClientState::default()),
+            state: Arc::new(MacosBridgeClientState::default()),
             next_id: AtomicU64::new(1),
         });
-        let transport = LimaEgressTransport::new(
+        let transport = MacosEgressTransport::new(
             connection.clone(),
             "listener".into(),
             crate::SandboxEgressProxy {
@@ -2012,18 +1788,15 @@ mod egress_cleanup_tests {
     }
 
     #[tokio::test]
-    async fn failed_lima_stop_preserves_egress_until_a_successful_retry() -> Result<()> {
+    async fn failed_macos_stop_preserves_egress_until_a_successful_retry() -> Result<()> {
         let (outgoing, mut receiver) = mpsc::channel(8);
-        let connection = Arc::new(LimaBridgeConnection {
+        let connection = Arc::new(MacosBridgeConnection {
             outgoing,
-            state: Arc::new(LimaBridgeClientState::default()),
+            state: Arc::new(MacosBridgeClientState::default()),
             next_id: AtomicU64::new(1),
         });
-        let bridge = Arc::new(LimaBridgeManager {
-            limactl: "unused-limactl".into(),
-            instance: "test".into(),
-            bridge_binary: "unused-bridge".into(),
-            build_bridge: false,
+        let bridge = Arc::new(MacosBridgeManager {
+            socket: "unused".into(),
             connection: Mutex::new(Some(connection.clone())),
         });
         let request = SandboxRequest {
@@ -2056,7 +1829,7 @@ mod egress_cleanup_tests {
                 None,
                 |_| async { Ok(transport.clone() as Arc<dyn EgressTransport>) },
                 |egress| async {
-                    Ok(LimaFirecrackerSandboxHandle {
+                    Ok(MacosFirecrackerSandboxHandle {
                         egress,
                         source_ipv4: None,
                         id: request.sandbox_id.clone(),

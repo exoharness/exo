@@ -54,7 +54,7 @@ use executor::{
     DEFAULT_FIRECRACKER_BINARY, DEFAULT_FIRECRACKER_INITRAMFS, DEFAULT_FIRECRACKER_JAILER,
     DEFAULT_FIRECRACKER_KERNEL, DEFAULT_FIRECRACKER_STATE_ROOT, DEFAULT_IMAGE_SIZE_GIB,
     DEFAULT_JAILER_UID_BASE, DEFAULT_NETWORK_BYTES_PER_SECOND, DEFAULT_SNAPSHOT_BUDGET_BYTES,
-    DEFAULT_WORKSPACE_SIZE_GIB, FirecrackerConfig, FirecrackerLimaConfig,
+    DEFAULT_WORKSPACE_SIZE_GIB, FirecrackerConfig, FirecrackerMacosConfig,
 };
 
 use crate::env::CliEnvironment;
@@ -274,36 +274,9 @@ struct FirecrackerArgs {
     )]
     guest_liveness_probe_delay_ms: u64,
     #[cfg(target_os = "macos")]
-    /// Lima executable used to manage the outer Firecracker development VM.
-    #[arg(
-        long = "firecracker-limactl",
-        env = "EXO_FIRECRACKER_LIMACTL",
-        default_value = "limactl"
-    )]
-    limactl: PathBuf,
-    #[cfg(target_os = "macos")]
-    /// Dedicated Lima instance that hosts Firecracker.
-    #[arg(
-        long = "firecracker-lima-instance",
-        env = "EXO_FIRECRACKER_LIMA_INSTANCE",
-        default_value = "exo-firecracker"
-    )]
-    lima_instance: String,
-    #[cfg(target_os = "macos")]
-    /// Build output directory inside the Lima VM.
-    #[arg(
-        long = "firecracker-lima-target-dir",
-        env = "EXO_FIRECRACKER_LIMA_TARGET_DIR",
-        default_value = "/var/tmp/exo-firecracker-bridge-target"
-    )]
-    lima_target_dir: PathBuf,
-    #[cfg(target_os = "macos")]
-    /// Prebuilt bridge executable inside Lima; otherwise Exo builds its own.
-    #[arg(
-        long = "firecracker-lima-exo-binary",
-        env = "EXO_FIRECRACKER_LIMA_EXO_BINARY"
-    )]
-    lima_bridge_binary: Option<PathBuf>,
+    /// Bridge socket of the Linux VM that runs Firecracker.
+    #[arg(long = "firecracker-vm-socket", env = "EXO_FIRECRACKER_VM_SOCKET")]
+    vm_socket: Option<PathBuf>,
 }
 
 #[cfg(feature = "firecracker")]
@@ -352,15 +325,15 @@ impl FirecrackerArgs {
             live_resource_growth: false,
         };
         #[cfg(target_os = "macos")]
-        let lima = FirecrackerLimaConfig {
-            limactl: self.limactl.clone(),
-            instance: self.lima_instance.clone(),
-            target_dir: self.lima_target_dir.clone(),
-            bridge_binary: self.lima_bridge_binary.clone(),
-        };
+        let macos = self
+            .vm_socket
+            .clone()
+            .map_or_else(FirecrackerMacosConfig::default, |socket| {
+                FirecrackerMacosConfig { socket }
+            });
         #[cfg(not(target_os = "macos"))]
-        let lima = FirecrackerLimaConfig::default();
-        Ok(FirecrackerBackendSpec { config, lima })
+        let macos = FirecrackerMacosConfig::default();
+        Ok(FirecrackerBackendSpec { config, macos })
     }
 }
 

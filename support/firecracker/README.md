@@ -67,7 +67,7 @@ whatever the registry returns, so pin digests where that matters.
 Most ordinary Linux container images work, subject to these constraints:
 
 - The image must include a Linux manifest for the Firecracker host
-  architecture (`linux/arm64` in an Apple Silicon Lima VM, for example). Exo
+  architecture (`linux/arm64` on Apple silicon, for example). Exo
   selects the matching platform from a multi-architecture image but does not
   emulate another architecture.
 - Exo uses the image's filesystem, not its OCI runtime configuration.
@@ -187,7 +187,7 @@ Use `SandboxResourceShape::new_with_cpu_millis(500, 1024)` for half a core and
 1 GiB of RAM. Firecracker rounds the guest vCPU count up and enforces the exact
 host quota with cgroup v2. CPU grants below 10 millicores are rejected.
 Read `cpu_millis()` when accounting for CPU reservations; `vcpu_count` describes
-the guest topology. With Lima, use a bridge built from the same Exo version
+the guest topology. On macOS, use a VM built from the same Exo version
 when requesting a fractional CPU quota.
 
 Call `host_resource_reservation(resources, None)` before acquisition or growth.
@@ -221,7 +221,7 @@ of five seconds and the remaining budget; convergence is polled every 100 ms.
 Device page counts are read on demand; guest statistics are polled once an hour.
 
 This is a native Linux Rust API. The CLI and macOS bridge do not expose live
-resource updates; invoke the native backend inside Lima for local validation.
+resource updates; on macOS, run the backend tests inside the VM with `egress-smoke.sh`.
 
 Exo captures sparse memory snapshots. Live growth uses Firecracker's
 [resident-page snapshots](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/snapshotting/snapshot-support.md#creating-diff-snapshots)
@@ -286,13 +286,7 @@ never falls back to a full copy. Resource disks contain ext4 for the guest, whil
 XFS on the host supplies copy-on-write cloning. The Linux host needs `git`,
 `xfsprogs`, `e2fsprogs`, and `util-linux`.
 
-On macOS, Exo provisions XFS automatically inside Lima at the configured state
-root (normally `/var/lib/exo/firecracker/state`). The first startup installs
-`xfsprogs` if needed, creates a sparse backing file alongside the state root,
-and preserves existing state in it. The volume is sized to 80% of the VM's
-available disk space at creation; physical storage grows as data is written.
-Subsequent starts reuse it and remount it after a VM reboot. Existing XFS
-storage is used directly. Stop running sandboxes before the first migration.
+On macOS, the [development VM](#macos-development) keeps its state on XFS.
 
 No storage environment variable or manual mount is needed:
 
@@ -422,55 +416,39 @@ forks.
 
 ## macOS development
 
-Firecracker itself requires Linux KVM. On Apple M3 and newer, Exo uses Lima to
-run its Firecracker backend in an ARM64 Linux guest while the CLI stays native
-on macOS. Create a dedicated VM whose only writable host mount is the Exo
-checkout:
+Firecracker requires Linux and KVM. On an Apple M3 or newer with macOS 15 or
+newer, Exo runs its Linux Firecracker backend, unchanged, in a small VM built on
+Apple's Virtualization framework. The CLI stays native on macOS. You need Docker
+to build the VM image, and the Xcode command line tools.
+
+Start the VM and leave it running:
 
 ```bash
-brew install lima
-limactl start \
-  --name=exo-firecracker \
-  --vm-type=vz \
-  --arch=aarch64 \
-  --nested-virt \
-  --cpus=6 \
-  --memory=4 \
-  --disk=50 \
-  --containerd=none \
-  --mount-only="$PWD:w" \
-  template:default
-limactl shell exo-firecracker
-sudo test -r /dev/kvm && sudo test -w /dev/kvm
+support/firecracker/vm/vm.py run
 ```
 
-Lima documents nested virtualization as supported with its `vz` driver on M3
-and newer:
-https://github.com/lima-vm/lima/blob/master/templates/default.yaml
+The first run builds everything from this checkout. Then use the CLI normally
+with `--sandbox firecracker`. Commands issued while the VM boots wait for it.
 
-A 4 GiB outer VM is sufficient for development. The macOS backend defaults
-inner microVMs to 1 GiB, builds a Linux bridge binary in the shared checkout,
-installs it to a root-owned path inside the VM, and runs it through
-passwordless `sudo` in the `exo-firecracker` Lima instance. Exo refuses to
-auto-create the instance: it must already exist, so a typo'd
-`EXO_FIRECRACKER_LIMA_INSTANCE` cannot silently provision a default VM that
-mounts your home directory. The Firecracker binaries, kernel, initramfs, and
-state directory remain inside that VM. Run the macOS Exo CLI normally with
-`--sandbox firecracker`.
+Stop the VM with Ctrl-C. Restart it to pick up code changes. If the VM stops on
+its own, the command prints the reason and exits with an error.
 
-Use `make restart-firecracker-lima` to restart the outer VM without removing
-Exo state. Use `make clean-firecracker-microvms` to restart it and remove all
-per-microVM state while retaining downloaded OCI images and the cached kernel
-and initramfs. Both commands honor `EXO_FIRECRACKER_LIMA_INSTANCE` and
-`EXO_FIRECRACKER_STATE_ROOT`; the clean command refuses state roots outside
-`/var/lib/exo/firecracker`.
+Run a command as root in the VM with `vm.py exec`. For example, install a local
+root filesystem:
 
-This path is for development only. Isolation _between_ microVMs inside the
-Lima VM is the same as on Linux, but the Lima VM itself belongs to your macOS
-user: its default account holds passwordless sudo, the Exo checkout is mounted
-writable, and the bridge protocol is unauthenticated stdio between your own
-processes. None of the Linux host's control-plane trust properties hold here —
-do not present it as a production configuration.
+```bash
+support/firecracker/vm/vm.py exec sh -c \
+  'cat > /var/lib/exo/firecracker/rootfs.ext4' < rootfs.ext4
+```
 
-The nested-virtualization macOS setup comes from Firecracker's
-[development environment guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/dev-machine-setup.md#macos-with-vmware-fusion).
+Files under `/var/lib/exo` are kept in `~/.exo/firecracker-vm/state.img`, an XFS
+disk that grows as it fills. Stop the VM and delete that file to start over.
+`vm.py --directory` keeps a separate VM elsewhere; pass its `bridge.sock` to Exo
+with `EXO_FIRECRACKER_VM_SOCKET`.
+
+To run a different Linux service in the VM, pass `run --base-image` a Debian 13
+image that contains a `firecracker-vm-service` executable. It runs as root with
+the state disk at `/dev/vdb`.
+
+This VM is for development only. Any process running as your macOS user can
+control it. It mounts no host directories.

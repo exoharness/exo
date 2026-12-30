@@ -29,7 +29,7 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const SYNTHETIC_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
 /// The network side of a proxy: endpoint addresses and incoming byte streams.
-/// Local Firecracker uses host sockets; Lima forwards those streams over its
+/// Local Firecracker uses host sockets; macOS forwards those streams over its
 /// bridge. This layer never receives credentials or the TLS signing key.
 #[async_trait]
 pub trait EgressTransport: Send + Sync {

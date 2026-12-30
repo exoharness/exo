@@ -94,7 +94,7 @@ impl SandboxBackendRegistration {
                 });
                 Box::pin(crate::firecracker_backend_with_credentials(
                     spec.config,
-                    spec.lima,
+                    spec.macos,
                     resolver,
                 ))
             },
@@ -228,7 +228,7 @@ pub struct FirecrackerBackendSpec {
     #[cfg(feature = "firecracker")]
     pub config: crate::FirecrackerConfig,
     #[cfg(feature = "firecracker")]
-    pub lima: crate::FirecrackerLimaConfig,
+    pub macos: crate::FirecrackerMacosConfig,
 }
 
 /// Daytona connection config plus the secret-store names for its credentials,

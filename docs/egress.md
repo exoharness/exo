@@ -12,7 +12,7 @@ interception outside the guest and share the credential resolver and HTTP/TLS
 forwarding code. Clients use ordinary destination URLs without proxy variables.
 
 On macOS, TLS and credential resolution run in the native Exo process. The
-existing Lima bridge carries streams and DNS configuration, without receiving
+bridge to the Firecracker VM carries streams and DNS configuration, without receiving
 model/API credentials or the TLS signing key. Git resource preparation is
 separate: it runs on the Linux host and can receive the selected Git credential
 from macOS. That credential is never sent into the agent microVM.
@@ -196,7 +196,7 @@ catalog. Resolver failures are sanitized
 before returning them to the guest.
 
 ```rust
-let backend = firecracker_backend_with_credentials(config, lima, resolver).await?;
+let backend = firecracker_backend_with_credentials(config, macos, resolver).await?;
 request.spec.policy = policy;
 let sandbox = backend.acquire(request).await?;
 let output = sandbox.exec(&command).await?;
@@ -248,21 +248,21 @@ config.egress_listen = Some(EgressListenConfig {
 Use an address routed from the guest network. Zero ports allocate dynamically;
 fixed ports must be unique for each active sandbox on that address. When binding
 to `0.0.0.0`, the advertised address must be assigned locally: DNS binds to that
-address so UDP replies have the source address the guest expects. With
-Lima, this configuration applies inside the Linux VM. Without an explicit
+address so UDP replies have the source address the guest expects. On
+macOS, this configuration applies inside the Linux VM. Without an explicit
 configuration, the local transport selects the host's routed IPv4 address.
 
-The Firecracker and Lima backends own their proxies. `shutdown_egress()` closes
+The Firecracker backends own their proxies. `shutdown_egress()` closes
 all proxies while retaining the VMs, including when another acquisition is
 pending. A fresh backend can reacquire it with new listeners, trust, and
 placeholders; existing client processes must restart to receive those values. On
-Firecracker (including Lima), `stop` flushes durable filesystems before closing
+Firecracker (including on macOS), `stop` flushes durable filesystems before closing
 egress or stopping the VM. If the flush fails, the VM and its networking remain
 available for retry. `terminate` revokes egress and attempts the flush, but logs
 a sync failure or timeout and continues destroying the VM. Both release listener
 ports even while callers retain old handles. VM cleanup, including idle reaping,
 closes its listeners before releasing its network address. This also applies to
-the listeners inside the Lima bridge. Low-level callers that already own their
+the listeners inside the VM bridge. Low-level callers that already own their
 proxy can pass endpoints to
 `FirecrackerSandboxBackend::acquire_request(FirecrackerRequest)`.
 
@@ -437,16 +437,14 @@ bash support/firecracker/managed-egress-smoke.sh
 The first smoke test checks two VMs against a controlled TLS upstream, including
 host/SNI and DNS denial, direct egress, credential rotation/removal, isolation,
 and shutdown. The managed test covers automatic trust, process environments,
-and reacquiring the same VM with fresh bindings. On macOS it crosses the real
-Lima bridge with an isolated test executable. Set
-`EXO_FIRECRACKER_LIMA_INSTANCE` to use a different Lima instance.
+and reacquiring the same VM with fresh bindings. On macOS, start
+the [Firecracker VM](../support/firecracker/README.md#macos-development) first.
 
 The macOS agent workflow tests run Codex, Claude Code, and Pi through both the
 local CLI and HTTP runtime, including saved-thread resume and credential
 inspection inside the guest. It requires `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 and `/var/lib/exo/firecracker/rootfs.ext4` containing the pinned binaries from
-the three sandbox images. Set `EXO_EGRESS_BRIDGE_BINARY` to a prebuilt bridge
-inside Lima to reuse it:
+the three sandbox images.
 
 ```bash
 cargo test -p exo --features firecracker --test container_live \

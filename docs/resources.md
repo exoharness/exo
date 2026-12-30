@@ -114,7 +114,7 @@ preparation; disks modified by agents are mounted only inside their microVM.
 Read-only resources use read-only drives and mounts. Disk capacity uses
 `--firecracker-workspace-size-gib` (20 GiB by default).
 
-On macOS this storage lives inside Lima. Host Git credentials are resolved on
+On macOS this storage lives in the Firecracker VM. Host Git credentials are resolved on
 macOS and sent over the local bridge for preparation, never into the agent VM.
 Local directories are exported to an archive and imported into a cached disk
 once per prepared snapshot; later threads reuse that disk.

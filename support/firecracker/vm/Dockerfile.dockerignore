@@ -1,0 +1,8 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates
+!support/firecracker
+!examples/self-improving-agent
+**/node_modules
+**/target

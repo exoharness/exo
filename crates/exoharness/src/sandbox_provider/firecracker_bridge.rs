@@ -243,12 +243,6 @@ impl BridgeBackendCache {
         if let Some(backend) = backends.get(&config) {
             return Ok(Arc::clone(backend));
         }
-        #[cfg(target_os = "linux")]
-        {
-            let config = config.clone();
-            tokio::task::spawn_blocking(move || super::firecracker::lima_storage::prepare(&config))
-                .await??;
-        }
         let backend = Arc::new(FirecrackerSandboxBackend::new(config.clone()).await?);
         // The backend exclusively owns its state root. This first reap removes
         // every manifest left by a crashed prior bridge before serving a new

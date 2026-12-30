@@ -1839,7 +1839,7 @@ async fn failed_stop_keeps_the_vm_and_egress_usable_until_retry() -> Result<()> 
             .await
             .contains_key(&fixture.request.sandbox_id)
     );
-    // The non-booting request path used by Lima must preserve the same state.
+    // The non-booting request path used by macOS must preserve the same state.
     let (stop, reply) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
             fixture.backend.stop_request(fixture.request.clone()),

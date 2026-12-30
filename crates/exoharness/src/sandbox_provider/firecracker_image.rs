@@ -394,7 +394,7 @@ fn cache_local_image(
         .tempdir_in(&local_root)?;
     let staged = temporary.path().join("rootfs.ext4");
     // The shared helper captures both output streams instead of inheriting
-    // them. On macOS this code runs inside the Lima bridge process, whose
+    // them. On macOS this code runs inside the VM bridge process, whose
     // stdout is the length-prefixed protocol.
     // The allow-listed source can live on a different filesystem from the
     // state root. This is an intentional one-time full copy into the cache,
@@ -787,7 +787,7 @@ fn build_and_publish_image(
     // https://github.com/firecracker-microvm/firecracker/blob/main/docs/getting-started.md#rootfs-and-kernel-image
     let mkfs = super::firecracker::trusted_host_command("mkfs.ext4")?;
     // Capture both output streams instead of inheriting them: on macOS this
-    // code runs inside the Lima bridge process, whose inherited stdout is the
+    // code runs inside the VM bridge process, whose inherited stdout is the
     // length-prefixed bridge protocol, and any stray byte from a child would
     // corrupt its framing.
     let output = tracing::info_span!("firecracker.image.mkfs")

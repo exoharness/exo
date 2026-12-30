@@ -65,10 +65,6 @@ use super::firecracker_image::resolve_image;
 use super::firecracker_image::validate_ext4_image;
 use super::snapshot_lease::SnapshotLease;
 
-#[cfg(target_os = "linux")]
-#[path = "firecracker_lima_storage.rs"]
-pub(super) mod lima_storage;
-
 #[path = "firecracker_balloon.rs"]
 mod balloon;
 #[path = "firecracker_filesystem.rs"]
@@ -865,7 +861,7 @@ struct Shared {
     // lock prevents concurrent controllers from racing that reconciliation.
     _state_lock: File,
     warm_machines: Mutex<HashMap<SandboxId, WarmMachineEntry>>,
-    // VM cleanup owns listener closure, including listeners supplied by Lima.
+    // VM cleanup owns listener closure, including listeners supplied by the macOS client.
     // Close these before releasing a VM's address for another allocation.
     egress_transports: StdMutex<HashMap<String, Arc<dyn crate::egress::EgressTransport>>>,
     lifecycle_locks: MachineLifecycleLocks,
@@ -1179,7 +1175,7 @@ impl FirecrackerSandboxBackend {
         })
     }
 
-    // Entry point for the Lima bridge. Persisted leases are authoritative
+    // Entry point for the macOS bridge. Persisted leases are authoritative
     // across bridge/controller restarts.
     pub(super) async fn reap_expired(&self) -> Result<()> {
         self.reap_stale_machines().await?;

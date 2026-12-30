@@ -1478,14 +1478,14 @@ print('PASS transparent Python and curl HTTPS, anonymous host, wrong host/SNI, D
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "firecracker"))]
 #[tokio::test]
-#[ignore = "requires Firecracker artifacts; macOS also requires EXO_EGRESS_BRIDGE_BINARY in Lima"]
+#[ignore = "requires Linux KVM or the Firecracker VM on macOS"]
 async fn managed_firecracker_egress_live() -> Result<()> {
     managed_firecracker_egress(false).await
 }
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "firecracker"))]
 #[tokio::test]
-#[ignore = "requires Firecracker artifacts; macOS also requires EXO_EGRESS_BRIDGE_BINARY in Lima"]
+#[ignore = "requires Linux KVM or the Firecracker VM on macOS"]
 async fn managed_firecracker_unrestricted_egress_live() -> Result<()> {
     managed_firecracker_egress(true).await
 }
@@ -1504,26 +1504,14 @@ async fn managed_firecracker_egress(unrestricted: bool) -> Result<()> {
     );
     config.state_root = std::path::PathBuf::from(&state_root);
     config.allowed_egress_cidrs = vec!["0.0.0.0/0".parse()?];
-    let lima = crate::FirecrackerLimaConfig::default();
-    #[cfg(target_os = "macos")]
-    let lima = crate::FirecrackerLimaConfig {
-        instance: std::env::var("EXO_FIRECRACKER_LIMA_INSTANCE").unwrap_or(lima.instance),
-        bridge_binary: Some(
-            std::env::var("EXO_EGRESS_BRIDGE_BINARY")
-                .context("set EXO_EGRESS_BRIDGE_BINARY to the isolated Linux bridge binary")?
-                .into(),
-        ),
-        ..lima
-    };
-    #[cfg(target_os = "macos")]
-    let instance = lima.instance.clone();
     #[cfg(target_os = "linux")]
-    let raw = {
-        drop(lima);
-        crate::FirecrackerSandboxBackend::new(config).await?
-    };
+    let raw = crate::FirecrackerSandboxBackend::new(config).await?;
     #[cfg(target_os = "macos")]
-    let raw = crate::LimaFirecrackerSandboxBackend::new(config, lima).await?;
+    let raw = crate::MacosFirecrackerSandboxBackend::new(
+        config,
+        crate::FirecrackerMacosConfig::default(),
+    )
+    .await?;
     let upstream = Upstream::start().await?;
     let resolver = TestResolver::new();
     let make_backend = || {
@@ -1677,19 +1665,11 @@ print('PASS reconnect retains VM files and rejects the previous placeholder')
     tokio::fs::remove_dir_all(&state_root).await?;
     #[cfg(target_os = "macos")]
     {
-        let status = tokio::process::Command::new("limactl")
-            .args([
-                "shell",
-                &instance,
-                "--",
-                "sudo",
-                "-n",
-                "bash",
-                "-ec",
-                "if mountpoint -q \"$1\"; then umount \"$1\"; fi; rm -rf -- \"$1\" \"$1.xfs\" \"$1.storage.lock\"",
-                "cleanup-test-state",
-                &state_root,
-            ])
+        let vm = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../support/firecracker/vm/vm.py");
+        let status = tokio::process::Command::new(vm)
+            .args(["exec", "rm", "-rf", "--", &state_root])
+            .stdin(std::process::Stdio::null())
             .status()
             .await?;
         ensure!(status.success(), "test state cleanup failed: {state_root}");
