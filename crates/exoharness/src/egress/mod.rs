@@ -212,6 +212,15 @@ impl SessionState {
     }
 }
 
+type HttpStreamConnector = dyn Fn() -> futures::future::BoxFuture<'static, Result<crate::BoxSandboxTcpStream>>
+    + Send
+    + Sync;
+
+enum HttpUpstream<'a> {
+    Network(reqwest::Client),
+    Stream(&'a HttpStreamConnector),
+}
+
 struct PooledClient {
     addresses: Vec<SocketAddr>,
     client: reqwest::Client,
@@ -223,6 +232,7 @@ pub(crate) struct State {
     external: Option<ExternalProxyConfig>,
     max_request_body_bytes: usize,
     clients: Mutex<HashMap<(String, u16), PooledClient>>,
+    http_streams: HashMap<String, Box<HttpStreamConnector>>,
     hosts: HashSet<String>,
     network: crate::egress_credentials::NetworkPolicy,
     bindings: Vec<Binding>,
@@ -447,6 +457,7 @@ impl State {
                 }
             },
             clients: Mutex::new(HashMap::new()),
+            http_streams: HashMap::new(),
             hosts,
             network,
             bindings,
@@ -514,7 +525,15 @@ impl State {
         };
         let mut headers = request.headers().clone();
 
-        let client = self.client(&destination.host, destination.port).await?;
+        let client = match self.http_streams.get(&destination.host) {
+            Some(connect) => {
+                if sni.is_none() {
+                    return Err(anyhow!("private HTTP streams require HTTPS").into());
+                }
+                HttpUpstream::Stream(connect.as_ref())
+            }
+            None => HttpUpstream::Network(self.client(&destination.host, destination.port).await?),
+        };
         let original_headers = headers.clone();
         let credentials = crate::egress_credentials::rewrite_headers(
             &self.bindings,
@@ -673,17 +692,38 @@ async fn relay(
     mut headers: HeaderMap,
     url: reqwest::Url,
     body: Bytes,
-    client: &reqwest::Client,
+    client: &HttpUpstream<'_>,
 ) -> Result<reqwest::Response> {
-    headers.remove(HOST);
-    headers.remove("content-length");
-    client
-        .request(method, url)
-        .headers(headers)
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| anyhow!("upstream request failed"))
+    match client {
+        HttpUpstream::Network(client) => client
+            .request(method, url)
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| anyhow!("upstream request failed")),
+        HttpUpstream::Stream(connect) => {
+            let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect()).await??;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(async move {
+                if let Err(error) = connection.await {
+                    tracing::debug!(%error, "private HTTP stream closed");
+                }
+            });
+            headers.insert(
+                HOST,
+                HeaderValue::from_str(url.host_str().context("missing upstream host")?)?,
+            );
+            let mut request = Request::builder()
+                .method(method)
+                .uri(&url[url::Position::BeforePath..url::Position::AfterQuery])
+                .body(Full::new(body))?;
+            *request.headers_mut() = headers;
+            let response = sender.send_request(request).await?;
+            Ok(response.map(reqwest::Body::wrap).into())
+        }
+    }
 }
 
 fn proxy_response(response: reqwest::Response) -> Result<Response<ProxyBody>> {

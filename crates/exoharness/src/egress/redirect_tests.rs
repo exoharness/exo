@@ -65,6 +65,7 @@ struct RedirectUpstream(TestUpstream);
 #[async_trait]
 impl UpstreamResolver for RedirectUpstream {
     async fn resolve(&self, host: &str, port: u16) -> Result<ResolvedUpstream> {
+        assert_ne!(host, "private.test", "private services must never use DNS");
         if matches!(host, "api.test" | "public.test") {
             self.0.resolve(host, port).await
         } else {
@@ -112,7 +113,7 @@ impl RedirectProxy {
         });
         let mut config = policy();
         config.networking = SandboxNetworkPolicy::Limited {
-            allowed_hosts: vec!["api.test".into()],
+            allowed_hosts: vec!["api.test".into(), "private.test".into()],
         };
         let mut session = ProxySession::new_with_redirect_policy(
             identity("redirect-test"),
@@ -124,6 +125,9 @@ impl RedirectProxy {
         )?;
         Arc::get_mut(&mut session.state).unwrap().upstream =
             Arc::new(RedirectUpstream(upstream.config.clone()));
+        let session = session.with_http_stream("private.test", || async {
+            panic!("redirect reached a private service")
+        })?;
         let authorizer = Arc::new(TestProxyAuthorizer {
             sessions: HashMap::from([("password".into(), session)]),
             ca_pem: ca_pem.clone(),
@@ -233,6 +237,7 @@ async fn redirect_safety_checks_apply_even_when_the_policy_approves_any_target()
         "https://public.test/download/echo#fragment",
         "https://127.0.0.1/download/echo",
         "https://localhost/download/echo",
+        "https://private.test/download/echo",
         "https://public.test/download/chain",
     ] {
         let response = proxy.download(target).send().await?;
