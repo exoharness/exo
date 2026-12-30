@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Image whose root filesystem the VM runs. It must be Debian 13 and provide
-# firecracker-vm-service, which gets a writable disk at /dev/vdb.
+# firecracker-vm-service, which gets a writable disk at /dev/vdb, and
+# firecracker-vm-health, which exits 0 while that service works.
 ARG BASE_IMAGE=exo
 
 FROM rust:1.95-trixie AS rust
@@ -56,6 +57,7 @@ COPY --from=firecracker /out/vmlinux /usr/local/share/exo-firecracker/
 COPY --from=build /out/exo-firecracker-initramfs.cpio /usr/local/share/exo-firecracker/
 COPY --from=build /out/firecracker-bridge /usr/local/bin/
 COPY --chmod=0755 support/firecracker/vm/service.sh /usr/local/bin/firecracker-vm-service
+COPY --chmod=0755 support/firecracker/vm/health.sh /usr/local/bin/firecracker-vm-health
 
 FROM debian:trixie-slim AS kernel
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends initramfs-tools zstd \

@@ -25,7 +25,7 @@ struct Disk: Decodable {
 }
 
 struct Options: Decodable {
-    let kernel, initrd, mac: String
+    let kernel, initrd, mac, arguments: String
     let disks: [Disk]
     let cpus: Int
     let memoryMib: UInt64
@@ -37,6 +37,11 @@ guard CommandLine.arguments.count == 2,
 else { fail("expected one JSON options argument") }
 
 let stopPort: UInt32 = 1
+let healthPort: UInt32 = 4
+let connectSeconds = 5.0
+let healthSeconds = 10.0
+let healthFailures = 3
+let startSeconds = 120.0
 var files = rlimit(rlim_cur: 10240, rlim_max: 10240)
 setrlimit(RLIMIT_NOFILE, &files)
 
@@ -133,30 +138,125 @@ final class HostService: NSObject, VZVirtioSocketListenerDelegate {
         _ listener: VZVirtioSocketListener, shouldAcceptNewConnection connection: VZVirtioSocketConnection,
         from device: VZVirtioSocketDevice
     ) -> Bool {
-        guard let host = openSocket(endpoint, { connect($0, $1, $2) }) else {
-            print("firecracker-vm: nothing is listening on \(endpoint)")
-            return false
+        let endpoint = endpoint
+        nonisolated(unsafe) let connection = connection
+        // A stalled host service must not block the main queue.
+        Thread.detachNewThread {
+            let host = openSocket(endpoint, { connect($0, $1, $2) })
+            DispatchQueue.main.async {
+                if let host {
+                    bridge(host, connection)
+                } else {
+                    print("firecracker-vm: nothing is listening on \(endpoint)")
+                    connection.close()
+                }
+            }
         }
-        bridge(host, connection)
         return true
     }
 }
 
-func connectWhenReady(_ guest: VZVirtioSocketDevice, _ port: UInt32, _ host: Int32) {
-    nonisolated(unsafe) let guest = guest
-    guest.connect(toPort: port) { result in
-        switch result {
-        case .success(let connection): bridge(host, connection)
-        case .failure:
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { connectWhenReady(guest, port, host) }
+/// Connects one accepted host socket to the guest. It waits while the VM starts, then for connectSeconds.
+final class PendingConnection: @unchecked Sendable {
+    let host: Int32
+    let port: UInt32
+    var finished = false
+
+    init(_ host: Int32, port: UInt32) {
+        self.host = host
+        self.port = port
+        attempt()
+        expire()
+    }
+
+    func attempt() {
+        guest.connect(toPort: port) { [self] result in
+            switch result {
+            case .success(let connection):
+                if finished { return connection.close() }
+                finished = true
+                bridge(host, connection)
+            case .failure:
+                if finished { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in
+                    if !finished { attempt() }
+                }
+            }
         }
+    }
+
+    func expire() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + connectSeconds) { [self] in
+            if finished { return }
+            if !health.ready { return expire() }
+            finished = true
+            print("firecracker-vm: nothing accepted a connection on VM port \(port)")
+            close(host)
+        }
+    }
+}
+
+final class Health: @unchecked Sendable {
+    var ready = false
+    var failures = 0
+    let started = DispatchTime.now()
+
+    func check() {
+        var answered = false
+        let finish = { [self] (healthy: Bool) in
+            if answered || lifecycle.stopping { return }
+            answered = true
+            if healthy {
+                ready = true
+                failures = 0
+            } else if ready {
+                failures += 1
+                if failures == healthFailures { return stop("the VM's service stopped responding") }
+            } else if DispatchTime.now() > started + startSeconds {
+                return stop("the VM's service was not healthy within \(Int(startSeconds)) seconds")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (ready ? 5 : 0.2)) { [self] in check() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + healthSeconds) { finish(false) }
+        guest.connect(toPort: healthPort) { result in
+            guard case .success(let reply) = result else { return finish(false) }
+            nonisolated(unsafe) let connection = reply
+            let descriptor = connection.fileDescriptor
+            Thread.detachNewThread {
+                var event = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+                var byte: UInt8 = 0
+                let healthy = poll(&event, 1, Int32(healthSeconds * 1000)) == 1 && read(descriptor, &byte, 1) == 1
+                DispatchQueue.main.async {
+                    connection.close()
+                    finish(healthy)
+                }
+            }
+        }
+    }
+}
+
+/// Stops the guest cleanly, then exits. With a reason, reports it and exits with an error.
+func stop(_ reason: String? = nil) {
+    guard !lifecycle.stopping else { return }
+    lifecycle.stopping = true
+    if let reason {
+        print("firecracker-vm: \(reason)")
+        lifecycle.status = 1
+    }
+    guest.connect(toPort: stopPort) { result in
+        if case .failure = result { exit(lifecycle.status) }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+        print("firecracker-vm: the VM did not stop in time; powering it off")
+        exit(lifecycle.status)
     }
 }
 
 final class Lifecycle: NSObject, VZVirtualMachineDelegate {
     var stopping = false
+    var status: Int32 = 0
     func guestDidStop(_ machine: VZVirtualMachine) {
-        if stopping { exit(0) }
+        if stopping { exit(status) }
         fail("the VM stopped unexpectedly")
     }
     func virtualMachine(_ machine: VZVirtualMachine, didStopWithError error: Error) {
@@ -173,7 +273,7 @@ platform.isNestedVirtualizationEnabled = true
 configuration.platform = platform
 let boot = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: options.kernel))
 boot.initialRamdiskURL = URL(fileURLWithPath: options.initrd)
-boot.commandLine = "console=hvc0 root=/dev/vda rootfstype=squashfs ro init=/sbin/firecracker-vm-init panic=-1 net.ifnames=0 quiet"
+boot.commandLine = "console=hvc0 root=/dev/vda rootfstype=squashfs ro init=/sbin/firecracker-vm-init panic=-1 net.ifnames=0 quiet \(options.arguments)"
 configuration.bootLoader = boot
 configuration.cpuCount = min(options.cpus, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
 configuration.memorySize = options.memoryMib << 20
@@ -201,6 +301,7 @@ let machine = VZVirtualMachine(configuration: configuration)
 let lifecycle = Lifecycle()
 machine.delegate = lifecycle
 let guest = machine.socketDevices[0] as! VZVirtioSocketDevice
+let health = Health()
 let hostServices = options.guestToHost.map { forward in
     let service = HostService(forward.host)
     let listener = VZVirtioSocketListener()
@@ -212,12 +313,16 @@ let servers = options.hostToGuest.map { (listen(on: $0.host), $0.vsockPort) }
 
 machine.start { result in
     if case .failure(let error) = result { fail("could not start the VM: \(error as NSError)") }
+    health.check()
     for (server, port) in servers {
         Thread.detachNewThread {
             while true {
                 let host = accept(server, nil, nil)
-                guard host >= 0 else { continue }
-                DispatchQueue.main.async { connectWhenReady(guest, port, host) }
+                guard host >= 0 else {
+                    usleep(100_000)
+                    continue
+                }
+                DispatchQueue.main.async { _ = PendingConnection(host, port: port) }
             }
         }
     }
@@ -226,17 +331,7 @@ machine.start { result in
 let signals = [SIGTERM, SIGINT].map { number in
     signal(number, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
-    source.setEventHandler {
-        guard !lifecycle.stopping else { return }
-        lifecycle.stopping = true
-        guest.connect(toPort: stopPort) { result in
-            if case .failure = result { exit(0) }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-            print("firecracker-vm: the VM did not stop in time; powering it off")
-            exit(0)
-        }
-    }
+    source.setEventHandler { stop() }
     source.resume()
     return source
 }

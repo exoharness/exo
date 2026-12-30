@@ -47,7 +47,19 @@ while sleep 5; do
   if ((now - $(date +%s) > 2)); then date -s "@$now" > /dev/null; fi
 done &
 
+# Prints the comma-separated ports in a kernel argument, one per line.
+ports() {
+  sed -nE "s/.*firecracker_vm\.$1=([0-9,]+).*/\1/p" /proc/cmdline | tr , '\n'
+}
+for port in $(ports publish); do
+  socat -t 300 "VSOCK-LISTEN:$port,fork" "TCP:127.0.0.1:$port" &
+done
+for port in $(ports host); do
+  socat -t 300 "TCP-LISTEN:$port,bind=127.0.0.1,reuseaddr,fork" "VSOCK-CONNECT:2:$port" &
+done
+
 socat -t 86400 VSOCK-LISTEN:2,fork EXEC:/sbin/firecracker-vm-exec &
+socat -U VSOCK-LISTEN:4,fork SYSTEM:'timeout 8 firecracker-vm-health > /dev/null && echo ok || true' &
 firecracker-vm-service &
 service=$!
 socat -u VSOCK-LISTEN:1 OPEN:/dev/null &

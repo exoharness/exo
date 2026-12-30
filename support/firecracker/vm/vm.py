@@ -24,6 +24,22 @@ BRIDGE_PORT = 3
 STATE_BYTES = 256 << 30
 
 
+def port_pair(value: str) -> tuple[int, int]:
+    mac, _, guest = value.partition(":")
+    pair = int(mac), int(guest or mac)
+    if not all(1024 <= port <= 65535 for port in pair):
+        raise ValueError("ports must be between 1024 and 65535")
+    return pair
+
+
+def tcp_forwards(pairs: list[tuple[int, int]]) -> list[dict]:
+    return [{"host": {"tcp": {"port": mac}}, "vsockPort": guest} for mac, guest in pairs]
+
+
+def port_list(pairs: list[tuple[int, int]]) -> str:
+    return ",".join(str(guest) for _, guest in pairs)
+
+
 def build(directory: Path, base_image: str | None) -> Path:
     command = ["docker", "build", "--platform", "linux/arm64", "--file", SOURCE / "Dockerfile"]
     if base_image:
@@ -57,6 +73,9 @@ def run(options: argparse.Namespace) -> None:
             file.truncate(STATE_BYTES)
     image = directory / "image"
     mac = bytes([0x02, *hashlib.sha256(str(directory).encode()).digest()[:5]])
+    sockets = {"exec.sock": EXEC_PORT}
+    if not options.base_image:
+        sockets["bridge.sock"] = BRIDGE_PORT
     configuration = {
         "kernel": str(image / "kernel"),
         "initrd": str(image / "initrd"),
@@ -68,10 +87,13 @@ def run(options: argparse.Namespace) -> None:
         "cpus": options.cpus,
         "memoryMib": options.memory_gib * 1024,
         "hostToGuest": [
-            {"host": {"unix": {"path": str(directory / "exec.sock")}}, "vsockPort": EXEC_PORT},
-            {"host": {"unix": {"path": str(directory / "bridge.sock")}}, "vsockPort": BRIDGE_PORT},
-        ],
-        "guestToHost": [],
+            {"host": {"unix": {"path": str(directory / name)}}, "vsockPort": port}
+            for name, port in sockets.items()
+        ]
+        + tcp_forwards(options.publish),
+        "guestToHost": tcp_forwards(options.host_port),
+        "arguments": f"firecracker_vm.publish={port_list(options.publish)} "
+        f"firecracker_vm.host={port_list(options.host_port)}",
     }
     os.execv(launcher, [str(launcher), json.dumps(configuration)])
 
@@ -111,6 +133,22 @@ def main() -> None:
     commands = parser.add_subparsers(required=True)
     start = commands.add_parser("run", help="build and run the VM in the foreground")
     start.add_argument("--base-image", help="run this image's firecracker-vm-service instead of Exo's")
+    start.add_argument(
+        "--publish",
+        type=port_pair,
+        action="append",
+        default=[],
+        metavar="MAC[:VM]",
+        help="serve a TCP port of the VM's localhost on the Mac's localhost",
+    )
+    start.add_argument(
+        "--host-port",
+        type=port_pair,
+        action="append",
+        default=[],
+        metavar="MAC[:VM]",
+        help="serve a TCP port of the Mac's localhost on the VM's localhost",
+    )
     start.add_argument("--cpus", type=int, default=min(os.cpu_count() or 1, 8))
     start.add_argument("--memory-gib", type=int, default=8)
     start.set_defaults(action=run)
