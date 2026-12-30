@@ -430,8 +430,8 @@ support/firecracker/vm/vm.py run
 The first run builds everything from this checkout. Then use the CLI normally
 with `--sandbox firecracker`. Commands issued while the VM boots wait for it.
 
-Stop the VM with Ctrl-C. Restart it to pick up code changes. If the VM or its
-service stops or no longer responds, the command prints the reason and exits
+Stop the VM with Ctrl-C. Restart it to pick up code changes. If the VM, its
+service or a port forwarder stops, or the service no longer responds, the command prints the reason and exits
 with an error.
 
 Run a command as root in the VM with `vm.py exec`. For example, install a local
@@ -450,7 +450,9 @@ with `EXO_FIRECRACKER_VM_SOCKET`.
 To run a different Linux service in the VM, pass `run --base-image` a Debian 13
 image that contains two executables. `firecracker-vm-service` runs as root with
 the state disk at `/dev/vdb`. `firecracker-vm-health` must exit 0 within 8
-seconds while the service works. Connect the service to the Mac with:
+seconds while the service works. Make it send the service a request and wait for
+the answer, because a frozen process still exists and still accepts connections.
+Connect the service to the Mac with:
 
 - `--publish 9400`: the Mac reaches the VM's `127.0.0.1:9400` at the same address.
 - `--host-port 9401`: the VM reaches the Mac's `127.0.0.1:9401` at the same address.

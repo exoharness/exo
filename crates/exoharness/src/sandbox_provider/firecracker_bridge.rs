@@ -27,6 +27,8 @@ const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum FirecrackerBridgeRequest {
+    /// Answered without touching a backend. The VM health check sends it.
+    Ping,
     EgressCreate {
         networking: crate::SandboxNetworkPolicy,
         listen: Option<crate::EgressListenConfig>,
@@ -409,6 +411,7 @@ async fn handle_request(
     backends: &BridgeBackendCache,
 ) -> crate::SandboxResult<FirecrackerBridgeResponse> {
     match request {
+        FirecrackerBridgeRequest::Ping => Ok(FirecrackerBridgeResponse::Unit),
         FirecrackerBridgeRequest::EgressCreate { networking, listen } => {
             let mut listeners = backends.egress.lock().await;
             listeners.retain(|_, listener| !listener.is_closed());

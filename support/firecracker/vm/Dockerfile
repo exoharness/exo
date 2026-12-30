@@ -57,7 +57,7 @@ COPY --from=firecracker /out/vmlinux /usr/local/share/exo-firecracker/
 COPY --from=build /out/exo-firecracker-initramfs.cpio /usr/local/share/exo-firecracker/
 COPY --from=build /out/firecracker-bridge /usr/local/bin/
 COPY --chmod=0755 support/firecracker/vm/service.sh /usr/local/bin/firecracker-vm-service
-COPY --chmod=0755 support/firecracker/vm/health.sh /usr/local/bin/firecracker-vm-health
+COPY --chmod=0755 support/firecracker/vm/health.py /usr/local/bin/firecracker-vm-health
 
 FROM debian:trixie-slim AS kernel
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends initramfs-tools zstd \
