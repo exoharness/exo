@@ -4,6 +4,7 @@ pub(super) fn captured_file(disk: &FirecrackerFilesystemSnapshotDisk) -> Result<
     disk.file.as_deref().context("missing local capture")
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn materialized_imports(
     snapshot: &FirecrackerFilesystemSnapshot,
 ) -> Result<Vec<(DiskRole, FirecrackerFilesystemImportDisk)>> {
@@ -298,6 +299,89 @@ async fn filesystem_import_budget_rejection_cleans_up_and_allows_retry() -> Resu
     drop(imported_files);
     backend.delete_snapshot(imported).await?;
     assert_eq!(fs::read_dir(captures)?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_fork_rejects_the_source_sandbox_as_a_target() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = FirecrackerConfig {
+        state_root: root.path().into(),
+        ..Default::default()
+    };
+    let payload = fixture(&config)?;
+    let backend = FirecrackerSandboxBackend {
+        external_proxy: None,
+        shared: super::super::tests::test_shared(config, HashMap::new())?,
+        egress: Arc::new(EgressRuntime::new(None, Arc::new(PublicUpstreamResolver))),
+    };
+    let error = backend
+        .import_prepared_filesystem_fork(
+            "filesystem-test".into(),
+            payload,
+            root.path().join("missing"),
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("new sandbox ID"));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires root and TMPDIR on a reflink-capable filesystem"]
+async fn prepared_fork_imports_into_its_own_capture_namespace() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = FirecrackerConfig {
+        state_root: root.path().into(),
+        ..Default::default()
+    };
+    let source = fixture(&config)?;
+    let files = open_capture(&config, source.clone())?;
+    let mut manifest = FilesystemManifest::from_payload(&source)?;
+    manifest.metadata.base_image_sha256 =
+        crate::sandbox_provider::firecracker_image::sha256_hex_of_file(&files.base_image)?;
+    manifest.metadata.resource_grant = SandboxResourceShape::new(2, 8192);
+    let backend = FirecrackerSandboxBackend {
+        external_proxy: None,
+        shared: super::super::tests::test_shared(config.clone(), HashMap::new())?,
+        egress: Arc::new(EgressRuntime::new(None, Arc::new(PublicUpstreamResolver))),
+    };
+    let first = backend
+        .import_prepared_filesystem_fork(
+            "first-fork".into(),
+            manifest.payload()?,
+            files.base_image.clone(),
+            materialized_imports(&files)?,
+        )
+        .await?;
+    let second = backend
+        .import_prepared_filesystem_fork(
+            "second-fork".into(),
+            manifest.payload()?,
+            files.base_image.clone(),
+            materialized_imports(&files)?,
+        )
+        .await?;
+    let first_manifest = FilesystemManifest::from_payload(&first)?;
+    let second_manifest = FilesystemManifest::from_payload(&second)?;
+    assert_ne!(
+        first_manifest.directory(&config),
+        second_manifest.directory(&config)
+    );
+    assert_eq!(first_manifest.metadata.sandbox_id, "first-fork");
+    assert!(first_manifest.metadata.prepared_fork);
+    assert_eq!(first_manifest.metadata.original_checkpoint_key, None);
+    assert_eq!(first_manifest.metadata.resource_grant, None);
+    backend.delete_snapshot(first).await?;
+    assert_eq!(
+        fs::read(captured_file(
+            &backend.filesystem_snapshot(second).await?.disks[0]
+        )?)?,
+        b"disk",
+    );
+    assert!(open_capture(&config, source).is_ok());
     Ok(())
 }
 

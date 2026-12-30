@@ -646,6 +646,8 @@ struct FilesystemManifestMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resource_grant: Option<SandboxResourceShape>,
     template: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    prepared_fork: bool,
     key: String,
     // Imports get a new local key. Recovery still identifies the original checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1049,12 +1051,39 @@ impl FirecrackerSandboxBackend {
         payload: SnapshotPayload,
         destination: PathBuf,
     ) -> Result<bool> {
+        self.link_cached_filesystem_base_from_image(payload, None, destination)
+            .await
+    }
+
+    /// Also try the locally materialized pinned image, verifying its exact disk digest.
+    pub async fn link_cached_filesystem_base_from_image(
+        &self,
+        payload: SnapshotPayload,
+        image: Option<String>,
+        destination: PathBuf,
+    ) -> Result<bool> {
         let manifest = FilesystemManifest::from_payload(&payload)?;
-        let config = self.shared.config.clone();
+        let shared = Arc::clone(&self.shared);
         tokio::task::spawn_blocking(move || {
-            let cached = base_image_cache_path(&config, &manifest.metadata.base_image_sha256);
+            let digest = &manifest.metadata.base_image_sha256;
+            let cached = base_image_cache_path(&shared.config, digest);
             if !link_cached_base(&cached, &destination)? {
-                return Ok(false);
+                let Some(image) = image else {
+                    return Ok(false);
+                };
+                let Some(rootfs) = super::super::firecracker_image::cached_pinned_rootfs(
+                    &shared.config.state_root,
+                    &image,
+                )?
+                else {
+                    return Ok(false);
+                };
+                validate_cached_base(&fs::symlink_metadata(&rootfs)?)?;
+                if shared.base_image_digest(&rootfs)? != *digest {
+                    return Ok(false);
+                }
+                let cached = cache_base_image(&shared.config, &rootfs, digest)?;
+                fs::hard_link(cached, &destination)?;
             }
             File::open(
                 destination
@@ -1216,7 +1245,49 @@ impl FirecrackerSandboxBackend {
         base_image: PathBuf,
         disks: Vec<(DiskRole, FirecrackerFilesystemImportDisk)>,
     ) -> crate::SandboxResult<SnapshotPayload> {
+        self.import_filesystem_disks(
+            FilesystemManifest::from_payload(&payload)?,
+            base_image,
+            disks,
+        )
+        .await
+    }
+
+    /// Import a sealed prepared filesystem for a new allocation. The caller
+    /// authorizes the source and supplies the private disks for the target.
+    pub async fn import_prepared_filesystem_fork(
+        &self,
+        sandbox_id: SandboxId,
+        payload: SnapshotPayload,
+        base_image: PathBuf,
+        disks: Vec<(DiskRole, FirecrackerFilesystemImportDisk)>,
+    ) -> crate::SandboxResult<SnapshotPayload> {
         let mut manifest = FilesystemManifest::from_payload(&payload)?;
+        if sandbox_id == manifest.metadata.sandbox_id
+            || manifest.metadata.template
+            || manifest.metadata.prepared_fork
+            || manifest.metadata.original_checkpoint_key.is_some()
+            || manifest.metadata.source_workspace.is_some()
+            || !manifest.complete()
+        {
+            return Err(anyhow!(
+                "prepared filesystem fork requires a sealed source and a new sandbox ID"
+            )
+            .into());
+        }
+        manifest.metadata.sandbox_id = sandbox_id;
+        manifest.metadata.prepared_fork = true;
+        manifest.metadata.resource_grant = None;
+        self.import_filesystem_disks(manifest, base_image, disks)
+            .await
+    }
+
+    async fn import_filesystem_disks(
+        &self,
+        mut manifest: FilesystemManifest,
+        base_image: PathBuf,
+        disks: Vec<(DiskRole, FirecrackerFilesystemImportDisk)>,
+    ) -> crate::SandboxResult<SnapshotPayload> {
         let mut by_role = BTreeMap::new();
         for (role, disk) in disks {
             if by_role.insert(role, disk).is_some() {
@@ -1238,10 +1309,12 @@ impl FirecrackerSandboxBackend {
         let config = self.shared.config.clone();
         tokio::task::spawn_blocking(move || {
             let previous_key = std::mem::replace(&mut manifest.metadata.key, new_capture_key());
-            manifest
-                .metadata
-                .original_checkpoint_key
-                .get_or_insert(previous_key);
+            if !manifest.metadata.prepared_fork {
+                manifest
+                    .metadata
+                    .original_checkpoint_key
+                    .get_or_insert(previous_key);
+            }
             manifest.metadata.source_workspace = None;
             let (temporary, _staging_lease) = manifest.staging_directory(&config)?;
             prepare_imported_base(
@@ -1373,6 +1446,13 @@ impl FirecrackerSandboxBackend {
         if request.lifecycle.idle_ttl.is_none() {
             return Err(anyhow::anyhow!("filesystem restore requires a warm sandbox").into());
         }
+        let prepared_fork = manifest.metadata.prepared_fork;
+        if prepared_fork
+            && (manifest.metadata.sandbox_id != request.sandbox_id
+                || request.provider_state.is_some())
+        {
+            return Err(anyhow!("prepared filesystem belongs to a different allocation").into());
+        }
         let attached = self
             .shared
             .filesystem_disks
@@ -1450,6 +1530,24 @@ impl FirecrackerSandboxBackend {
             .durable_file_systems
             .first()
             .map(|workspace| workspace_id(&resolved.sandbox_id, &workspace.name));
+        if prepared_fork {
+            if tokio::fs::try_exists(&marker).await?
+                || !self
+                    .shared
+                    .machine_family(&resolved.sandbox_id)
+                    .await?
+                    .is_empty()
+            {
+                return Err(anyhow!("prepared filesystem fork target already has state").into());
+            }
+            if let Some(workspace) = &workspace
+                && tokio::fs::try_exists(workspace_disk(&self.shared.config, workspace)).await?
+            {
+                return Err(
+                    anyhow!("prepared filesystem fork target already has a workspace").into(),
+                );
+            }
+        }
         let validate_workspace = |saved: &str| {
             if template || workspace.as_deref() != Some(saved) {
                 return Err(crate::SandboxFailure::InvalidRequest {
@@ -1717,6 +1815,7 @@ pub(super) async fn snapshot_filesystem(
                 metadata: FilesystemManifestMetadata {
                     resource_grant: source_for_capture.live_resource_grant()?,
                     template,
+                    prepared_fork: false,
                     key: new_capture_key(),
                     original_checkpoint_key: None,
                     sandbox_id: request.sandbox_id,
