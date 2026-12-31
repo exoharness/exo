@@ -39,6 +39,17 @@ pub trait EgressCredentialResolver: Send + Sync {
         destination: &EgressDestination,
     ) -> Result<String, EgressError>;
 
+    /// Headers to add to a request that uses this credential, such as the account it acts for.
+    /// They replace any that the sandbox sent with the same names.
+    async fn request_headers(
+        &self,
+        _identity: &EgressIdentity,
+        _binding_name: &str,
+        _destination: &EgressDestination,
+    ) -> Result<HeaderMap, EgressError> {
+        Ok(HeaderMap::new())
+    }
+
     async fn refresh(
         &self,
         _identity: &EgressIdentity,
@@ -173,6 +184,7 @@ pub(crate) async fn substitute_credentials(
     resolver: &dyn EgressCredentialResolver,
 ) -> Result<Vec<(String, String)>, EgressError> {
     let mut credentials = Vec::new();
+    let mut added = HeaderMap::new();
     for (header, header_value) in headers.iter_mut() {
         let basic = basic_credential_placeholder(header, header_value)?;
         if basic.is_none() && !contains_placeholder(header_value.as_bytes()) {
@@ -194,6 +206,11 @@ pub(crate) async fn substitute_credentials(
                 .resolve(identity, &binding.config.name, destination)
                 .await?;
             replacement = replacement.replace(&binding.placeholder, &value);
+            added.extend(
+                resolver
+                    .request_headers(identity, &binding.config.name, destination)
+                    .await?,
+            );
             credentials.push((binding.config.name.clone(), value));
         }
         if encode_basic {
@@ -207,6 +224,7 @@ pub(crate) async fn substitute_credentials(
         value.set_sensitive(true);
         *header_value = value;
     }
+    headers.extend(added);
     Ok(credentials)
 }
 
