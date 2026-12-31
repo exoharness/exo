@@ -2258,7 +2258,6 @@ fn install_disks(
             fs::remove_file(&jailed)?;
         }
         let external = attached.and_then(|set| set.disk(source.role));
-        let has_file = external.is_none_or(|disk| disk.backing.is_some());
         if let Some(disk) = external {
             disk.install(&root, host_uid)?;
         } else {
@@ -2284,7 +2283,7 @@ fn install_disks(
                 Duration::from_millis(config.timeouts.guest_request_timeout_ms),
             )?;
         }
-        if has_file {
+        if external.is_none() {
             File::open(&jailed)?.sync_all()?;
         }
         if let Some(target) = target {

@@ -981,7 +981,7 @@ async fn external_capture_and_detach_flush_buffered_host_writes() -> Result<()> 
 
 #[test]
 #[ignore = "requires root, XFS TMPDIR and loop devices"]
-fn external_disk_rejects_a_device_larger_than_its_backing() -> Result<()> {
+fn external_disk_uses_the_device_across_backing_path_changes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let source = root.path().join("source");
     let size = 32 * 1024 * 1024;
@@ -998,7 +998,9 @@ fn external_disk_rejects_a_device_larger_than_its_backing() -> Result<()> {
     fs::rename(&disk.backing, root.path().join("original"))?;
     File::create(&disk.backing)?.set_len(size * 2)?;
     fs::set_permissions(&disk.backing, Permissions::from_mode(0o640))?;
-    assert_error_contains(identity.install(root.path(), 65534), "backing was replaced")?;
+    identity.install(root.path(), 65534)?;
+    identity.validate(root.path())?;
+    assert!(!root.path().join("overlay.ext4").exists());
     assert_eq!(fs::symlink_metadata(&disk.backing)?.mode() & 0o777, 0o640);
     Ok(())
 }
@@ -1132,9 +1134,8 @@ async fn native_external_disks_capture_and_recover() -> Result<()> {
         let names = FilesystemLayout::from_spec(&request.spec).disk_roles().map(|role| role.file_name(false)).collect::<Vec<_>>();
         for (name, disk) in names.iter().zip(&disks) {
             let jailed = jail_root(config, &record.machine_id).join(name);
-            let linked = fs::metadata(&jailed)?;
+            assert!(!jailed.exists());
             let backing = fs::metadata(&disk.backing)?;
-            assert_eq!((linked.dev(), linked.ino()), (backing.dev(), backing.ino()));
             let node = fs::metadata(jailed.with_extension("block"))?;
             assert!(node.file_type().is_block_device());
             assert_eq!(node.rdev(), fs::metadata(&disk.device)?.rdev());
