@@ -29,8 +29,7 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const SYNTHETIC_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
 /// The network side of a proxy: endpoint addresses and incoming byte streams.
-/// Local Firecracker uses host sockets; Lima forwards those streams over its
-/// bridge. This layer never receives credentials or the TLS signing key.
+/// This layer never receives credentials or the TLS signing key.
 #[async_trait]
 pub trait EgressTransport: Send + Sync {
     fn endpoints(&self) -> SandboxEgressProxy;
@@ -346,7 +345,11 @@ fn accepts_peer(source: &AtomicU32, peer: SocketAddr) -> bool {
         return false;
     };
     let source = source.load(Ordering::SeqCst);
-    source != 0 && source == u32::from(ip)
+    // On macOS, Firecracker connects for the guest, from the Mac's own address. Only such an
+    // address can be bound.
+    source != 0
+        && (source == u32::from(ip)
+            || (cfg!(target_os = "macos") && std::net::UdpSocket::bind((ip, 0)).is_ok()))
 }
 
 // Back off briefly after a listener error. Returns false once cancelled.
@@ -385,13 +388,14 @@ async fn serve_dns(
                     }
                 };
                 if !accepts_peer(&source, peer) || tasks.len() >= MAX_DNS_TASKS { continue; }
+                let guest = Ipv4Addr::from(source.load(Ordering::SeqCst)).into();
                 let hosts = hosts.clone();
                 let resolver = resolver.clone();
                 let dns = dns.clone();
                 let query = buffer[..size].to_vec();
                 tasks.spawn(async move {
                     let hosts = hosts.read().await;
-                    let answer = network_dns_response(hosts.as_ref(), resolver.as_deref(), peer.ip(), &query).await?;
+                    let answer = network_dns_response(hosts.as_ref(), resolver.as_deref(), guest, &query).await?;
                     dns.send_to(&answer, peer).await?;
                     Ok::<_, anyhow::Error>(())
                 });
@@ -408,6 +412,7 @@ async fn serve_dns(
                     }
                 };
                 if !accepts_peer(&source, peer) || tasks.len() >= MAX_DNS_TASKS { continue; }
+                let guest = Ipv4Addr::from(source.load(Ordering::SeqCst)).into();
                 let hosts = hosts.clone();
                 let resolver = resolver.clone();
                 tasks.spawn(async move {
@@ -417,7 +422,7 @@ async fn serve_dns(
                         let mut bytes = vec![0; size as usize];
                         stream.read_exact(&mut bytes).await?;
                         let hosts = hosts.read().await;
-                        let answer = network_dns_response(hosts.as_ref(), resolver.as_deref(), peer.ip(), &bytes).await?;
+                        let answer = network_dns_response(hosts.as_ref(), resolver.as_deref(), guest, &bytes).await?;
                         stream.write_u16(answer.len().try_into()?).await?;
                         stream.write_all(&answer).await?;
                         Ok::<_, anyhow::Error>(())

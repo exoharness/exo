@@ -1,5 +1,9 @@
 #![cfg(feature = "firecracker")]
 
+fn artifact(variable: &str, default: &str) -> std::path::PathBuf {
+    std::env::var_os(variable).map_or_else(|| default.into(), Into::into)
+}
+
 #[tokio::test]
 #[ignore = "requires root, KVM, TMPDIR on XFS, and the Firecracker host artifact bundle"]
 async fn firecracker_snapshot_restore_synchronizes_wall_clock() -> anyhow::Result<()> {
@@ -15,6 +19,14 @@ async fn firecracker_snapshot_restore_synchronizes_wall_clock() -> anyhow::Resul
         state_root: root.path().join("state"),
         firecracker_bin: std::env::var("EXO_FIRECRACKER_BINARY")?.into(),
         jailer_bin: std::env::var("EXO_FIRECRACKER_JAILER")?.into(),
+        kernel: artifact(
+            "EXO_FIRECRACKER_KERNEL",
+            exoharness::DEFAULT_FIRECRACKER_KERNEL,
+        ),
+        initramfs: artifact(
+            "EXO_FIRECRACKER_INITRAMFS",
+            exoharness::DEFAULT_FIRECRACKER_INITRAMFS,
+        ),
         image_size_gib: 1,
         workspace_size_gib: 1,
         network_device_policy: FirecrackerNetworkDevicePolicy::AllSandboxes,

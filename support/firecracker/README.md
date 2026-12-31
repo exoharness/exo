@@ -67,7 +67,7 @@ whatever the registry returns, so pin digests where that matters.
 Most ordinary Linux container images work, subject to these constraints:
 
 - The image must include a Linux manifest for the Firecracker host
-  architecture (`linux/arm64` in an Apple Silicon Lima VM, for example). Exo
+  architecture (`linux/arm64` on Apple Silicon, for example). Exo
   selects the matching platform from a multi-architecture image but does not
   emulate another architecture.
 - Exo uses the image's filesystem, not its OCI runtime configuration.
@@ -187,8 +187,8 @@ Use `SandboxResourceShape::new_with_cpu_millis(500, 1024)` for half a core and
 1 GiB of RAM. Firecracker rounds the guest vCPU count up and enforces the exact
 host quota with cgroup v2. CPU grants below 10 millicores are rejected.
 Read `cpu_millis()` when accounting for CPU reservations; `vcpu_count` describes
-the guest topology. With Lima, use a bridge built from the same Exo version
-when requesting a fractional CPU quota.
+the guest topology. macOS has no cgroups, so fractions of a CPU are not enforced
+there.
 
 Call `host_resource_reservation(resources, None)` before acquisition or growth.
 It returns the full host reservation using `memory_overhead_percent` (10% by default).
@@ -220,8 +220,7 @@ not delay cleanup of others. Each API wait is capped at the lesser
 of five seconds and the remaining budget; convergence is polled every 100 ms.
 Device page counts are read on demand; guest statistics are polled once an hour.
 
-This is a native Linux Rust API. The CLI and macOS bridge do not expose live
-resource updates; invoke the native backend inside Lima for local validation.
+This is a Rust API. The CLI does not expose live resource updates.
 
 Exo captures sparse memory snapshots. Live growth uses Firecracker's
 [resident-page snapshots](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/snapshotting/snapshot-support.md#creating-diff-snapshots)
@@ -286,13 +285,9 @@ never falls back to a full copy. Resource disks contain ext4 for the guest, whil
 XFS on the host supplies copy-on-write cloning. The Linux host needs `git`,
 `xfsprogs`, `e2fsprogs`, and `util-linux`.
 
-On macOS, Exo provisions XFS automatically inside Lima at the configured state
-root (normally `/var/lib/exo/firecracker/state`). The first startup installs
-`xfsprogs` if needed, creates a sparse backing file alongside the state root,
-and preserves existing state in it. The volume is sized to 80% of the VM's
-available disk space at creation; physical storage grows as data is written.
-Subsequent starts reuse it and remount it after a VM reboot. Existing XFS
-storage is used directly. Stop running sandboxes before the first migration.
+On macOS, resource disks are clones on APFS. macOS cannot mount ext4, so Exo
+prepares each resource on a case-sensitive APFS volume and makes the ext4 disk
+from it with `mkfs.ext4` and `debugfs`.
 
 No storage environment variable or manual mount is needed:
 
@@ -422,55 +417,36 @@ forks.
 
 ## macOS development
 
-Firecracker itself requires Linux KVM. On Apple M3 and newer, Exo uses Lima to
-run its Firecracker backend in an ARM64 Linux guest while the CLI stays native
-on macOS. Create a dedicated VM whose only writable host mount is the Exo
-checkout:
+On Apple Silicon, Exo runs the same backend natively with a port of Firecracker
+to Apple's Hypervisor.framework. Each sandbox is one `firecracker` process of
+your user, with the same API, guest kernel, initramfs, and snapshots as on
+Linux. There is no Linux VM around them.
 
 ```bash
-brew install lima
-limactl start \
-  --name=exo-firecracker \
-  --vm-type=vz \
-  --arch=aarch64 \
-  --nested-virt \
-  --cpus=6 \
-  --memory=4 \
-  --disk=50 \
-  --containerd=none \
-  --mount-only="$PWD:w" \
-  template:default
-limactl shell exo-firecracker
-sudo test -r /dev/kvm && sudo test -w /dev/kvm
+brew install e2fsprogs
+support/firecracker/install-macos.sh
 ```
 
-Lima documents nested virtualization as supported with its `vz` driver on M3
-and newer:
-https://github.com/lima-vm/lima/blob/master/templates/default.yaml
+This installs the pinned release of [Firecracker for macOS](https://github.com/exoharness/firecracker-macos),
+the pinned guest kernel, and an initramfs that Docker builds from this checkout. They go in
+`~/.exo/firecracker`, where Exo looks for them on a Mac. Run the script again after updating Exo. To
+try a Firecracker you built yourself, set `FIRECRACKER_MACOS_BINARY` to its path when you run it.
 
-A 4 GiB outer VM is sufficient for development. The macOS backend defaults
-inner microVMs to 1 GiB, builds a Linux bridge binary in the shared checkout,
-installs it to a root-owned path inside the VM, and runs it through
-passwordless `sudo` in the `exo-firecracker` Lima instance. Exo refuses to
-auto-create the instance: it must already exist, so a typo'd
-`EXO_FIRECRACKER_LIMA_INSTANCE` cannot silently provision a default VM that
-mounts your home directory. The Firecracker binaries, kernel, initramfs, and
-state directory remain inside that VM. Run the macOS Exo CLI normally with
-`--sandbox firecracker`.
+Then run Exo:
 
-Use `make restart-firecracker-lima` to restart the outer VM without removing
-Exo state. Use `make clean-firecracker-microvms` to restart it and remove all
-per-microVM state while retaining downloaded OCI images and the cached kernel
-and initramfs. Both commands honor `EXO_FIRECRACKER_LIMA_INSTANCE` and
-`EXO_FIRECRACKER_STATE_ROOT`; the clean command refuses state roots outside
-`/var/lib/exo/firecracker`.
+```bash
+cargo run -p exo --features firecracker -- run agent.md \
+  --sandbox firecracker --sandbox-image debian:bookworm-slim
+```
 
-This path is for development only. Isolation _between_ microVMs inside the
-Lima VM is the same as on Linux, but the Lima VM itself belongs to your macOS
-user: its default account holds passwordless sudo, the Exo checkout is mounted
-writable, and the bridge protocol is unauthenticated stdio between your own
-processes. None of the Linux host's control-plane trust properties hold here —
-do not present it as a production configuration.
+What Linux does around Firecracker differs on macOS:
 
-The nested-virtualization macOS setup comes from Firecracker's
-[development environment guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/dev-machine-setup.md#macos-with-vmware-fusion).
+- Seatbelt replaces the jailer and seccomp. It limits the VMM to the hypervisor,
+  its own directory, and the network if the sandbox has one. The VMM still runs
+  as your user, and its system calls are not filtered one by one.
+- There are no network namespaces, TAP devices, or nftables. The VMM contains a
+  user-space network that applies the same nftables rules Exo writes on Linux.
+- There are no cgroups. The size of the VM limits its CPUs and memory.
+- External block devices are not supported.
+
+This is for development only. Do not present it as a production configuration.

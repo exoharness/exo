@@ -27,11 +27,11 @@ async fn smolvm_isolated_git_resources_live() -> Result<()> {
     isolated_git_resources_live(store, backend, std::env::var("EXO_SMOLVM_TEST_IMAGE")?).await
 }
 
-#[cfg(all(target_os = "linux", feature = "firecracker"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "firecracker"))]
 #[tokio::test]
 #[ignore = "requires Linux/KVM, XFS and EXO_FIRECRACKER_TEST_IMAGE"]
 async fn firecracker_isolated_git_resources_live() -> Result<()> {
-    let temp = tempfile::tempdir_in("/var/lib/exo")?;
+    let temp = crate::live_test_directory("git-")?;
     let image = std::env::var("EXO_FIRECRACKER_TEST_IMAGE")?;
     let state_root = temp.path().join("state");
     let store = ResourceStore::image_store(&state_root, 1024 * 1024 * 1024)?;
@@ -41,7 +41,7 @@ async fn firecracker_isolated_git_resources_live() -> Result<()> {
             allowed_local_images: vec![image.clone().into()],
             image_size_gib: 4,
             workspace_size_gib: 1,
-            ..Default::default()
+            ..crate::live_test_config()
         })
         .await?,
     );
@@ -50,7 +50,7 @@ async fn firecracker_isolated_git_resources_live() -> Result<()> {
 
 #[cfg(any(
     all(target_os = "macos", feature = "smolvm"),
-    all(target_os = "linux", feature = "firecracker")
+    all(any(target_os = "linux", target_os = "macos"), feature = "firecracker")
 ))]
 async fn isolated_git_resources_live(
     store: ResourceStore,
@@ -177,7 +177,7 @@ async fn isolated_git_resources_live(
 
 #[cfg(any(
     all(target_os = "macos", feature = "smolvm"),
-    all(target_os = "linux", feature = "firecracker")
+    all(any(target_os = "linux", target_os = "macos"), feature = "firecracker")
 ))]
 async fn run_resource_command(
     backend: &dyn crate::ManagedSandboxBackend,
@@ -404,7 +404,7 @@ fn cow_resources_reuse_git_volume_and_isolate_threads() -> Result<()> {
     check_git_thread_isolation(&store, &temp)
 }
 
-#[cfg(all(target_os = "linux", feature = "firecracker"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "firecracker"))]
 #[test]
 #[ignore = "requires root and TMPDIR on XFS with reflinks enabled"]
 fn firecracker_images_reuse_git_cache_and_preserve_thread_edits() -> Result<()> {

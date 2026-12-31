@@ -44,18 +44,13 @@ use executor::{
     effective_sandbox_scope, finalize_rebuild_update_file, record_host_event,
     send_conversation_wakeup,
 };
-use serde::Deserialize;
-use tabwriter::TabWriter;
-#[cfg(feature = "firecracker")]
-use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
-
 #[cfg(feature = "firecracker")]
 use executor::{
-    DEFAULT_FIRECRACKER_BINARY, DEFAULT_FIRECRACKER_INITRAMFS, DEFAULT_FIRECRACKER_JAILER,
-    DEFAULT_FIRECRACKER_KERNEL, DEFAULT_FIRECRACKER_STATE_ROOT, DEFAULT_IMAGE_SIZE_GIB,
-    DEFAULT_JAILER_UID_BASE, DEFAULT_NETWORK_BYTES_PER_SECOND, DEFAULT_SNAPSHOT_BUDGET_BYTES,
-    DEFAULT_WORKSPACE_SIZE_GIB, FirecrackerConfig, FirecrackerLimaConfig,
+    DEFAULT_IMAGE_SIZE_GIB, DEFAULT_JAILER_UID_BASE, DEFAULT_NETWORK_BYTES_PER_SECOND,
+    DEFAULT_SNAPSHOT_BUDGET_BYTES, DEFAULT_WORKSPACE_SIZE_GIB, FirecrackerConfig,
 };
+use serde::Deserialize;
+use tabwriter::TabWriter;
 
 use crate::env::CliEnvironment;
 use crate::render::{Verbosity, print_message};
@@ -165,35 +160,35 @@ struct FirecrackerArgs {
     #[arg(
         long = "firecracker-binary",
         env = "EXO_FIRECRACKER_BINARY",
-        default_value = DEFAULT_FIRECRACKER_BINARY
+        default_value_os_t = FirecrackerConfig::default().firecracker_bin
     )]
     firecracker_bin: PathBuf,
     /// Jailer executable matching the Firecracker VMM version.
     #[arg(
         long = "firecracker-jailer",
         env = "EXO_FIRECRACKER_JAILER",
-        default_value = DEFAULT_FIRECRACKER_JAILER
+        default_value_os_t = FirecrackerConfig::default().jailer_bin
     )]
     jailer_bin: PathBuf,
     /// Uncompressed guest kernel image.
     #[arg(
         long = "firecracker-kernel",
         env = "EXO_FIRECRACKER_KERNEL",
-        default_value = DEFAULT_FIRECRACKER_KERNEL
+        default_value_os_t = FirecrackerConfig::default().kernel
     )]
     kernel: PathBuf,
     /// Guest initramfs containing the Exo guest agent.
     #[arg(
         long = "firecracker-initramfs",
         env = "EXO_FIRECRACKER_INITRAMFS",
-        default_value = DEFAULT_FIRECRACKER_INITRAMFS
+        default_value_os_t = FirecrackerConfig::default().initramfs
     )]
     initramfs: PathBuf,
     /// Root-owned directory for Firecracker state and jails.
     #[arg(
         long = "firecracker-state-root",
         env = "EXO_FIRECRACKER_STATE_ROOT",
-        default_value = DEFAULT_FIRECRACKER_STATE_ROOT
+        default_value_os_t = FirecrackerConfig::default().state_root
     )]
     state_root: PathBuf,
     /// Maximum materialized OCI root filesystem size, in GiB.
@@ -273,37 +268,6 @@ struct FirecrackerArgs {
         default_value_t = FirecrackerConfig::default().timeouts.guest_liveness_probe_delay_ms
     )]
     guest_liveness_probe_delay_ms: u64,
-    #[cfg(target_os = "macos")]
-    /// Lima executable used to manage the outer Firecracker development VM.
-    #[arg(
-        long = "firecracker-limactl",
-        env = "EXO_FIRECRACKER_LIMACTL",
-        default_value = "limactl"
-    )]
-    limactl: PathBuf,
-    #[cfg(target_os = "macos")]
-    /// Dedicated Lima instance that hosts Firecracker.
-    #[arg(
-        long = "firecracker-lima-instance",
-        env = "EXO_FIRECRACKER_LIMA_INSTANCE",
-        default_value = "exo-firecracker"
-    )]
-    lima_instance: String,
-    #[cfg(target_os = "macos")]
-    /// Build output directory inside the Lima VM.
-    #[arg(
-        long = "firecracker-lima-target-dir",
-        env = "EXO_FIRECRACKER_LIMA_TARGET_DIR",
-        default_value = "/var/tmp/exo-firecracker-bridge-target"
-    )]
-    lima_target_dir: PathBuf,
-    #[cfg(target_os = "macos")]
-    /// Prebuilt bridge executable inside Lima; otherwise Exo builds its own.
-    #[arg(
-        long = "firecracker-lima-exo-binary",
-        env = "EXO_FIRECRACKER_LIMA_EXO_BINARY"
-    )]
-    lima_bridge_binary: Option<PathBuf>,
 }
 
 #[cfg(feature = "firecracker")]
@@ -351,16 +315,7 @@ impl FirecrackerArgs {
             memory_overhead_percent: self.memory_overhead_percent,
             live_resource_growth: false,
         };
-        #[cfg(target_os = "macos")]
-        let lima = FirecrackerLimaConfig {
-            limactl: self.limactl.clone(),
-            instance: self.lima_instance.clone(),
-            target_dir: self.lima_target_dir.clone(),
-            bridge_binary: self.lima_bridge_binary.clone(),
-        };
-        #[cfg(not(target_os = "macos"))]
-        let lima = FirecrackerLimaConfig::default();
-        Ok(FirecrackerBackendSpec { config, lima })
+        Ok(FirecrackerBackendSpec { config })
     }
 }
 
@@ -556,7 +511,7 @@ impl From<SandboxScopeArg> for SandboxScope {
 }
 
 impl Cli {
-    // Provider and FirecrackerBridge return before runtime options are accessed.
+    // Provider returns before runtime options are accessed.
     fn runtime(&self) -> &RuntimeArgs {
         match &self.command {
             Commands::Environment { runtime, .. }
@@ -566,7 +521,7 @@ impl Cli {
             | Commands::Agent { runtime, .. }
             | Commands::Conversation { runtime, .. }
             | Commands::Sandbox { runtime, .. } => runtime,
-            Commands::Provider { .. } | Commands::FirecrackerBridge => {
+            Commands::Provider { .. } => {
                 unreachable!("command does not use runtime options")
             }
         }
@@ -622,8 +577,6 @@ enum Commands {
         #[command(subcommand)]
         command: vaults::VaultCommands,
     },
-    #[command(hide = true)]
-    FirecrackerBridge,
     /// Run an agent in the terminal, or serve it over HTTP with --serve.
     Run {
         #[command(flatten)]
@@ -1079,18 +1032,6 @@ async fn main() -> Result<(), CliError> {
 }
 
 async fn run(mut cli: Cli) -> Result<()> {
-    if matches!(cli.command, Commands::FirecrackerBridge) {
-        #[cfg(feature = "firecracker")]
-        {
-            init_firecracker_bridge_tracing();
-            if let Some(exit_code) = executor::run_firecracker_bridge().await? {
-                std::process::exit(exit_code);
-            }
-            return Ok(());
-        }
-        #[cfg(not(feature = "firecracker"))]
-        bail!("Firecracker bridge support requires building Exo with --features firecracker");
-    }
     let config_directory = cli
         .config_dir
         .clone()
@@ -1219,9 +1160,6 @@ async fn run_selected(
     let result: Result<()> = async {
     match cli.command {
         Commands::Environment { command, .. } => environment::run(harness.exoharness_handle().as_ref(), command).await?,
-        Commands::FirecrackerBridge => {
-            unreachable!("Firecracker bridge returns before harness startup")
-        }
         Commands::Provider { .. } => {
             unreachable!("management commands return before harness startup")
         }
@@ -2164,23 +2102,10 @@ fn command_refs_mut(command: &mut Commands) -> (Option<&mut String>, Option<&mut
                 ..
             } => (Some(agent), Some(conversation)),
         },
-        Commands::FirecrackerBridge
-        | Commands::Provider { .. }
+        Commands::Provider { .. }
         | Commands::Environment { .. }
         | Commands::Vault { .. }
         | Commands::Identity { .. } => (None, None),
-    }
-}
-
-#[cfg(feature = "firecracker")]
-fn init_firecracker_bridge_tracing() {
-    let layer = tracing_subscriber::fmt::layer()
-        .with_ansi(false)
-        .with_target(false)
-        .with_writer(std::io::stderr)
-        .with_filter(tracing_subscriber::filter::LevelFilter::INFO);
-    match tracing_subscriber::registry().with(layer).try_init() {
-        Ok(()) | Err(_) => {}
     }
 }
 

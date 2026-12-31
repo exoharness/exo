@@ -114,12 +114,12 @@ preparation; disks modified by agents are mounted only inside their microVM.
 Read-only resources use read-only drives and mounts. Disk capacity uses
 `--firecracker-workspace-size-gib` (20 GiB by default).
 
-On macOS this storage lives inside Lima. Host Git credentials are resolved on
-macOS and sent over the local bridge for preparation, never into the agent VM.
+On macOS the disks are clones on APFS instead. Host Git credentials are used for
+preparation, never sent into the agent VM.
 Local directories are exported to an archive and imported into a cached disk
 once per prepared snapshot; later threads reuse that disk.
 See [Firecracker setup](../support/firecracker/README.md#resource-storage) for
-XFS provisioning. Firecracker requires the matching Exo guest initramfs.
+the storage it needs. Firecracker requires the matching Exo guest initramfs.
 
 On macOS, SmolVM also prepares local `docker save` images (`.tar`, `.tar.gz`,
 `.tgz`) once under `<root>/cache/smolvm/images`. Preparation uses an offline VM;

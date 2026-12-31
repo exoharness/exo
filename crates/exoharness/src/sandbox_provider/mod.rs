@@ -1,7 +1,7 @@
 //! Per-provider [`crate::sandbox::ManagedSandboxBackend`] implementations,
 //! selected via the harness's provider registry.
 #[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 #[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
 type FirecrackerBackend = Arc<dyn crate::ManagedSandboxBackend>;
 
@@ -48,17 +48,7 @@ mod e2b;
 #[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
 mod firecracker;
 #[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
-mod firecracker_bridge;
-#[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
 mod firecracker_image;
-#[cfg(all(
-    target_os = "macos",
-    not(target_arch = "wasm32"),
-    feature = "firecracker"
-))]
-mod firecracker_lima;
-#[cfg(all(target_os = "macos", feature = "firecracker"))]
-pub use firecracker_lima::LimaFirecrackerSandboxBackend;
 #[cfg(all(not(target_arch = "wasm32"), feature = "basic-backend"))]
 pub mod process_bridge;
 #[cfg(all(not(target_arch = "wasm32"), feature = "basic-backend"))]
@@ -103,81 +93,43 @@ pub use firecracker::{
     FirecrackerRequest, FirecrackerSandboxBackend, FirecrackerSnapshotDurability,
     FirecrackerTimeouts, SnapshotBudgetExhausted,
 };
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "firecracker"))]
+pub(crate) use firecracker::{live_test_config, live_test_directory};
+#[cfg(all(target_os = "macos", feature = "firecracker"))]
+pub(crate) use firecracker::{set_image_owners, trusted_host_command};
 #[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
-pub use firecracker_bridge::run_firecracker_bridge;
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
-#[derive(Debug, Clone)]
-pub struct FirecrackerLimaConfig {
-    pub limactl: PathBuf,
-    pub instance: String,
-    pub target_dir: PathBuf,
-    /// Prebuilt bridge binary inside the Lima VM. When absent, Exo builds and
-    /// installs the bridge from the current checkout.
-    pub bridge_binary: Option<PathBuf>,
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
-impl Default for FirecrackerLimaConfig {
-    fn default() -> Self {
-        Self {
-            limactl: PathBuf::from("limactl"),
-            instance: "exo-firecracker".to_string(),
-            target_dir: PathBuf::from("/var/tmp/exo-firecracker-bridge-target"),
-            bridge_binary: None,
-        }
-    }
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
-pub async fn firecracker_backend(
-    config: FirecrackerConfig,
-    lima: FirecrackerLimaConfig,
-) -> anyhow::Result<FirecrackerBackend> {
-    configured_firecracker_backend(config, lima, None).await
+pub async fn firecracker_backend(config: FirecrackerConfig) -> anyhow::Result<FirecrackerBackend> {
+    configured_firecracker_backend(config, None).await
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
 pub async fn firecracker_backend_with_credentials(
     config: FirecrackerConfig,
-    lima: FirecrackerLimaConfig,
     resolver: Arc<dyn crate::egress::EgressCredentialResolver>,
 ) -> anyhow::Result<FirecrackerBackend> {
-    configured_firecracker_backend(config, lima, Some(resolver)).await
+    configured_firecracker_backend(config, Some(resolver)).await
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "firecracker"))]
 async fn configured_firecracker_backend(
     config: FirecrackerConfig,
-    lima: FirecrackerLimaConfig,
     resolver: Option<Arc<dyn crate::egress::EgressCredentialResolver>>,
 ) -> anyhow::Result<FirecrackerBackend> {
-    #[cfg(target_os = "linux")]
-    let backend = {
-        drop(lima);
-        FirecrackerSandboxBackend::new_with_egress(
-            config,
-            resolver,
-            Arc::new(crate::egress::PublicUpstreamResolver),
-        )
-        .await?
-    };
-    #[cfg(target_os = "macos")]
-    let backend = firecracker_lima::LimaFirecrackerSandboxBackend::new_with_egress(
-        config,
-        lima,
-        resolver,
-        Arc::new(crate::egress::PublicUpstreamResolver),
-    )
-    .await?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        Ok(Arc::new(backend))
+        Ok(Arc::new(
+            FirecrackerSandboxBackend::new_with_egress(
+                config,
+                resolver,
+                Arc::new(crate::egress::PublicUpstreamResolver),
+            )
+            .await?,
+        ))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        drop((config, lima, resolver));
-        anyhow::bail!("Firecracker sandbox execution requires Linux or macOS with Lima")
+        drop((config, resolver));
+        anyhow::bail!("Firecracker sandbox execution requires Linux or macOS")
     }
 }
 
@@ -185,7 +137,7 @@ async fn configured_firecracker_backend(
 pub(crate) async fn firecracker_backend_for_test(
     config: FirecrackerConfig,
 ) -> anyhow::Result<std::sync::Arc<dyn crate::ManagedSandboxBackend>> {
-    firecracker_backend(config, FirecrackerLimaConfig::default()).await
+    firecracker_backend(config).await
 }
 #[cfg(all(not(target_arch = "wasm32"), feature = "basic-backend"))]
 // `default_smolvm_image` deliberately lives in `types`, not here: it must be

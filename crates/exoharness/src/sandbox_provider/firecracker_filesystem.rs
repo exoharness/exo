@@ -2162,8 +2162,29 @@ fn resize_workspace(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn grow_local_workspace(_path: &Path, _size: u64, _uid: u32, _timeout: Duration) -> Result<()> {
-    bail!("Firecracker workspace growth requires Linux")
+fn grow_local_workspace(path: &Path, size: u64, _uid: u32, _timeout: Duration) -> Result<()> {
+    if fs::metadata(path)?.len() >= size {
+        return Ok(());
+    }
+    let disk = path.to_str().context("disk path is not valid UTF-8")?;
+    let run = |program: &str, arguments: &[&str], allowed: &[i32]| -> Result<()> {
+        let output = Command::new(trusted_host_command(program)?)
+            .args(arguments)
+            .arg(disk)
+            .output()?;
+        ensure!(
+            output
+                .status
+                .code()
+                .is_some_and(|code| allowed.contains(&code)),
+            "{program} failed for the staged Firecracker workspace: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    run("e2fsck", &["-pf"], &[0, 1])?;
+    OpenOptions::new().write(true).open(path)?.set_len(size)?;
+    run("resize2fs", &[], &[0])
 }
 
 #[cfg(not(target_os = "linux"))]

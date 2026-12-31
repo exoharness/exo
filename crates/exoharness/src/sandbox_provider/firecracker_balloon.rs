@@ -1,6 +1,11 @@
 use super::*;
 
+#[cfg(target_os = "macos")]
+pub(super) use super::macos::host_growth_capacity;
+
+#[cfg(target_os = "linux")]
 pub(super) const KVM_CAP_NR_MEMSLOTS: libc::c_int = 10;
+#[cfg(target_os = "linux")]
 pub(super) const KVM_CAP_MAX_VCPUS: libc::c_int = 66;
 
 const BALLOON_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -43,6 +48,7 @@ pub(super) struct Statistics {
     pub(super) actual_pages: u64,
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn kvm_capability(capability: libc::c_int) -> Result<u32> {
     use std::os::fd::AsRawFd;
     let kvm = File::open("/dev/kvm")?;
@@ -96,6 +102,7 @@ pub(super) fn cpu_quota(cpu_millis: u32) -> String {
     )
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn cpu_ids(value: &str) -> Result<Vec<usize>> {
     let mut ids = Vec::new();
     for range in value.trim().split(',').filter(|range| !range.is_empty()) {
@@ -110,10 +117,12 @@ fn cpu_ids(value: &str) -> Result<Vec<usize>> {
     Ok(ids)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn online_cpu_ids() -> Result<Vec<usize>> {
     cpu_ids(&fs::read_to_string("/sys/devices/system/cpu/online")?)
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn optional_controller_file(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(value) => Ok(Some(value)),
@@ -123,6 +132,7 @@ fn optional_controller_file(path: &Path) -> Result<Option<String>> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn host_growth_capacity(
     config: &FirecrackerConfig,
 ) -> Result<FirecrackerGrowthCapacity> {
@@ -166,6 +176,7 @@ pub(super) fn host_growth_capacity(
     })
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn allocation_capacity(
     mut bytes: u64,
     mut cpus: Vec<usize>,
@@ -361,6 +372,10 @@ pub(super) fn apply_host_memory_limits(
     resources: SandboxResourceShape,
 ) -> Result<()> {
     let memory_max = config.memory_footprint_mib(resources.memory_mib.get()) * 1024 * 1024;
+    if cfg!(target_os = "macos") && !cgroup.exists() {
+        // The size of the VM is its limit.
+        return Ok(());
+    }
     fs::write(cgroup.join("memory.max"), memory_max.to_string())?;
     fs::write(cgroup.join("memory.high"), "max")?;
     Ok(())
@@ -379,7 +394,9 @@ fn apply_grant(
     let applied = (|| -> Result<()> {
         replace_manifest(&config.state_root, &record)?;
         apply_host_memory_limits(config, cgroup, target)?;
-        fs::write(cgroup.join("cpu.max"), cpu_quota(target.cpu_millis()))?;
+        if cfg!(target_os = "linux") || cgroup.exists() {
+            fs::write(cgroup.join("cpu.max"), cpu_quota(target.cpu_millis()))?;
+        }
         initialize_until(config, &record, deadline)
     })();
     Ok(match applied {

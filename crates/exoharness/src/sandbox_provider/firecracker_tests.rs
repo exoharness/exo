@@ -2,7 +2,7 @@ use super::*;
 use crate::egress::{EgressTransport, LocalEgressTransport};
 use tokio::net::UnixListener;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use super::filesystem::tests::{native_request, shell};
 
 pub(super) fn read_api_request(stream: &mut StdUnixStream) -> Result<(String, Vec<u8>)> {
@@ -343,7 +343,13 @@ async fn lifecycle_locks_serialize_a_machine_family_but_not_other_machines() {
 // reject the README's default state root outright.
 #[test]
 fn default_state_root_fits_all_jailed_socket_paths() {
-    validate_jailed_socket_paths(&FirecrackerConfig::default())
+    #[cfg_attr(target_os = "linux", allow(unused_mut))]
+    let mut config = FirecrackerConfig::default();
+    #[cfg(target_os = "macos")]
+    {
+        config.state_root = short_state_root(&config.state_root).unwrap();
+    }
+    validate_jailed_socket_paths(&config)
         .expect("default state root must fit the jailed socket path budget");
 }
 
@@ -1015,7 +1021,7 @@ async fn vsock_request_uses_firecracker_handshake_and_framing() {
 
 #[tokio::test]
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", target_os = "macos")),
     ignore = "Firecracker sandbox execution is only supported on Linux"
 )]
 async fn process_termination_survives_wait_cleanup_and_one_shot_shutdown() -> Result<()> {
@@ -1330,11 +1336,11 @@ pub(super) fn test_shared(
         active_filesystem_disks: StdMutex::new(HashMap::new()),
         uncommitted_allocations: StdMutex::default(),
         pending_machine_teardowns: StdMutex::default(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         stop_cgroup_override: StdMutex::default(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         stop_pid_override: StdMutex::default(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         egress_init_fault: StdMutex::default(),
         #[cfg(target_os = "linux")]
         remove_disk_before_restore_commit: AtomicBool::default(),
@@ -1429,7 +1435,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
 
 #[tokio::test]
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", target_os = "macos")),
     ignore = "Firecracker sandbox execution is only supported on Linux"
 )]
 async fn reapers_skip_busy_families_and_revisit_them_after_release() -> Result<()> {
@@ -1480,7 +1486,7 @@ async fn reapers_skip_busy_families_and_revisit_them_after_release() -> Result<(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn lifecycle_backend(root: &Path) -> Result<FirecrackerSandboxBackend> {
     for name in ["manifests", "leases", "slots"] {
         fs::create_dir_all(root.join(name))?;
@@ -1499,7 +1505,7 @@ pub(super) fn lifecycle_backend(root: &Path) -> Result<FirecrackerSandboxBackend
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn workspace_request(id: &str) -> FirecrackerRequest {
     let mut request = test_request(id, 512);
     request.lifecycle.idle_ttl = Some(Duration::from_secs(600));
@@ -1515,7 +1521,7 @@ pub(super) fn workspace_request(id: &str) -> FirecrackerRequest {
     FirecrackerRequest::from(request)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn expired_external_workspace_still_requires_restore() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -1567,7 +1573,7 @@ async fn expired_external_workspace_still_requires_restore() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn expired_external_allocation_releases_slot_and_backing_file() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -1957,7 +1963,7 @@ impl DurableStopFixture {
 
 #[tokio::test]
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", target_os = "macos")),
     ignore = "uses Linux process liveness; no VM required"
 )]
 async fn terminate_flushes_durable_guest_without_acquiring_a_vm() -> Result<()> {
@@ -1982,7 +1988,7 @@ async fn terminate_flushes_durable_guest_without_acquiring_a_vm() -> Result<()> 
 
 #[tokio::test]
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", target_os = "macos")),
     ignore = "uses Linux process liveness; no VM required"
 )]
 async fn failed_stop_keeps_the_vm_and_egress_usable_until_retry() -> Result<()> {
@@ -2020,7 +2026,7 @@ async fn failed_stop_keeps_the_vm_and_egress_usable_until_retry() -> Result<()> 
             .await
             .contains_key(&fixture.request.sandbox_id)
     );
-    // The non-booting request path used by Lima must preserve the same state.
+    // The non-booting request path must preserve the same state.
     let (stop, reply) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
             fixture.backend.stop_request(fixture.request.clone()),
@@ -2052,7 +2058,7 @@ async fn failed_stop_keeps_the_vm_and_egress_usable_until_retry() -> Result<()> 
 
 #[tokio::test]
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", target_os = "macos")),
     ignore = "uses Linux process liveness; no VM required"
 )]
 async fn terminate_cleans_up_after_a_failed_durable_sync() -> Result<()> {
@@ -2078,7 +2084,7 @@ async fn terminate_cleans_up_after_a_failed_durable_sync() -> Result<()> {
 
 #[tokio::test]
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", target_os = "macos")),
     ignore = "uses Linux process liveness; no VM required"
 )]
 async fn terminate_cleans_up_when_the_guest_never_answers_sync() -> Result<()> {
@@ -2289,6 +2295,42 @@ async fn guest_root_permission_live() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires root, KVM, TMPDIR on XFS, and access to docker.io"]
+async fn registry_image_keeps_owners_and_modes_live() -> Result<()> {
+    let temp = tempfile::Builder::new().prefix("i").tempdir()?;
+    let image = "docker.io/library/debian:bookworm-slim";
+    let backend = FirecrackerSandboxBackend::new(FirecrackerConfig {
+        state_root: temp.path().join("s"),
+        allowed_registries: vec!["docker.io".into()],
+        image_size_gib: 1,
+        workspace_size_gib: 1,
+        ..live_test_config()
+    })
+    .await?;
+    let mut request = test_request("registry-image", 512);
+    request.spec.image = image.into();
+    // The guest agent gives this directory to the workload, so it must not be the root.
+    request.spec.default_workdir = "/home/exo/workspace".into();
+    let result: Result<()> = async {
+        let handle = backend.acquire(request.clone()).await?;
+        assert_eq!(
+            shell(
+                &handle,
+                "mkdir /world 2>/dev/null || echo denied
+                 stat -c '%u %g %a %n' / /etc/shadow /usr/bin/passwd /usr/bin/chage /tmp /home/exo"
+            )
+            .await?,
+            "denied\n0 0 755 /\n0 42 640 /etc/shadow\n0 0 4755 /usr/bin/passwd\n0 42 2755 /usr/bin/chage\n\
+             0 0 1777 /tmp\n10001 10001 755 /home/exo\n"
+        );
+        Ok(())
+    }
+    .await;
+    backend.terminate_all().await?;
+    result
+}
+
+#[tokio::test]
 #[ignore = "requires root, KVM, TMPDIR on XFS, and FIRECRACKER_IMAGE"]
 async fn resource_disks_live_isolate_resume_and_enforce_read_only() -> Result<()> {
     let temp = tempfile::Builder::new().prefix("r").tempdir()?;
@@ -2300,7 +2342,7 @@ async fn resource_disks_live_isolate_resume_and_enforce_read_only() -> Result<()
         state_root: temp.path().join("s"),
         workspace_size_gib: 1,
         allowed_local_images: vec![image.clone().into()],
-        ..Default::default()
+        ..live_test_config()
     };
     let store =
         crate::resources::ResourceStore::image_store(&config.state_root, 1024 * 1024 * 1024)?;
@@ -2465,7 +2507,7 @@ fn resource_backing_disks_are_private_to_the_thread() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn spawn_readiness_guest(
     guest: UnixListener,
     requests: usize,
@@ -2504,7 +2546,7 @@ pub(super) fn spawn_readiness_guest(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn cancelled_acquisition_preserves_a_successful_retry() -> Result<()> {
     let directory = tempfile::tempdir_in("/tmp")?;
@@ -2542,7 +2584,7 @@ async fn cancelled_acquisition_preserves_a_successful_retry() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
     let directory = tempfile::tempdir_in("/tmp")?;
