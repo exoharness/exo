@@ -66,7 +66,8 @@ impl SandboxEgressProxy {
         for endpoint in [self.http, self.https, self.dns] {
             if endpoint.port() == 0
                 || endpoint.ip().is_unspecified()
-                || endpoint.ip().is_loopback()
+                // On macOS, Firecracker connects for the guest, from the host itself.
+                || (endpoint.ip().is_loopback() && cfg!(not(target_os = "macos")))
                 || endpoint.ip().is_multicast()
                 || endpoint.ip().is_broadcast()
             {

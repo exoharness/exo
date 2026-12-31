@@ -3,13 +3,9 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 test_name="${1:-egress::tests::firecracker_transparent_egress_live}"
+run=(sudo -n)
 if [[ "$(uname -s)" == Darwin ]]; then
-  exec limactl shell "${EXO_FIRECRACKER_LIMA_INSTANCE:-exo-firecracker}" -- \
-    bash "$repo_root/support/firecracker/egress-smoke.sh" "$test_name"
-fi
-if [[ "$(uname -s)" != Linux ]]; then
-  echo "This smoke test requires Linux/KVM or macOS with Firecracker in Lima." >&2
-  exit 1
+  run=()
 fi
 
 cd "$repo_root"
@@ -35,5 +31,5 @@ if len(binaries) != 1:
 print(binaries[0])
 PY
 )"
-sudo -n "$test_binary" --exact "$test_name" \
+${run[@]+"${run[@]}"} "$test_binary" --exact "$test_name" \
   --ignored --nocapture

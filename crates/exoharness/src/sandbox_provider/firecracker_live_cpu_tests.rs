@@ -1,3 +1,4 @@
+use super::live_memory_tests::assert_limit;
 use super::tests::{native_request, shell};
 use super::*;
 use futures::io::AsyncReadExt as _;
@@ -11,11 +12,22 @@ fn config(root: &Path, image: &str) -> FirecrackerConfig {
         live_resource_growth: true,
         allow_guest_root: false,
         max_machines: NonZeroUsize::new(1),
-        ..Default::default()
+        ..live_test_config()
     }
 }
 
-fn cpu_usage(cgroup: &Path) -> Result<u64> {
+/// The microseconds of CPU time that the VM has used.
+fn cpu_usage(cgroup: &Path, pid_path: &Path) -> Result<u64> {
+    if cfg!(target_os = "macos") {
+        let output = Command::new("ps")
+            .args(["-o", "cputime=", "-p", &fs::read_to_string(pid_path)?])
+            .output()?;
+        let time = String::from_utf8(output.stdout)?;
+        let (minutes, seconds) = time.trim().split_once(':').context("invalid CPU time")?;
+        return Ok(
+            ((minutes.parse::<f64>()? * 60.0 + seconds.parse::<f64>()?) * 1_000_000.0) as u64,
+        );
+    }
     fs::read_to_string(cgroup.join("cpu.stat"))?
         .lines()
         .find_map(|line| line.strip_prefix("usage_usec "))
@@ -24,11 +36,13 @@ fn cpu_usage(cgroup: &Path) -> Result<u64> {
         .map_err(Into::into)
 }
 
-async fn cpu_rate(cgroup: &Path) -> Result<f64> {
-    let before = cpu_usage(cgroup)?;
+async fn cpu_rate(cgroup: &Path, pid_path: &Path) -> Result<f64> {
+    let before = cpu_usage(cgroup, pid_path)?;
     let started = Instant::now();
     tokio::time::sleep(Duration::from_secs(2)).await;
-    Ok((cpu_usage(cgroup)? - before) as f64 / 1_000_000.0 / started.elapsed().as_secs_f64())
+    Ok((cpu_usage(cgroup, pid_path)? - before) as f64
+        / 1_000_000.0
+        / started.elapsed().as_secs_f64())
 }
 
 #[tokio::test]
@@ -56,10 +70,7 @@ async fn live_cpu_growth_increases_execution_capacity() -> Result<()> {
         let pid = fs::read(backend.shared.pid_path(&id))?;
         let cpu_counts = "nproc; python3 -c 'import os; print(os.cpu_count()); print(len(os.sched_getaffinity(0)))'";
         assert_eq!(shell(&handle, cpu_counts).await?, "1\n1\n1\n");
-        assert_eq!(
-            fs::read_to_string(cgroup.join("cpu.max"))?.trim(),
-            "100000 100000"
-        );
+        assert_limit(&cgroup.join("cpu.max"), "100000 100000")?;
         assert_eq!(
             handle.live_resource_grant().await?,
             SandboxResourceShape::new(1, 512)
@@ -70,10 +81,7 @@ async fn live_cpu_growth_increases_execution_capacity() -> Result<()> {
             error.failure(),
             Some(crate::SandboxFailure::InvalidRequest { .. })
         ));
-        assert_eq!(
-            fs::read_to_string(cgroup.join("cpu.max"))?.trim(),
-            "100000 100000"
-        );
+        assert_limit(&cgroup.join("cpu.max"), "100000 100000")?;
 
         let mut workers = handle
             .start_process(&SandboxCommand {
@@ -102,7 +110,7 @@ while True:
         let mut ready = [0; 6];
         workers.stdout.read_exact(&mut ready).await?;
         assert_eq!(&ready, b"ready\n");
-        let before = cpu_rate(&cgroup).await?;
+        let before = cpu_rate(&cgroup, &backend.shared.pid_path(&id)).await?;
         assert!(before <= 1.3, "initial quota exceeded: {before}");
         let target = SandboxResourceShape::new(4, 512).unwrap();
         let mut growth = Box::pin(handle.expand_resources(target));
@@ -111,12 +119,9 @@ while True:
         assert_eq!(handle.live_resource_grant().await?, Some(target));
         assert!(matches!(handle.expand_resources(target).await?,
             crate::SandboxResourceUpdate::Applied { grant } if grant == target));
-        assert_eq!(
-            fs::read_to_string(cgroup.join("cpu.max"))?.trim(),
-            "400000 100000"
-        );
+        assert_limit(&cgroup.join("cpu.max"), "400000 100000")?;
         assert_eq!(shell(&handle, cpu_counts).await?, "4\n4\n4\n");
-        let after = cpu_rate(&cgroup).await?;
+        let after = cpu_rate(&cgroup, &backend.shared.pid_path(&id)).await?;
         assert!(
             after >= 2.0 && after > before * 1.7,
             "growth did not add execution capacity: {before} -> {after}"
@@ -131,10 +136,7 @@ while True:
             Some(crate::SandboxFailure::InvalidRequest { .. })
         ));
         assert_eq!(handle.live_resource_grant().await?, Some(target));
-        assert_eq!(
-            fs::read_to_string(cgroup.join("cpu.max"))?.trim(),
-            "400000 100000"
-        );
+        assert_limit(&cgroup.join("cpu.max"), "400000 100000")?;
         assert_eq!(
             shell(&handle, "printf usable-after-growth").await?,
             "usable-after-growth"
@@ -178,15 +180,15 @@ async fn live_cpu_and_memory_grow_from_small_request_to_node_capacity() -> Resul
         );
         assert_eq!(fs::read(backend.shared.pid_path(&id))?, pid);
         let cgroup = firecracker_cgroup_dir(&config, &id);
-        assert_eq!(
-            fs::read_to_string(cgroup.join("cpu.max"))?.trim(),
-            balloon::cpu_quota(capacity.cpu_millis())
-        );
+        assert_limit(
+            &cgroup.join("cpu.max"),
+            &balloon::cpu_quota(capacity.cpu_millis()),
+        )?;
         let reservation = backend.host_resource_reservation(capacity, None)?;
-        assert_eq!(
-            fs::read_to_string(cgroup.join("memory.max"))?.trim(),
-            (u64::from(reservation.memory_mib.get()) * 1024 * 1024).to_string()
-        );
+        assert_limit(
+            &cgroup.join("memory.max"),
+            &(u64::from(reservation.memory_mib.get()) * 1024 * 1024).to_string(),
+        )?;
         // Four writable GiB exceeds the two-GiB boot grant without turning
         // the node-capacity regression into a saturation benchmark.
         let script = r#"

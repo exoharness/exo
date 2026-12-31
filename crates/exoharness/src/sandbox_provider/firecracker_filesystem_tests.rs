@@ -4,7 +4,7 @@ pub(super) fn captured_file(disk: &FirecrackerFilesystemSnapshotDisk) -> Result<
     disk.file.as_deref().context("missing local capture")
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn materialized_imports(
     snapshot: &FirecrackerFilesystemSnapshot,
 ) -> Result<Vec<(DiskRole, FirecrackerFilesystemImportDisk)>> {
@@ -251,7 +251,7 @@ fn imported_base_cache_hit_does_not_read_the_supplied_image() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[ignore = "requires root and TMPDIR on a reflink-capable filesystem"]
 async fn filesystem_import_budget_rejection_cleans_up_and_allows_retry() -> Result<()> {
@@ -366,7 +366,7 @@ async fn prepared_fork_rejects_the_source_sandbox_as_a_target() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[ignore = "requires root and TMPDIR on a reflink-capable filesystem"]
 async fn prepared_fork_imports_into_its_own_capture_namespace() -> Result<()> {
@@ -501,7 +501,7 @@ async fn concurrent_captures_share_worker_slots() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in super::super) fn native_request(
     config: &FirecrackerConfig,
     id: &str,
@@ -564,7 +564,7 @@ pub(in super::super) fn native_request(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in super::super) async fn shell(
     handle: &Arc<dyn ManagedSandboxHandle>,
     script: &str,
@@ -587,29 +587,19 @@ pub(in super::super) async fn shell(
     Ok(output.stdout)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn native_config(state_root: PathBuf, image: &str) -> FirecrackerConfig {
-    let mut config = FirecrackerConfig {
+    FirecrackerConfig {
         state_root,
         allowed_local_images: vec![PathBuf::from(image)],
         image_size_gib: 1,
         workspace_size_gib: 1,
         max_machines: NonZeroUsize::new(1),
-        ..Default::default()
-    };
-    if let Some(initramfs) = std::env::var_os("EXO_FIRECRACKER_INITRAMFS") {
-        config.initramfs = PathBuf::from(initramfs);
+        ..live_test_config()
     }
-    if let Some(binary) = std::env::var_os("EXO_FIRECRACKER_BINARY") {
-        config.firecracker_bin = binary.into();
-    }
-    if let Some(binary) = std::env::var_os("EXO_FIRECRACKER_JAILER") {
-        config.jailer_bin = binary.into();
-    }
-    config
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires root, KVM, FIRECRACKER_IMAGE, and TMPDIR on XFS"]
 async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
@@ -764,7 +754,7 @@ async fn filesystem_snapshot_restore_grows_workspace() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires root, KVM, FIRECRACKER_IMAGE, and TMPDIR on XFS"]
 async fn filesystem_snapshot_suspend_restart_and_import_round_trip() -> Result<()> {

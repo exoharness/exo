@@ -72,11 +72,6 @@ impl Fixture {
                 #[cfg(feature = "firecracker")]
                 SandboxBackendRegistration::firecracker(exoharness::FirecrackerBackendSpec {
                     config: exoharness::FirecrackerConfig::default(),
-                    lima: exoharness::FirecrackerLimaConfig {
-                        bridge_binary: std::env::var_os("EXO_EGRESS_BRIDGE_BINARY")
-                            .map(PathBuf::from),
-                        ..Default::default()
-                    },
                 }),
             ],
         };
@@ -192,15 +187,6 @@ impl Fixture {
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .current_dir(self.temp.path())
             .kill_on_drop(true);
-        if let Some(bridge) = std::env::var_os("EXO_EGRESS_BRIDGE_BINARY") {
-            command.env("EXO_FIRECRACKER_LIMA_EXO_BINARY", bridge);
-        }
-        #[cfg(feature = "firecracker")]
-        for name in ["HOME", "LIMA_HOME"] {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
         let command_index = if args.first() == Some(&"--provider") {
             2
         } else {

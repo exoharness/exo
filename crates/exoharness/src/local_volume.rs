@@ -81,7 +81,7 @@ pub(crate) fn clone_volume(source: &Path, target: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn mounted(path: &Path) -> Result<bool> {
+pub(crate) fn mounted(path: &Path) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     Ok(path.exists()
         && fs::metadata(path)?.dev() != fs::metadata(path.parent().context("mount parent")?)?.dev())

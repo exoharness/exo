@@ -24,6 +24,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use docker_credential::{CredentialRetrievalError, DockerCredential};
 use flate2::read::MultiGzDecoder;
 use futures::{StreamExt, TryStreamExt, stream};
+use oci_client::client::ClientConfig;
 use oci_client::manifest::OciDescriptor;
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference};
@@ -126,6 +127,9 @@ pub(super) async fn resolve_image(
     allowed_local_images: &[PathBuf],
     allowed_registries: &[String],
 ) -> Result<PathBuf> {
+    // The path becomes a part of the sandbox's specification, so it may not depend on whether the
+    // caller used the short link to the state root that macOS needs.
+    let state_root = &fs::canonicalize(state_root)?;
     if looks_like_local_image(source) {
         let state_root = state_root.to_path_buf();
         let source_path = source.to_string();
@@ -165,7 +169,22 @@ pub(super) async fn resolve_image(
     tracing::Span::current().record("registry_lookup", true);
     let auth = registry_auth(&reference)?;
 
-    let client = Client::default();
+    // Guests run Linux also when the host does not.
+    let architecture = current_architecture()?;
+    let client = Client::new(ClientConfig {
+        platform_resolver: Some(Box::new(move |manifests| {
+            manifests
+                .iter()
+                .find(|entry| {
+                    entry.platform.as_ref().is_some_and(|platform| {
+                        platform.os.to_string() == "linux"
+                            && platform.architecture.to_string() == architecture
+                    })
+                })
+                .map(|entry| entry.digest.clone())
+        })),
+        ..Default::default()
+    });
     // Resolve tags through the registry API and retain the returned immutable
     // digest; tags remain only a user-facing input and never identify cache
     // entries.
@@ -417,9 +436,6 @@ fn cache_local_image(
         .prefix("local-image-")
         .tempdir_in(&local_root)?;
     let staged = temporary.path().join("rootfs.ext4");
-    // The shared helper captures both output streams instead of inheriting
-    // them. On macOS this code runs inside the Lima bridge process, whose
-    // stdout is the length-prefixed protocol.
     // The allow-listed source can live on a different filesystem from the
     // state root. This is an intentional one-time full copy into the cache,
     // not a latency-sensitive snapshot/template clone.
@@ -787,13 +803,23 @@ pub(super) fn image_digest(path: &Path) -> Result<String> {
 
 pub(super) fn record_image_digest(file: &File, digest: &str) -> Result<()> {
     let value = format!("{}{digest}", image_version(file)?);
-    rustix::fs::fsetxattr(
-        file,
-        IMAGE_DIGEST_ATTRIBUTE,
-        value.as_bytes(),
-        rustix::fs::XattrFlags::empty(),
-    )
-    .context("recording image digest")
+    let record = || {
+        rustix::fs::fsetxattr(
+            file,
+            IMAGE_DIGEST_ATTRIBUTE,
+            value.as_bytes(),
+            rustix::fs::XattrFlags::empty(),
+        )
+    };
+    #[allow(unused_mut)]
+    let mut result = record();
+    // Images are read-only, which stops everyone but root. On macOS Exo is only their owner.
+    #[cfg(target_os = "macos")]
+    if result == Err(rustix::io::Errno::ACCESS) {
+        super::firecracker::allow_attributes(file)?;
+        result = record();
+    }
+    result.context("recording image digest")
 }
 
 fn recorded_image_digest(file: &File) -> Result<Option<String>> {
@@ -836,8 +862,14 @@ fn build_and_publish_image(
         .prefix("image-build-")
         .tempdir_in(cache_root)
         .with_context(|| format!("creating image build directory in {}", cache_root.display()))?;
+    #[cfg(target_os = "linux")]
     let rootfs = temporary.path().join("rootfs");
+    #[cfg(target_os = "macos")]
+    let volume = super::firecracker::BuildVolume::new(temporary.path(), image_size_gib)?;
+    #[cfg(target_os = "macos")]
+    let rootfs = volume.rootfs();
     fs::create_dir(&rootfs)?;
+    #[cfg(target_os = "linux")]
     fs::set_permissions(&rootfs, Permissions::from_mode(0o700))?;
 
     // tar-rs documents concurrent mutation of its extraction target as outside
@@ -885,10 +917,6 @@ fn build_and_publish_image(
     // attacker-controlled image contents on the host.
     // https://github.com/firecracker-microvm/firecracker/blob/main/docs/getting-started.md#rootfs-and-kernel-image
     let mkfs = super::firecracker::trusted_host_command("mkfs.ext4")?;
-    // Capture both output streams instead of inheriting them: on macOS this
-    // code runs inside the Lima bridge process, whose inherited stdout is the
-    // length-prefixed bridge protocol, and any stray byte from a child would
-    // corrupt its framing.
     let output = tracing::info_span!("firecracker.image.mkfs")
         .in_scope(|| {
             Command::new(mkfs)
@@ -905,6 +933,8 @@ fn build_and_publish_image(
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
+    #[cfg(target_os = "macos")]
+    super::firecracker::set_image_owners(&rootfs, &image, 0)?;
     // The cache directories remain root-only. Making the image itself read-only
     // lets each jail hard-link the same immutable inode without changing its
     // ownership or copying its data.
@@ -923,7 +953,10 @@ fn build_and_publish_image(
         temporary.path().join("metadata.json"),
         Permissions::from_mode(0o600),
     )?;
+    #[cfg(target_os = "linux")]
     fs::remove_dir_all(&rootfs)?;
+    #[cfg(target_os = "macos")]
+    volume.remove()?;
     if let Some(parent) = cache_dir.parent() {
         prepare_private_dir(parent)?;
     }
@@ -971,8 +1004,9 @@ fn apply_layer(rootfs: &Path, layer: &CachedLayer, decompressed_budget: u64) -> 
 
     let reader = layer_reader(&layer.path, &layer.media_type, decompressed_budget)?;
     let mut archive = tar::Archive::new(reader);
-    archive.set_preserve_permissions(true);
-    archive.set_preserve_ownerships(true);
+    // Only root can do this. `record_owner` keeps them on macOS.
+    archive.set_preserve_permissions(cfg!(target_os = "linux"));
+    archive.set_preserve_ownerships(cfg!(target_os = "linux"));
     archive.set_preserve_mtime(true);
     // File capabilities are not materialized on the host. Guest-root access
     // uses ordinary setuid binaries such as sudo inside the VM.
@@ -1034,6 +1068,15 @@ fn apply_layer(rootfs: &Path, layer: &CachedLayer, decompressed_budget: u64) -> 
                 "OCI layer entry escapes the root filesystem: {}",
                 path.display()
             );
+        }
+        #[cfg(target_os = "macos")]
+        if !entry_type.is_hard_link() {
+            super::firecracker::record_owner(
+                &rootfs.join(&path),
+                u32::try_from(entry.header().uid()?)?,
+                u32::try_from(entry.header().gid()?)?,
+                entry.header().mode()?,
+            )?;
         }
     }
     Ok(())
@@ -1314,8 +1357,12 @@ fn jailed_path(root: &Path, relative: &Path, allow_final_symlink: bool) -> Resul
 fn prepare_guest_rootfs(rootfs: &Path) -> Result<()> {
     let home = create_jailed_dir(rootfs, Path::new("home/exo"))?;
     let workspace = create_jailed_dir(rootfs, Path::new("home/exo/workspace"))?;
-    std::os::unix::fs::chown(&home, Some(GUEST_UID), Some(GUEST_GID))?;
-    std::os::unix::fs::chown(&workspace, Some(GUEST_UID), Some(GUEST_GID))?;
+    for directory in [home, workspace] {
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::chown(&directory, Some(GUEST_UID), Some(GUEST_GID))?;
+        #[cfg(target_os = "macos")]
+        super::firecracker::record_owner(&directory, GUEST_UID, GUEST_GID, 0o755)?;
+    }
     Ok(())
 }
 
@@ -1505,7 +1552,7 @@ fn prepare_private_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
     fs::set_permissions(path, Permissions::from_mode(0o700))?;
     let metadata = fs::metadata(path)?;
-    if metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+    if metadata.uid() != super::firecracker::trusted_uid() || metadata.mode() & 0o077 != 0 {
         bail!(
             "Firecracker image cache must be root-owned with mode 0700: {}",
             path.display()
@@ -1521,7 +1568,7 @@ mod tests {
 
     #[tokio::test]
     async fn buffered_registry_download_checks_digest_and_size() {
-        use oci_client::client::{ClientConfig, ClientProtocol};
+        use oci_client::client::ClientProtocol;
         use tokio::io::AsyncReadExt;
 
         for (body, declared_size, accepted) in [
@@ -1711,11 +1758,17 @@ mod tests {
 
         // A stored digest is returned without reading the image again.
         let known = "a".repeat(64);
-        record_image_digest(&File::open(&image).unwrap(), &known).unwrap();
         let link = directory.path().join("base.ext4");
         fs::hard_link(&image, &link).unwrap();
-        fs::set_permissions(&link, Permissions::from_mode(0o444)).unwrap();
+        let make_read_only = || fs::set_permissions(&link, Permissions::from_mode(0o444)).unwrap();
+        // Recording on a read-only image needs root on Linux, which tests may not have.
+        if cfg!(target_os = "macos") {
+            make_read_only();
+        }
+        record_image_digest(&File::open(&image).unwrap(), &known).unwrap();
+        make_read_only();
         assert_eq!(image_digest(&link).unwrap(), known);
+        assert_eq!(fs::metadata(&link).unwrap().mode() & 0o777, 0o444);
 
         fs::set_permissions(&image, Permissions::from_mode(0o644)).unwrap();
         fs::write(&image, b"second image").unwrap();
@@ -1845,6 +1898,7 @@ mod tests {
         apply_layer(&rootfs, &layer, 16 * 1024 * 1024).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn setuid_and_setgid_bits_survive_for_guest_privilege_elevation() {
         let directory = tempfile::tempdir().unwrap();

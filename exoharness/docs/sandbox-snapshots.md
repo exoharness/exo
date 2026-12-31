@@ -124,17 +124,17 @@ backend or a private format does not require editing a core enum. Portable
 formats use shared names; opaque references use backend-namespaced names. A
 format name includes a version when its wire representation can evolve.
 
-| Format                          | Producer                          | Consumers                          |
-| ------------------------------- | --------------------------------- | ---------------------------------- |
-| `docker-image-tar`              | Docker                            | Docker, Daytona                    |
-| `daytona-ref`                   | Daytona                           | Daytona                            |
-| `e2b-ref`                       | E2B                               | E2B                                |
-| `sprites-ref`                   | Sprites                           | Sprites                            |
-| `smolvm-machine-pack`           | SmolVM (legacy)                   | SmolVM                             |
-| `smolvm-filesystem-ref-v1`      | SmolVM                            | SmolVM                             |
-| `firecracker-host-ref`          | Firecracker                       | Firecracker, Firecracker-over-Lima |
-| `firecracker-filesystem-ref-v1` | Firecracker                       | Firecracker, Firecracker-over-Lima |
-| `workspace-chunks-v1`           | reserved for workspace durability | none yet                           |
+| Format                          | Producer                          | Consumers       |
+| ------------------------------- | --------------------------------- | --------------- |
+| `docker-image-tar`              | Docker                            | Docker, Daytona |
+| `daytona-ref`                   | Daytona                           | Daytona         |
+| `e2b-ref`                       | E2B                               | E2B             |
+| `sprites-ref`                   | Sprites                           | Sprites         |
+| `smolvm-machine-pack`           | SmolVM (legacy)                   | SmolVM          |
+| `smolvm-filesystem-ref-v1`      | SmolVM                            | SmolVM          |
+| `firecracker-host-ref`          | Firecracker                       | Firecracker     |
+| `firecracker-filesystem-ref-v1` | Firecracker                       | Firecracker     |
+| `workspace-chunks-v1`           | reserved for workspace durability | none yet        |
 
 ## Docker pipeline
 
@@ -366,7 +366,7 @@ snapshot tool requires a `kind` argument. Teleport requests filesystem captures.
 
 Firecracker supports both kinds. Filesystem capture requires version
 1.16.2 or newer. Its filesystem format is
-`firecracker-filesystem-ref-v1`, also supported through Lima. It syncs each
+`firecracker-filesystem-ref-v1`. It syncs each
 writable filesystem, pauses the VM, reflinks the root overlay, workspace,
 and resource disks, pins the immutable base image, and atomically publishes
 an immutable capture. Applications that need a transaction boundary across

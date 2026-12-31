@@ -1365,18 +1365,13 @@ async fn firecracker_transparent_egress_live() -> Result<()> {
         FirecrackerConfig, FirecrackerSandboxBackend, ManagedSandboxBackend,
         SandboxLifecycleConfig, SandboxRequest, SandboxResourceShape, SandboxSpec,
     };
-    ensure!(
-        cfg!(target_os = "linux"),
-        "this smoke test requires Linux/KVM"
-    );
-    let state_root = tempfile::Builder::new()
-        .prefix("eg-")
-        .tempdir_in("/var/lib/exo")?;
+    let state_root = crate::live_test_directory("eg-")?;
     let config = FirecrackerConfig {
         state_root: state_root.path().join("state"),
         allowed_egress_cidrs: vec!["0.0.0.0/0".parse()?],
-        ..Default::default()
+        ..crate::live_test_config()
     };
+    let image = config.allowed_local_images[0].display().to_string();
     let backend = FirecrackerSandboxBackend::new(config).await?;
     let upstream = Upstream::start().await?;
     let resolver = TestResolver::new();
@@ -1393,7 +1388,7 @@ async fn firecracker_transparent_egress_live() -> Result<()> {
         provider_state: None,
         spec: SandboxSpec {
             tcp_ports: vec![],
-            image: crate::default_firecracker_image(),
+            image: image.clone(),
             resources: SandboxResourceShape::new(1, 512),
             mounts: vec![],
             durable_file_systems: vec![],
@@ -1490,14 +1485,14 @@ print('PASS transparent Python and curl HTTPS, anonymous host, wrong host/SNI, D
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "firecracker"))]
 #[tokio::test]
-#[ignore = "requires Firecracker artifacts; macOS also requires EXO_EGRESS_BRIDGE_BINARY in Lima"]
+#[ignore = "requires Firecracker artifacts"]
 async fn managed_firecracker_egress_live() -> Result<()> {
     managed_firecracker_egress(false).await
 }
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "firecracker"))]
 #[tokio::test]
-#[ignore = "requires Firecracker artifacts; macOS also requires EXO_EGRESS_BRIDGE_BINARY in Lima"]
+#[ignore = "requires Firecracker artifacts"]
 async fn managed_firecracker_unrestricted_egress_live() -> Result<()> {
     managed_firecracker_egress(true).await
 }
@@ -1509,33 +1504,12 @@ async fn managed_firecracker_egress(unrestricted: bool) -> Result<()> {
         SandboxRequest, SandboxResourceShape, SandboxSpec,
     };
     use tokio_util::compat::FuturesAsyncReadCompatExt;
-    let mut config = crate::FirecrackerConfig::default();
-    let state_root = format!(
-        "/var/lib/exo/eg-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    );
-    config.state_root = std::path::PathBuf::from(&state_root);
+    let mut config = crate::live_test_config();
+    let state_root = crate::live_test_directory("eg-")?;
+    config.state_root = state_root.path().join("state");
     config.allowed_egress_cidrs = vec!["0.0.0.0/0".parse()?];
-    let lima = crate::FirecrackerLimaConfig::default();
-    #[cfg(target_os = "macos")]
-    let lima = crate::FirecrackerLimaConfig {
-        instance: std::env::var("EXO_FIRECRACKER_LIMA_INSTANCE").unwrap_or(lima.instance),
-        bridge_binary: Some(
-            std::env::var("EXO_EGRESS_BRIDGE_BINARY")
-                .context("set EXO_EGRESS_BRIDGE_BINARY to the isolated Linux bridge binary")?
-                .into(),
-        ),
-        ..lima
-    };
-    #[cfg(target_os = "macos")]
-    let instance = lima.instance.clone();
-    #[cfg(target_os = "linux")]
-    let raw = {
-        drop(lima);
-        crate::FirecrackerSandboxBackend::new(config).await?
-    };
-    #[cfg(target_os = "macos")]
-    let raw = crate::LimaFirecrackerSandboxBackend::new(config, lima).await?;
+    let image = config.allowed_local_images[0].display().to_string();
+    let raw = crate::FirecrackerSandboxBackend::new(config).await?;
     let upstream = Upstream::start().await?;
     let resolver = TestResolver::new();
     let make_backend = || {
@@ -1543,7 +1517,14 @@ async fn managed_firecracker_egress(unrestricted: bool) -> Result<()> {
             .with_egress(Some(resolver.clone()), Arc::new(upstream.config.clone()))
     };
     let backend = make_backend();
+    // The backend resolves names with public DNS before it lets the proxy answer.
     let mut network_policy = policy();
+    network_policy.networking = SandboxNetworkPolicy::Limited {
+        allowed_hosts: vec!["api.github.com".into()],
+    };
+    network_policy.credentials[0].networking = CredentialNetworkPolicy::Limited {
+        allowed_hosts: vec!["api.github.com".into()],
+    };
     if unrestricted {
         network_policy.networking = SandboxNetworkPolicy::Unrestricted;
     }
@@ -1557,7 +1538,7 @@ async fn managed_firecracker_egress(unrestricted: bool) -> Result<()> {
         provider_state: None,
         spec: SandboxSpec {
             tcp_ports: vec![],
-            image: crate::default_firecracker_image(),
+            image: image.clone(),
             resources: SandboxResourceShape::new(1, 512),
             mounts: vec![],
             durable_file_systems: vec![],
@@ -1586,7 +1567,7 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def get(token=None):
     headers = {'Authorization': 'Bearer ' + (token or os.environ['TEST_API_KEY'])}
     try:
-        with opener.open(urllib.request.Request('https://api.test/auth', headers=headers), timeout=5) as r:
+        with opener.open(urllib.request.Request('https://api.github.com/auth', headers=headers), timeout=5) as r:
             return r.status, r.read().decode()
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode()
@@ -1597,15 +1578,15 @@ def get(token=None):
         let id = handle.id().to_owned();
         let check = handle.exec(&run(r#"
 assert get() == (200, 'authenticated-v1')
-result = subprocess.run(['curl', '--noproxy', '*', '--max-time', '5', '-sS', '-H', 'Authorization: Bearer ' + os.environ['TEST_API_KEY'], 'https://api.test/auth'], capture_output=True, text=True, check=True)
+result = subprocess.run(['curl', '--noproxy', '*', '--max-time', '5', '-sS', '-H', 'Authorization: Bearer ' + os.environ['TEST_API_KEY'], 'https://api.github.com/auth'], capture_output=True, text=True, check=True)
 assert result.stdout == 'authenticated-v1'
 pathlib.Path('egress-retained').write_text('keep this')
 pathlib.Path('old-placeholder').write_text(os.environ['TEST_API_KEY'])
 if os.environ['UNRESTRICTED'] == 'true':
-    assert socket.getaddrinfo('other.test', 443)
+    assert socket.getaddrinfo('example.com', 443)
 else:
     try:
-        socket.getaddrinfo('blocked.test', 443)
+        socket.getaddrinfo('example.com', 443)
         raise AssertionError('blocked DNS resolved')
     except socket.gaierror:
         pass
@@ -1618,17 +1599,17 @@ print('PASS automatic placeholders, Python and curl trust, native transport, DNS
 "#)).await?;
         ensure!(check.ok, "managed check failed: {}", check.stderr);
         println!("{}", check.stdout);
-        let process = handle.start_process(&command("import urllib.request; r = urllib.request.build_opener(urllib.request.ProxyHandler({})).open('https://api.test/sse'); print(r.readline().decode().strip(), flush=True); r.read()".into())).await?;
+        let process = handle.start_process(&command("import urllib.request; r = urllib.request.build_opener(urllib.request.ProxyHandler({})).open('https://api.github.com/sse'); print(r.readline().decode().strip(), flush=True); r.read()".into())).await?;
         let mut output = tokio::io::BufReader::new(process.stdout.compat());
         let mut line = String::new();
         tokio::io::AsyncBufReadExt::read_line(&mut output, &mut line).await?;
         ensure!(line == "first\n", "stream did not start: {line:?}");
         let mut changed = request.clone();
-        changed.policy.networking = SandboxNetworkPolicy::Limited { allowed_hosts: vec!["api.test".into()] };
+        changed.policy.networking = SandboxNetworkPolicy::Limited { allowed_hosts: vec!["api.github.com".into()] };
         ensure!(backend.acquire(changed.clone()).await?.id() == id, "policy update replaced VM");
         line.clear();
         ensure!(tokio::time::timeout(Duration::from_millis(50), tokio::io::AsyncBufReadExt::read_line(&mut output, &mut line)).await.is_err(), "overlapping download was interrupted");
-        changed.policy.networking = SandboxNetworkPolicy::Limited { allowed_hosts: vec!["public.test".into()] };
+        changed.policy.networking = SandboxNetworkPolicy::Limited { allowed_hosts: vec!["github.com".into()] };
         backend.acquire(changed).await?;
         ensure!(tokio::time::timeout(Duration::from_secs(5), process.wait).await?? != 0, "removed host download continued");
         backend.acquire(request.clone()).await?;
@@ -1672,7 +1653,7 @@ print('PASS reconnect retains VM files and rejects the previous placeholder')
         *resolver.value.write().await = Some("canary-v2".into());
         let snapshot = replacement.suspend(request.clone(), crate::SnapshotKind::Filesystem).await?;
         let mut restored_request = request.clone();
-        restored_request.policy.networking = SandboxNetworkPolicy::Limited { allowed_hosts: vec!["api.test".into()] };
+        restored_request.policy.networking = SandboxNetworkPolicy::Limited { allowed_hosts: vec!["api.github.com".into()] };
         let restored = replacement.acquire_from_snapshot(restored_request, snapshot.clone()).await?;
         let check = restored.exec(&run("assert pathlib.Path('egress-retained').read_text() == 'keep this'\nassert get() == (200, 'authenticated-v2')\nprint('PASS suspend/restore retains files and applies changed network permissions')")).await?;
         ensure!(check.ok, "restore with changed policy failed: {}", check.stderr);
@@ -1685,27 +1666,6 @@ print('PASS reconnect retains VM files and rejects the previous placeholder')
     cleanup?;
     drop(backend);
     drop(raw);
-    #[cfg(target_os = "linux")]
-    tokio::fs::remove_dir_all(&state_root).await?;
-    #[cfg(target_os = "macos")]
-    {
-        let status = tokio::process::Command::new("limactl")
-            .args([
-                "shell",
-                &instance,
-                "--",
-                "sudo",
-                "-n",
-                "bash",
-                "-ec",
-                "if mountpoint -q \"$1\"; then umount \"$1\"; fi; rm -rf -- \"$1\" \"$1.xfs\" \"$1.storage.lock\"",
-                "cleanup-test-state",
-                &state_root,
-            ])
-            .status()
-            .await?;
-        ensure!(status.success(), "test state cleanup failed: {state_root}");
-    }
     result
 }
 
@@ -3030,21 +2990,21 @@ async fn proxy_enforces_resource_urls_before_resolving_credentials() -> Result<(
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", feature = "firecracker"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "firecracker"))]
 #[tokio::test]
 #[ignore = "requires root, Linux/KVM, XFS and the Exo Firecracker artifact bundle"]
 async fn firecracker_template_egress_resources_live() -> Result<()> {
     firecracker_template_egress_resources(None).await
 }
 
-#[cfg(all(target_os = "linux", feature = "firecracker"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "firecracker"))]
 #[tokio::test]
 #[ignore = "requires Linux/KVM and EXO_FIRECRACKER_TEST_IMAGE pointing to a Codex ext4 image"]
 async fn firecracker_codex_template_egress_resources_live() -> Result<()> {
     firecracker_template_egress_resources(Some(std::env::var("EXO_FIRECRACKER_TEST_IMAGE")?)).await
 }
 
-#[cfg(all(target_os = "linux", feature = "firecracker"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "firecracker"))]
 async fn firecracker_template_egress_resources(codex_image: Option<String>) -> Result<()> {
     use crate::resources::{
         MaterializeResourcesRequest, ResourceDefinition, ResourceSource, ResourceStore,
@@ -3054,9 +3014,7 @@ async fn firecracker_template_egress_resources(codex_image: Option<String>) -> R
         SandboxMountAccess, SandboxRequest, SandboxResourceShape, SandboxSpec,
     };
     let codex = codex_image.is_some();
-    let root = tempfile::Builder::new()
-        .prefix("tpl-")
-        .tempdir_in("/var/lib/exo")?;
+    let root = crate::live_test_directory("tpl-")?;
     let config = crate::FirecrackerConfig {
         state_root: root.path().join("state"),
         image_size_gib: if codex { 4 } else { 2 },
@@ -3064,7 +3022,7 @@ async fn firecracker_template_egress_resources(codex_image: Option<String>) -> R
         workspace_size_gib: 1,
         template_resource_slots: 2,
         network_device_policy: crate::FirecrackerNetworkDevicePolicy::AllSandboxes,
-        ..Default::default()
+        ..crate::live_test_config()
     };
     let upstream = Upstream::start().await?;
     let resolver = TestResolver::new();

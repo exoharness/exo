@@ -34,10 +34,14 @@ impl ResourceStore {
             .context("Firecracker resources require XFS with reflinks enabled")?;
             Ok(store)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
-            let _ = (root, size_bytes);
-            bail!("resource images must be prepared on the Linux Firecracker host")
+            let mut store = Self::new(root)?;
+            ensure!(size_bytes > 0, "resource volume size must be positive");
+            store.image_size_bytes = Some(size_bytes);
+            store.volume_size_bytes = Some(size_bytes);
+            store.initialize()?;
+            Ok(store)
         }
     }
 
@@ -157,6 +161,7 @@ impl ResourceStore {
     }
 
     pub(super) fn create_volume(&self, directory: &Path) -> Result<()> {
+        #[cfg(target_os = "linux")]
         if let Some(size_bytes) = self.image_size_bytes {
             let image = directory.join("volume.ext4");
             let file = File::create_new(&image)?;
@@ -183,6 +188,7 @@ impl ResourceStore {
     }
 
     pub(super) fn mount_volume(&self, directory: &Path) -> Result<PathBuf> {
+        #[cfg(target_os = "linux")]
         if self.image_size_bytes.is_some() {
             let mount = directory.join("mount");
             fs::create_dir_all(&mount)?;
@@ -207,6 +213,18 @@ impl ResourceStore {
     }
 
     pub(super) fn unmount_volume(&self, directory: &Path) -> Result<()> {
+        // macOS cannot mount ext4, so the image is made from an APFS volume after each change.
+        #[cfg(all(target_os = "macos", feature = "firecracker"))]
+        if let Some(size_bytes) = self.image_size_bytes
+            && crate::local_volume::mounted(&directory.join("mount"))?
+        {
+            create_image(
+                &directory.join("mount/workspace"),
+                &directory.join("volume.ext4"),
+                size_bytes,
+            )?;
+        }
+        #[cfg(target_os = "linux")]
         if self.image_size_bytes.is_some() {
             let mount = directory.join("mount");
             if mount.exists() {
@@ -219,6 +237,7 @@ impl ResourceStore {
     }
 
     pub(super) fn clone_volume(&self, source: &Path, target: &Path) -> Result<()> {
+        #[cfg(target_os = "linux")]
         if self.image_size_bytes.is_some() {
             checked(
                 Command::new("cp")
@@ -227,6 +246,13 @@ impl ResourceStore {
                     .arg(target.join("volume.ext4")),
             )?;
             return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if self.image_size_bytes.is_some() {
+            crate::local_volume::clone_path(
+                &source.join("volume.ext4"),
+                &target.join("volume.ext4"),
+            )?;
         }
         clone_volume(source, target)
     }
@@ -238,6 +264,21 @@ impl ResourceStore {
         }
         Ok(())
     }
+}
+
+#[cfg(all(target_os = "macos", feature = "firecracker"))]
+fn create_image(workspace: &Path, image: &Path, size_bytes: u64) -> Result<()> {
+    let staged = image.with_extension("new");
+    File::create(&staged)?.set_len(size_bytes)?;
+    checked(
+        Command::new(crate::sandbox_provider::trusted_host_command("mkfs.ext4")?)
+            .args(["-q", "-F", "-m", "0", "-d"])
+            .arg(workspace)
+            .arg(&staged),
+    )?;
+    crate::sandbox_provider::set_image_owners(workspace, &staged, 10001)?;
+    fs::rename(staged, image)?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

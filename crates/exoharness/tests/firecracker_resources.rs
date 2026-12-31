@@ -9,6 +9,10 @@ use exoharness::{
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use std::time::Duration;
 
+fn artifact(variable: &str, default: &str) -> std::path::PathBuf {
+    std::env::var_os(variable).map_or_else(|| default.into(), Into::into)
+}
+
 fn command(argv: &[&str]) -> SandboxCommand {
     SandboxCommand {
         argv: argv.iter().map(|arg| (*arg).into()).collect(),
@@ -19,6 +23,7 @@ fn command(argv: &[&str]) -> SandboxCommand {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn cpu_quota_path(handle: &dyn ManagedSandboxHandle) -> anyhow::Result<std::path::PathBuf> {
     #[derive(serde::Deserialize)]
     struct ProviderState {
@@ -37,6 +42,8 @@ async fn assert_cpu_grant(
     handle: &dyn ManagedSandboxHandle,
     grant: SandboxResourceShape,
 ) -> anyhow::Result<()> {
+    // The quota is a cgroup's, which macOS does not have.
+    #[cfg(target_os = "linux")]
     assert_eq!(
         std::fs::read_to_string(cpu_quota_path(handle)?)?.trim(),
         format!("{} 100000", grant.cpu_millis() * 100)
@@ -64,6 +71,14 @@ async fn test_backend(
         state_root: root.join("state"),
         firecracker_bin: std::env::var("EXO_FIRECRACKER_BINARY")?.into(),
         jailer_bin: std::env::var("EXO_FIRECRACKER_JAILER")?.into(),
+        kernel: artifact(
+            "EXO_FIRECRACKER_KERNEL",
+            exoharness::DEFAULT_FIRECRACKER_KERNEL,
+        ),
+        initramfs: artifact(
+            "EXO_FIRECRACKER_INITRAMFS",
+            exoharness::DEFAULT_FIRECRACKER_INITRAMFS,
+        ),
         image_size_gib: 1,
         workspace_size_gib: 1,
         network_device_policy: FirecrackerNetworkDevicePolicy::AllSandboxes,
@@ -129,6 +144,7 @@ async fn firecracker_memory_growth_retries_and_restores() -> anyhow::Result<()> 
 
         // Recover a grant journaled before the host quota changed, within the same guest vCPU count.
         let id = handle.id().to_owned();
+        #[cfg(target_os = "linux")]
         std::fs::write(cpu_quota_path(handle.as_ref())?, "50000 100000")?;
         handle = backend.acquire(request.clone()).await?;
         assert_eq!(handle.id(), id);

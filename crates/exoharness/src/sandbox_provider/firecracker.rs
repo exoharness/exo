@@ -11,7 +11,9 @@ use std::io::{BufRead, BufReader as StdBufReader, Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
 use std::num::NonZeroUsize;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::chown;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
@@ -40,7 +42,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
-use tokio::net::{TcpStream, UnixStream};
+#[cfg(target_os = "linux")]
+use tokio::net::TcpStream;
+use tokio::net::UnixStream;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::Instrument;
 use uuid::Uuid;
@@ -65,15 +69,21 @@ use super::firecracker_image::resolve_image;
 use super::firecracker_image::validate_ext4_image;
 use super::snapshot_lease::SnapshotLease;
 
-#[cfg(target_os = "linux")]
-#[path = "firecracker_lima_storage.rs"]
-pub(super) mod lima_storage;
-
+#[cfg(target_os = "macos")]
+#[path = "firecracker_macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::set_image_owners;
+#[cfg(target_os = "macos")]
+pub(super) use macos::trusted_uid;
+#[cfg(target_os = "macos")]
+use macos::*;
+#[cfg(target_os = "macos")]
+pub(super) use macos::{BuildVolume, allow_attributes, record_owner};
 #[path = "firecracker_balloon.rs"]
 mod balloon;
 #[path = "firecracker_filesystem.rs"]
 mod filesystem;
-pub(super) use filesystem::is_format as is_filesystem_snapshot;
 pub use filesystem::{
     DiskRole as FirecrackerFilesystemDiskRole, FirecrackerDiskCapture, FirecrackerFilesystemDisk,
     FirecrackerFilesystemDiskBinding, FirecrackerFilesystemDisks, FirecrackerFilesystemImportDisk,
@@ -90,7 +100,7 @@ const MAX_MACHINE_ID: &str = "fc-0000000000000000-00000000";
 // to spare while a longer id does not. Growing the id breaks every install
 // using the README defaults — see default_state_root_fits_all_jailed_socket_paths.
 // https://github.com/torvalds/linux/blob/master/include/uapi/linux/un.h
-const UNIX_SOCKET_PATH_CAPACITY: usize = 108;
+const UNIX_SOCKET_PATH_CAPACITY: usize = if cfg!(target_os = "macos") { 104 } else { 108 };
 // The guest agent drops to UID 10001 before binding, so keep its AF_VSOCK port
 // above Linux's privileged range. The kernel enforces that in vsock_bind().
 // https://github.com/torvalds/linux/blob/master/net/vmw_vsock/af_vsock.c
@@ -133,8 +143,8 @@ static CONSUMABLE_SNAPSHOT_FORMATS: [SnapshotFormat; 3] = [
 // (including the "_<port>" ready-listener suffix Firecracker appends to the
 // vsock path) against sun_path. Machine-id length, state-root length, and
 // these names all trade against the same 107 usable bytes.
-const JAILED_API_SOCKET: &str = "/run/firecracker.socket";
-const JAILED_VSOCK: &str = "/run/exo.vsock";
+const JAILED_API_SOCKET: &str = "run/firecracker.socket";
+const JAILED_VSOCK: &str = "run/exo.vsock";
 // The API socket peer is the jailed VMM, which counts as untrusted once a
 // guest compromises it. Bounding what root reads back keeps a hostile VMM
 // from ballooning this process's memory with endless status lines, headers,
@@ -265,6 +275,25 @@ pub struct FirecrackerConfig {
 
 impl Default for FirecrackerConfig {
     fn default() -> Self {
+        // Where support/firecracker/install-macos.sh puts them.
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+            let directory = PathBuf::from(home).join(".exo/firecracker");
+            return Self {
+                firecracker_bin: directory.join("firecracker"),
+                jailer_bin: directory.join("firecracker"),
+                kernel: directory.join("vmlinux"),
+                initramfs: directory.join("exo-firecracker-initramfs.cpio"),
+                state_root: directory.join("state"),
+                ..Self::linux_paths()
+            };
+        }
+        Self::linux_paths()
+    }
+}
+
+impl FirecrackerConfig {
+    fn linux_paths() -> Self {
         Self {
             timeouts: FirecrackerTimeouts::default(),
             egress_listen: None,
@@ -290,6 +319,39 @@ impl Default for FirecrackerConfig {
             live_resource_growth: false,
         }
     }
+}
+
+/// The default configuration with the artifacts that the environment names.
+#[cfg(test)]
+pub(crate) fn live_test_config() -> FirecrackerConfig {
+    let mut config = FirecrackerConfig::default();
+    for (variable, path) in [
+        ("EXO_FIRECRACKER_BINARY", &mut config.firecracker_bin),
+        ("EXO_FIRECRACKER_JAILER", &mut config.jailer_bin),
+        ("EXO_FIRECRACKER_KERNEL", &mut config.kernel),
+        ("EXO_FIRECRACKER_INITRAMFS", &mut config.initramfs),
+        ("EXO_FIRECRACKER_STATE_ROOT", &mut config.state_root),
+    ] {
+        if let Some(value) = std::env::var_os(variable) {
+            *path = value.into();
+        }
+    }
+    if let Some(image) = std::env::var_os("FIRECRACKER_IMAGE") {
+        config.allowed_local_images = vec![image.into()];
+    }
+    config
+}
+
+/// A directory for the state of a live test, on the filesystem that the backend needs.
+#[cfg(test)]
+pub(crate) fn live_test_directory(prefix: &str) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    Ok(if cfg!(target_os = "macos") {
+        builder.tempdir()?
+    } else {
+        builder.tempdir_in("/var/lib/exo")?
+    })
 }
 
 impl FirecrackerConfig {
@@ -682,6 +744,7 @@ struct FirecrackerMemoryBackend<'a> {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(target_os = "macos", expect(dead_code))]
 struct NetworkConfig {
     namespace: String,
     host_veth: String,
@@ -948,7 +1011,7 @@ impl Drop for AcquisitionGuard {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 struct EgressInitFault {
     stop_pid_override: Option<PathBuf>,
 }
@@ -1088,7 +1151,7 @@ struct Shared {
     // lock prevents concurrent controllers from racing that reconciliation.
     _state_lock: File,
     warm_machines: Mutex<HashMap<SandboxId, WarmMachineEntry>>,
-    // VM cleanup owns listener closure, including listeners supplied by Lima.
+    // VM cleanup owns listener closure.
     // Close these before releasing a VM's address for another allocation.
     egress_transports: StdMutex<HashMap<String, Arc<dyn crate::egress::EgressTransport>>>,
     lifecycle_locks: MachineLifecycleLocks,
@@ -1098,11 +1161,11 @@ struct Shared {
     active_filesystem_disks: StdMutex<HashMap<String, Arc<filesystem::AttachedDisks>>>,
     uncommitted_allocations: StdMutex<HashMap<String, Weak<AllocationClaim>>>,
     pending_machine_teardowns: StdMutex<HashMap<String, Option<MachineRecord>>>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     stop_cgroup_override: StdMutex<Option<PathBuf>>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     stop_pid_override: StdMutex<Option<PathBuf>>,
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     egress_init_fault: StdMutex<Option<EgressInitFault>>,
     #[cfg(all(test, target_os = "linux"))]
     remove_disk_before_restore_commit: AtomicBool,
@@ -1158,7 +1221,8 @@ enum ShutdownMode {
 }
 
 impl FirecrackerSandboxBackend {
-    pub(super) async fn stop_request(&self, request: SandboxRequest) -> Result<()> {
+    #[cfg(test)]
+    async fn stop_request(&self, request: SandboxRequest) -> Result<()> {
         self.shutdown_request(request, ShutdownMode::Stop).await
     }
 
@@ -1208,7 +1272,7 @@ impl FirecrackerSandboxBackend {
         Ok(())
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn with_egress(
         mut self,
         resolver: Option<Arc<dyn EgressCredentialResolver>>,
@@ -1308,44 +1372,17 @@ impl FirecrackerSandboxBackend {
         Ok(record.network_enabled.then(|| record.network().guest_ip))
     }
 
-    // Unlike acquire_request, this never boots a VM or refreshes its lease.
-    pub(super) async fn is_running_request(
-        &self,
-        request: &SandboxRequest,
-    ) -> Result<Option<bool>> {
-        let Some(state) = &request.provider_state else {
-            return Ok(Some(false));
-        };
-        let state = parse_provider_state(state)?;
-        self.shared.is_running(&state.machine_id).await
-    }
-
-    pub(super) async fn track_egress(
-        &self,
-        handle: &dyn ManagedSandboxHandle,
-        transport: Arc<dyn crate::egress::EgressTransport>,
-    ) -> Result<()> {
-        let state = parse_provider_state(
-            &handle
-                .provider_state()
-                .context("egress requires a managed VM")?,
-        )?;
-        let _guard = self
-            .shared
-            .lifecycle_locks
-            .lock_machine(&state.machine_id)
-            .await;
-        self.shared
-            .track_egress_locked(&state.machine_id, transport)
-            .await
-    }
-
     async fn egress_transport(
         &self,
         policy: &crate::SandboxNetworkPolicy,
     ) -> Result<Arc<dyn crate::egress::EgressTransport>> {
         Ok(Arc::new(
-            native_egress_transport(policy, self.shared.config.egress_listen).await?,
+            native_egress_transport(
+                &self.shared.config.state_root,
+                policy,
+                self.shared.config.egress_listen,
+            )
+            .await?,
         ))
     }
 
@@ -1464,6 +1501,10 @@ impl FirecrackerSandboxBackend {
         config.initramfs =
             cache_immutable_artifact(&config.state_root, "initramfs", &config.initramfs)?;
         let host_fingerprint = firecracker_host_fingerprint(&config, firecracker_version)?;
+        #[cfg(target_os = "macos")]
+        {
+            config.state_root = short_state_root(&config.state_root)?;
+        }
         validate_jailed_socket_paths(&config)?;
 
         Ok(Self {
@@ -1482,25 +1523,16 @@ impl FirecrackerSandboxBackend {
                 active_filesystem_disks: StdMutex::new(HashMap::new()),
                 uncommitted_allocations: StdMutex::default(),
                 pending_machine_teardowns: StdMutex::default(),
-                #[cfg(all(test, target_os = "linux"))]
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
                 stop_cgroup_override: StdMutex::default(),
-                #[cfg(all(test, target_os = "linux"))]
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
                 stop_pid_override: StdMutex::default(),
-                #[cfg(all(test, target_os = "linux"))]
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
                 egress_init_fault: StdMutex::default(),
                 #[cfg(all(test, target_os = "linux"))]
                 remove_disk_before_restore_commit: AtomicBool::default(),
             }),
         })
-    }
-
-    // Entry point for the Lima bridge. Persisted leases are authoritative
-    // across bridge/controller restarts.
-    pub(super) async fn reap_expired(&self) -> Result<()> {
-        self.reap_stale_machines().await?;
-        self.reap_expired_machines().await?;
-        self.shared.reap_orphaned_fork_snapshot_templates().await;
-        Ok(())
     }
 
     async fn reap_stale_machines(&self) -> Result<()> {
@@ -1913,7 +1945,7 @@ impl FirecrackerSandboxBackend {
         }
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     async fn acquire_resolved(
         &self,
         request: FirecrackerRequest,
@@ -2659,8 +2691,10 @@ impl ManagedSandboxHandle for FirecrackerSandboxHandle {
         if !self.machine.record.network_enabled {
             bail!("Firecracker sandbox does not have networking enabled");
         }
-        let address = (self.machine.record.network().guest_ip, port);
-        Ok(Some(Box::pin(TcpStream::connect(address).await?)))
+        let network = self.machine.record.network();
+        connect_guest_tcp(&self.shared.config.state_root, &network, port)
+            .await
+            .map(Some)
     }
 
     fn live_resource_ceiling(&self) -> Option<SandboxResourceShape> {
@@ -2888,7 +2922,7 @@ impl Shared {
         self.track_egress_locked(&record.machine_id, egress.transport())
             .await?;
         let source = record.network().guest_ip;
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         let source = if let Some(fault) = self.egress_init_fault.lock().unwrap().take() {
             if let Some(path) = fault.stop_pid_override {
                 *self.stop_pid_override.lock().unwrap() = Some(path);
@@ -3141,7 +3175,7 @@ impl Shared {
                                 network.nft_table,
                                 network_firewall_rules(&config, &network, &policy, proxy)?
                             );
-                            run_checked_input("nft", &["-f", "-"], rules.as_bytes())
+                            apply_firewall(&config.state_root, &network, &rules)
                         })
                         .await
                         .context("joining Firecracker firewall update")??;
@@ -3265,7 +3299,9 @@ impl Shared {
                     if adopted_boot_cpu_millis.is_some_and(|boot| resources.cpu_millis() > boot) {
                         let cpu_max = cgroup.join("cpu.max");
                         let quota = balloon::cpu_quota(resources.cpu_millis());
-                        if fs::read_to_string(&cpu_max)?.trim() != quota {
+                        if cfg!(target_os = "linux")
+                            && fs::read_to_string(&cpu_max)?.trim() != quota
+                        {
                             fs::write(cpu_max, quota)?;
                         }
                     }
@@ -3549,7 +3585,7 @@ impl Shared {
                 prepare_and_launch_blocking(&config, &request, &record, preparation)
             })();
             if result.is_err() && record.network_enabled {
-                cleanup_network_blocking(&network);
+                cleanup_network_blocking(&config.state_root, &network);
             }
             result
         })
@@ -3612,7 +3648,7 @@ impl Shared {
     #[tracing::instrument(name = "firecracker.stop_process", skip_all)]
     async fn stop_machine_process(&self, machine_id: &str) -> Result<()> {
         let pid_path = self.pid_path(machine_id);
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         let pid_path = self
             .stop_pid_override
             .lock()
@@ -3620,7 +3656,7 @@ impl Shared {
             .take()
             .unwrap_or(pid_path);
         let cgroup = firecracker_cgroup_dir(&self.config, machine_id);
-        #[cfg(all(test, target_os = "linux"))]
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         let cgroup = self
             .stop_cgroup_override
             .lock()
@@ -3639,8 +3675,10 @@ impl Shared {
     #[tracing::instrument(name = "firecracker.cleanup_network", skip_all)]
     async fn cleanup_network(&self, network: &NetworkConfig) {
         let network = network.clone();
+        let state_root = self.config.state_root.clone();
         if let Err(error) =
-            tokio::task::spawn_blocking(move || cleanup_network_blocking(&network)).await
+            tokio::task::spawn_blocking(move || cleanup_network_blocking(&state_root, &network))
+                .await
         {
             tracing::warn!(%error, "failed to join Firecracker network cleanup task");
         }
@@ -4057,17 +4095,11 @@ fn parse_provider_state(value: &Value) -> Result<FirecrackerProviderState> {
     serde_json::from_value(value.clone()).context("invalid Firecracker provider state")
 }
 
-fn validate_host_blocking(config: &FirecrackerConfig) -> Result<String> {
-    if !cfg!(target_os = "linux") {
-        bail!("Firecracker sandbox execution is only supported on Linux");
-    }
+#[cfg(target_os = "linux")]
+fn validate_host() -> Result<()> {
     if fs::metadata("/proc/self")?.uid() != 0 {
         bail!("Firecracker sandbox execution must run as root so jailer can set up isolation");
     }
-    validate_trusted_file("Firecracker binary", &config.firecracker_bin)?;
-    validate_trusted_file("Firecracker jailer", &config.jailer_bin)?;
-    validate_trusted_file("Firecracker guest kernel", &config.kernel)?;
-    validate_trusted_file("Firecracker guest initramfs", &config.initramfs)?;
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -4089,6 +4121,15 @@ fn validate_host_blocking(config: &FirecrackerConfig) -> Result<String> {
         trusted_host_command(program)
             .with_context(|| format!("required trusted host command {program}"))?;
     }
+    Ok(())
+}
+
+fn validate_host_blocking(config: &FirecrackerConfig) -> Result<String> {
+    validate_host()?;
+    validate_trusted_file("Firecracker binary", &config.firecracker_bin)?;
+    validate_trusted_file("Firecracker jailer", &config.jailer_bin)?;
+    validate_trusted_file("Firecracker guest kernel", &config.kernel)?;
+    validate_trusted_file("Firecracker guest initramfs", &config.initramfs)?;
     ensure!(
         config.template_resource_slots <= 16,
         "at most 16 template resource slots are supported"
@@ -4181,6 +4222,17 @@ fn validate_resource_shape(resources: SandboxResourceShape) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn trusted_uid() -> u32 {
+    0
+}
+
+/// Whether nobody but root can change it.
+#[cfg(target_os = "linux")]
+fn is_trusted(metadata: &fs::Metadata) -> bool {
+    metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+}
+
 fn validate_file(label: &str, path: &Path) -> Result<()> {
     if !path.is_file() {
         bail!(
@@ -4199,7 +4251,7 @@ pub(super) fn validate_trusted_file(label: &str, path: &Path) -> Result<()> {
     // https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md#observations
     for component in path.ancestors() {
         let metadata = fs::metadata(component)?;
-        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        if !is_trusted(&metadata) {
             bail!(
                 "{label} and every parent must be root-owned and not group/world-writable: {}",
                 component.display()
@@ -4239,7 +4291,10 @@ fn cache_immutable_artifact(state_root: &Path, label: &str, source: &Path) -> Re
         fs::remove_file(&temporary)?;
     }
     let metadata = fs::metadata(&cached)?;
-    if metadata.uid() != 0 || metadata.mode() & 0o222 != 0 || metadata.mode() & 0o004 == 0 {
+    if metadata.uid() != trusted_uid()
+        || metadata.mode() & 0o222 != 0
+        || metadata.mode() & 0o004 == 0
+    {
         bail!(
             "cached Firecracker {label} must be root-owned, immutable, and readable in its jail: {}",
             cached.display()
@@ -4250,7 +4305,7 @@ fn cache_immutable_artifact(state_root: &Path, label: &str, source: &Path) -> Re
 
 fn validate_private_root(path: &Path) -> Result<()> {
     let metadata = fs::metadata(path)?;
-    if metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+    if metadata.uid() != trusted_uid() || metadata.mode() & 0o077 != 0 {
         bail!(
             "Firecracker state root must be root-owned with mode 0700: {}",
             path.display()
@@ -4258,7 +4313,7 @@ fn validate_private_root(path: &Path) -> Result<()> {
     }
     for parent in path.ancestors().skip(1) {
         let metadata = fs::metadata(parent)?;
-        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        if !is_trusted(&metadata) {
             bail!(
                 "Firecracker state root parents must be root-owned and not group/world-writable: {}",
                 parent.display()
@@ -4289,16 +4344,14 @@ fn validate_jailed_socket_paths(config: &FirecrackerConfig) -> Result<()> {
 }
 
 fn jailed_path_on_host(jail_root: &Path, jailed: &str) -> PathBuf {
-    jail_root.join(
-        jailed
-            .strip_prefix('/')
-            .expect("jailed socket paths are absolute"),
-    )
+    jail_root.join(jailed)
 }
 
 fn find_executable(program: &str) -> Result<PathBuf> {
     let path = std::env::var_os("PATH").context("PATH is not set")?;
     std::env::split_paths(&path)
+        // Homebrew does not link it, since macOS has tools of the same names.
+        .chain(cfg!(target_os = "macos").then(|| "/opt/homebrew/opt/e2fsprogs/sbin".into()))
         .map(|directory| directory.join(program))
         .find(|candidate| {
             fs::metadata(candidate)
@@ -4307,7 +4360,7 @@ fn find_executable(program: &str) -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("{program} is not executable on PATH"))
 }
 
-pub(super) fn trusted_host_command(program: &str) -> Result<PathBuf> {
+pub(crate) fn trusted_host_command(program: &str) -> Result<PathBuf> {
     let executable = find_executable(program)?;
     let file_name = executable
         .file_name()
@@ -4326,7 +4379,7 @@ pub(super) fn trusted_host_command(program: &str) -> Result<PathBuf> {
     // user could repoint the name root executes.
     for component in executable.ancestors().skip(1) {
         let metadata = fs::metadata(component)?;
-        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        if !is_trusted(&metadata) {
             bail!(
                 "host command {program} parent must be root-owned and not group/world-writable: {}",
                 component.display()
@@ -4345,6 +4398,7 @@ enum SparseCopyMode {
     ReflinkRequired,
 }
 
+#[cfg(any(test, target_os = "linux"))]
 impl SparseCopyMode {
     fn cp_args(self) -> [&'static str; 2] {
         match self {
@@ -4354,6 +4408,7 @@ impl SparseCopyMode {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn copy_sparse_with_mode(source: &Path, destination: &Path, mode: SparseCopyMode) -> Result<()> {
     let copy_mode = mode.cp_args();
     let executable = trusted_host_command("cp")?;
@@ -4943,6 +4998,7 @@ fn ipv4_add(address: Ipv4Addr, offset: u32) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(address) + offset)
 }
 
+#[cfg(target_os = "linux")]
 #[tracing::instrument(name = "firecracker.network_setup", skip_all)]
 fn prepare_network(
     config: &FirecrackerConfig,
@@ -4962,7 +5018,7 @@ fn prepare_network(
     let sysctl = sysctl
         .to_str()
         .context("trusted sysctl path is not valid UTF-8")?;
-    cleanup_network_blocking(network);
+    cleanup_network_blocking(&config.state_root, network);
     run_checked("ip", &["netns", "add", &network.namespace])?;
     run_checked(
         "ip",
@@ -5121,6 +5177,7 @@ fn prepare_network(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn install_network_firewall(
     config: &FirecrackerConfig,
     network: &NetworkConfig,
@@ -5128,6 +5185,22 @@ fn install_network_firewall(
     egress_proxy: Option<crate::SandboxEgressProxy>,
 ) -> Result<()> {
     let rules = network_firewall_rules(config, network, policy, egress_proxy)?;
+    apply_firewall(&config.state_root, network, &rules)
+}
+
+#[cfg(target_os = "linux")]
+async fn connect_guest_tcp(
+    _state_root: &Path,
+    network: &NetworkConfig,
+    port: u16,
+) -> Result<BoxSandboxTcpStream> {
+    Ok(Box::pin(
+        TcpStream::connect((network.guest_ip, port)).await?,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn apply_firewall(_state_root: &Path, _network: &NetworkConfig, rules: &str) -> Result<()> {
     run_checked_input("nft", &["-f", "-"], rules.as_bytes())
 }
 
@@ -5218,13 +5291,25 @@ fn network_firewall_rules(
 }
 
 pub(super) async fn native_egress_transport(
+    state_root: &Path,
     policy: &SandboxNetworkPolicy,
     listen: Option<crate::EgressListenConfig>,
 ) -> Result<crate::egress::LocalEgressTransport> {
+    // The port to macOS connects to the proxy from the Mac itself.
+    let listen = listen.or_else(|| {
+        cfg!(target_os = "macos").then_some(crate::EgressListenConfig {
+            bind_address: Ipv4Addr::LOCALHOST,
+            advertised_address: Ipv4Addr::LOCALHOST,
+            http_port: 0,
+            https_port: 0,
+            dns_port: 0,
+        })
+    });
     crate::egress::LocalEgressTransport::for_policy_with_dns(
         policy,
         listen,
         Some(Arc::new(FirecrackerDns {
+            state_root: state_root.to_owned(),
             addresses: StdMutex::new(HashMap::new()),
             limited: std::sync::atomic::AtomicBool::new(matches!(
                 policy,
@@ -5236,6 +5321,7 @@ pub(super) async fn native_egress_transport(
 }
 
 struct FirecrackerDns {
+    state_root: PathBuf,
     limited: std::sync::atomic::AtomicBool,
     addresses: StdMutex<HashMap<String, (Instant, Vec<Ipv4Addr>)>>,
 }
@@ -5301,10 +5387,9 @@ impl crate::egress::NetworkDns for FirecrackerDns {
                 network.nft_table
             )?;
         }
-        tokio::task::spawn_blocking(move || {
-            run_checked_input("nft", &["-f", "-"], rules.as_bytes())
-        })
-        .await??;
+        let state_root = self.state_root.clone();
+        tokio::task::spawn_blocking(move || apply_firewall(&state_root, &network, &rules))
+            .await??;
         self.limited.store(
             matches!(policy.networking, SandboxNetworkPolicy::Limited { .. }),
             Ordering::SeqCst,
@@ -5334,29 +5419,20 @@ impl crate::egress::NetworkDns for FirecrackerDns {
                 .checked_sub(u32::from(NETWORK_BASE))
                 .context("invalid Firecracker DNS source")?;
             ensure!(offset % 8 == 6, "invalid Firecracker DNS source");
-            let table = network_config(offset / 8).nft_table;
+            let network = network_config(offset / 8);
             let entries = addresses
                 .iter()
                 .map(|address| format!("{address} timeout 1h"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let output = tokio::process::Command::new("nft")
-                .args([
-                    "add",
-                    "element",
-                    "inet",
-                    &table,
-                    "allowed_hosts",
-                    &format!("{{ {entries} }}"),
-                ])
-                .kill_on_drop(true)
-                .output()
-                .await?;
-            ensure!(
-                output.status.success(),
-                "admitting DNS addresses: {}",
-                String::from_utf8_lossy(&output.stderr)
+            let rules = format!(
+                "add element inet {} allowed_hosts {{ {entries} }}",
+                network.nft_table
             );
+            let state_root = self.state_root.clone();
+            tokio::task::spawn_blocking(move || apply_firewall(&state_root, &network, &rules))
+                .await?
+                .context("admitting DNS addresses")?;
             self.addresses
                 .lock()
                 .expect("Firecracker DNS addresses poisoned")
@@ -5512,7 +5588,8 @@ fn proxy_network_firewall_rules(
     Ok(rules)
 }
 
-fn cleanup_network_blocking(network: &NetworkConfig) {
+#[cfg(target_os = "linux")]
+fn cleanup_network_blocking(_state_root: &Path, network: &NetworkConfig) {
     remove_all_matching_rules(
         "iptables",
         &[
@@ -5564,6 +5641,7 @@ fn run_checked(program: &str, arguments: &[&str]) -> Result<()> {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn run_checked_input(program: &str, arguments: &[&str], input: &[u8]) -> Result<()> {
     let executable = trusted_host_command(program)?;
     let mut child = Command::new(&executable)
@@ -5591,6 +5669,7 @@ fn run_checked_input(program: &str, arguments: &[&str], input: &[u8]) -> Result<
     )
 }
 
+#[cfg(target_os = "linux")]
 fn run_ignoring_status(program: &str, arguments: &[&str]) {
     let executable = match trusted_host_command(program) {
         Ok(executable) => executable,
@@ -5604,6 +5683,7 @@ fn run_ignoring_status(program: &str, arguments: &[&str]) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn remove_all_matching_rules(program: &str, arguments: &[&str]) {
     let executable = match trusted_host_command(program) {
         Ok(executable) => executable,
@@ -5778,7 +5858,7 @@ fn prepare_and_launch_blocking(
     // Keep the API available so fork() can pause and snapshot the running VM.
     // The config file still starts the VM atomically without a sequence of API
     // setup requests.
-    spawn_jailed_firecracker(config, record, &root, &["--config-file", "/vm-config.json"])?;
+    spawn_jailed_firecracker(config, record, &root, &["--config-file", "vm-config.json"])?;
     Ok(GuestReadiness::Signal(ready_listener))
 }
 
@@ -5940,6 +6020,7 @@ fn resource_disk(
     Ok(disk)
 }
 
+#[cfg(target_os = "linux")]
 #[tracing::instrument(name = "firecracker.launch_vmm", skip_all)]
 fn spawn_jailed_firecracker(
     config: &FirecrackerConfig,
@@ -6081,7 +6162,7 @@ fn firecracker_vm_configuration(
     }
     let mut drives = vec![FirecrackerDrive {
         drive_id: "rootfs".into(),
-        path_on_host: "/rootfs.ext4".into(),
+        path_on_host: "rootfs.ext4".into(),
         is_root_device: false,
         is_read_only: true,
         cache_type: "Unsafe",
@@ -6110,7 +6191,7 @@ fn firecracker_vm_configuration(
         };
         drives.push(FirecrackerDrive {
             drive_id,
-            path_on_host: format!("/{}", role.file_name(record.is_external_disk(role))),
+            path_on_host: role.file_name(record.is_external_disk(role)).to_string(),
             is_root_device: false,
             is_read_only: read_only,
             cache_type: "Writeback",
@@ -6152,8 +6233,8 @@ fn firecracker_vm_configuration(
         balloon: balloon::configuration(record)?,
         memory_hotplug: balloon::hotplug_configuration(&record.runtime),
         boot_source: FirecrackerBootSource {
-            kernel_image_path: "/vmlinux",
-            initrd_path: "/initramfs.cpio",
+            kernel_image_path: "vmlinux",
+            initrd_path: "initramfs.cpio",
             boot_args,
         },
         drives,
@@ -6644,7 +6725,7 @@ fn validate_snapshot_template(
             .with_context(|| format!("reading Firecracker snapshot asset {}", path.display()))?;
         if !metadata.is_file()
             || expected_length.is_some_and(|length| metadata.len() != length)
-            || metadata.uid() != 0
+            || metadata.uid() != trusted_uid()
             || metadata.mode() & 0o222 != 0
             || metadata.mode() & 0o004 == 0
         {
@@ -6816,6 +6897,8 @@ fn capture_snapshot_template(
             "a previous Firecracker capture did not complete; restart the sandbox before snapshotting again"
         ).into());
     }
+    // Firecracker's port to macOS finds memory that is swapped out.
+    #[cfg(target_os = "linux")]
     if fs::read_to_string("/proc/swaps")?
         .lines()
         .skip(1)
@@ -6892,8 +6975,8 @@ fn capture_snapshot_template(
     fs::set_permissions(&output, Permissions::from_mode(0o700))?;
 
     let api = wait_for_firecracker_api(config, &root, &source.machine_id)?;
-    let snapshot_path = format!("/{output_name}/state");
-    let memory_path = format!("/{output_name}/memory");
+    let snapshot_path = format!("{output_name}/state");
+    let memory_path = format!("{output_name}/memory");
     let capture = || {
         let base = if memory_base.try_exists()? {
             Some(memory_base.clone())
@@ -7069,6 +7152,8 @@ fn launch_snapshot_clone(
     for path in [snapshot.join("state"), snapshot.join("memory")] {
         fs::set_permissions(path, Permissions::from_mode(0o444))?;
     }
+    // Only root could remove the files again.
+    #[cfg(target_os = "linux")]
     fs::set_permissions(&snapshot, Permissions::from_mode(0o555))?;
     spawn_jailed_firecracker(config, record, &root, &[])?;
     let api = wait_for_firecracker_api(config, &root, &record.machine_id)?;
@@ -7081,9 +7166,9 @@ fn launch_snapshot_clone(
         "PUT",
         "/snapshot/load",
         &FirecrackerSnapshotLoad {
-            snapshot_path: "/snapshot/state",
+            snapshot_path: "snapshot/state",
             mem_backend: FirecrackerMemoryBackend {
-                backend_path: "/snapshot/memory",
+                backend_path: "snapshot/memory",
                 backend_type: "File",
             },
             track_dirty_pages: record.runtime.growth_capacity.is_none(),
@@ -7100,7 +7185,7 @@ fn launch_snapshot_clone(
             &format!("/drives/resource_{index}"),
             &FirecrackerDriveUpdate {
                 drive_id: format!("resource_{index}"),
-                path_on_host: format!("/resource-{index}.ext4"),
+                path_on_host: format!("resource-{index}.ext4"),
             },
             FIRECRACKER_API_TIMEOUT,
         )?;
@@ -7136,6 +7221,7 @@ fn jailer_uid(config: &FirecrackerConfig, record: &MachineRecord) -> Result<u32>
         .context("Firecracker jailer UID overflow")
 }
 
+#[cfg(target_os = "linux")]
 fn process_running(pid_path: &Path) -> bool {
     let Ok(pid) = fs::read_to_string(pid_path) else {
         return false;
@@ -7161,11 +7247,6 @@ fn observe_machine_process(pid_path: &Path) -> Result<Option<bool>> {
         Err(error) => return Err(error).context("opening Firecracker pidfd"),
     };
     Ok(Some(!wait_for_pidfd(&pidfd, Duration::ZERO)?))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn observe_machine_process(_pid_path: &Path) -> Result<Option<bool>> {
-    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
@@ -7278,16 +7359,6 @@ fn wait_for_pidfd(pidfd: &std::os::fd::OwnedFd, timeout: Duration) -> Result<boo
     let timeout = Timespec::try_from(timeout).context("Firecracker stop timeout is too large")?;
     let mut pollfd = [PollFd::new(pidfd, PollFlags::IN)];
     Ok(poll(&mut pollfd, Some(&timeout))? > 0)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn stop_machine_process_blocking(
-    _machine_id: &str,
-    _pid_path: &Path,
-    _cgroup: &Path,
-    _timeout: Duration,
-) -> Result<()> {
-    bail!("Firecracker sandbox execution is only supported on Linux")
 }
 
 fn tail_file(path: &Path) -> Result<String> {
@@ -7886,7 +7957,15 @@ fn wait_for_guest_blocking(
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+                // On macOS, the listener's mode applies to its connections.
+                stream.set_nonblocking(false)?;
+                match stream.set_read_timeout(Some(Duration::from_secs(1))) {
+                    // macOS refuses this once the guest has sent everything and closed its end.
+                    Err(error)
+                        if cfg!(target_os = "macos")
+                            && error.kind() == std::io::ErrorKind::InvalidInput => {}
+                    result => result?,
+                }
                 let mut marker = [0_u8; 1];
                 stream.read_exact(&mut marker)?;
                 if marker != [1] {
@@ -7941,10 +8020,10 @@ async fn touch_machine(
 #[path = "firecracker_tests.rs"]
 mod tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "firecracker_live_memory_tests.rs"]
 mod live_memory_tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "firecracker_live_cpu_tests.rs"]
 mod live_cpu_tests;

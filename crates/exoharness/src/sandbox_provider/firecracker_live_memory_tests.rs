@@ -12,6 +12,14 @@ fn command(script: &str) -> SandboxCommand {
     }
 }
 
+/// Checks a limit of the VM's cgroup. macOS has none: there the size of the VM is the limit.
+pub(super) fn assert_limit(path: &Path, expected: &str) -> Result<()> {
+    if cfg!(target_os = "linux") {
+        assert_eq!(fs::read_to_string(path)?.trim(), expected);
+    }
+    Ok(())
+}
+
 fn config(root: &Path, image: &str) -> FirecrackerConfig {
     FirecrackerConfig {
         state_root: root.join("s"),
@@ -22,7 +30,7 @@ fn config(root: &Path, image: &str) -> FirecrackerConfig {
         network_device_policy: FirecrackerNetworkDevicePolicy::AllSandboxes,
         live_resource_growth: true,
         max_machines: NonZeroUsize::new(1),
-        ..Default::default()
+        ..live_test_config()
     }
 }
 
@@ -64,11 +72,10 @@ async fn live_memory_capacity_changes_preserve_reattach_and_ram_restore() -> Res
     let temp = tempfile::Builder::new().prefix("cap-").tempdir()?;
     let image = std::env::var("FIRECRACKER_IMAGE")?;
     let mut config = config(temp.path(), &image);
-    config.firecracker_bin = std::env::var("EXO_FIRECRACKER_BINARY")?.into();
-    config.jailer_bin = std::env::var("EXO_FIRECRACKER_JAILER")?.into();
     config.max_machines = None;
     config.allow_guest_root = false;
     let mut backend = FirecrackerSandboxBackend::new(config.clone()).await?;
+    #[cfg(target_os = "linux")]
     ensure!(
         balloon::kvm_capability(balloon::KVM_CAP_MAX_VCPUS)? >= 32,
         "test needs 32 virtual CPUs"
@@ -100,13 +107,10 @@ async fn live_memory_capacity_changes_preserve_reattach_and_ram_restore() -> Res
             available > 1024 * 1024,
             "CPU boot capacity consumed the initial grant: {available} KiB"
         );
-        assert_eq!(
-            fs::read_to_string(
-                firecracker_cgroup_dir(&config, &original.machine_id).join("cpu.max")
-            )?
-            .trim(),
-            "100000 100000"
-        );
+        assert_limit(
+            &firecracker_cgroup_dir(&config, &original.machine_id).join("cpu.max"),
+            "100000 100000",
+        )?;
         let pid = fs::read(backend.shared.pid_path(&original.machine_id))?;
         shell(&handle, "printf retained > /dev/shm/capacity-proof").await?;
         request.provider_state = handle.provider_state();
@@ -172,13 +176,10 @@ async fn live_memory_capacity_changes_preserve_reattach_and_ram_restore() -> Res
             crate::SandboxResourceUpdate::Applied { grant } if grant == expanded));
         assert_eq!(shell(&handle, "nproc").await?, "2\n");
         let record = allocation(&backend, &request).await?;
-        assert_eq!(
-            fs::read_to_string(
-                firecracker_cgroup_dir(&config, &record.machine_id).join("cpu.max")
-            )?
-            .trim(),
-            "200000 100000"
-        );
+        assert_limit(
+            &firecracker_cgroup_dir(&config, &record.machine_id).join("cpu.max"),
+            "200000 100000",
+        )?;
         handle.stop().await?;
         backend.delete_snapshot(snapshot).await?;
         Ok(())
@@ -210,7 +211,7 @@ async fn live_memory_growth_preserves_io_and_filesystem_restore() -> Result<()> 
             "test needs at least 8 GiB capacity"
         );
         let record = allocation(&backend, &request).await?;
-        assert_balloon(&config, &record, 0)?;
+        assert_balloon(&backend.shared.config, &record, 0)?;
         ensure!(capacity.vcpu_count.get() >= 4, "test needs four host CPUs");
         let before = shell(&handle, "awk '/MemAvailable:/ {print $2}' /proc/meminfo")
             .await?
@@ -218,10 +219,17 @@ async fn live_memory_growth_preserves_io_and_filesystem_restore() -> Result<()> 
             .parse::<u64>()?;
         assert!(before < 4096 * 1024);
         let cgroup = firecracker_cgroup_dir(&config, &record.machine_id);
-        let original_limits = (
-            fs::read(cgroup.join("memory.max"))?,
-            fs::read(cgroup.join("memory.high"))?,
-        );
+        let limits = || -> Result<(Vec<u8>, Vec<u8>)> {
+            if cfg!(target_os = "macos") {
+                return Ok(Default::default());
+            }
+            Ok((
+                fs::read(cgroup.join("memory.max"))?,
+                fs::read(cgroup.join("memory.high"))?,
+            ))
+        };
+        let original_limits = limits()?;
+        #[cfg(target_os = "linux")]
         ensure!(
             std::str::from_utf8(&original_limits.0)?.trim()
                 == (config.memory_footprint_mib(4096) * 1024 * 1024).to_string(),
@@ -240,14 +248,8 @@ async fn live_memory_growth_preserves_io_and_filesystem_restore() -> Result<()> 
                     .is_err()
             );
             assert_eq!(handle.live_resource_grant().await?, request.spec.resources);
-            assert_balloon(&config, &record, 0)?;
-            assert_eq!(
-                (
-                    fs::read(cgroup.join("memory.max"))?,
-                    fs::read(cgroup.join("memory.high"))?
-                ),
-                original_limits
-            );
+            assert_balloon(&backend.shared.config, &record, 0)?;
+            assert_eq!(limits()?, original_limits);
         }
         let mut process = handle
             .start_process(&command("printf ready; read line; printf process:$line"))
@@ -314,20 +316,12 @@ while True:
             let (mut stream, _) = listener.accept()?;
             let (request, _) = read_api_request(&mut stream)?;
             assert!(request.starts_with("PATCH /hotplug/memory "));
-            let max = expected_memory_max;
-            ensure!(
-                fs::read_to_string(cgroup_for_peer.join("cpu.max"))?.trim() == "400000 100000",
-                "warm acquire did not replay cpu.max"
-            );
-            let actual = fs::read_to_string(cgroup_for_peer.join("memory.max"))?;
-            ensure!(
-                actual.trim() == max.to_string(),
-                "warm acquire reached guest growth with memory.max={actual}, expected {max}"
-            );
-            ensure!(
-                fs::read_to_string(cgroup_for_peer.join("memory.high"))?.trim() == "max",
-                "warm acquire did not replay memory.high"
-            );
+            assert_limit(&cgroup_for_peer.join("cpu.max"), "400000 100000")?;
+            assert_limit(
+                &cgroup_for_peer.join("memory.max"),
+                &expected_memory_max.to_string(),
+            )?;
+            assert_limit(&cgroup_for_peer.join("memory.high"), "max")?;
             stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")?;
             Ok(())
         });
@@ -350,15 +344,14 @@ while True:
             ..
         } if reservation == grown)
         );
-        assert_eq!(
-            fs::read_to_string(cgroup.join("cpu.max"))?.trim(),
-            "400000 100000"
-        );
+        assert_limit(&cgroup.join("cpu.max"), "400000 100000")?;
         assert_eq!(handle.live_resource_grant().await?, Some(grown));
         // Recreate a crash after the journal write but before host limits changed.
-        fs::write(cgroup.join("memory.max"), &original_limits.0)?;
-        fs::write(cgroup.join("memory.high"), &original_limits.1)?;
-        fs::write(cgroup.join("cpu.max"), "100000 100000")?;
+        if cfg!(target_os = "linux") {
+            fs::write(cgroup.join("memory.max"), &original_limits.0)?;
+            fs::write(cgroup.join("memory.high"), &original_limits.1)?;
+            fs::write(cgroup.join("cpu.max"), "100000 100000")?;
+        }
         assert!(backend.acquire(request.clone()).await.is_err());
         peer.join().unwrap()?;
         fs::rename(&parked, &api)?;
@@ -384,7 +377,7 @@ mount -o remount,bind,ro /tmp/cpu-online-block /sys/devices/system/cpu/cpu2/onli
         .await?;
         let recovered = backend.acquire(request.clone()).await?;
         assert_eq!(recovered.live_resource_grant().await?, Some(grown));
-        assert_balloon(&config, &record, 0)?;
+        assert_balloon(&backend.shared.config, &record, 0)?;
         assert!(
             handle
                 .expand_resources(SandboxResourceShape::new(1, 4096).unwrap())
@@ -402,11 +395,8 @@ mount -o remount,bind,ro /tmp/cpu-online-block /sys/devices/system/cpu/cpu2/onli
             matches!(handle.expand_resources(grown).await?, crate::SandboxResourceUpdate::Applied { grant } if grant == grown)
         );
         assert_eq!(handle.live_resource_grant().await?, Some(grown));
-        assert_balloon(&config, &record, 0)?;
-        assert_eq!(
-            fs::read_to_string(cgroup.join("memory.max"))?.trim(),
-            expected_memory_max.to_string()
-        );
+        assert_balloon(&backend.shared.config, &record, 0)?;
+        assert_limit(&cgroup.join("memory.max"), &expected_memory_max.to_string())?;
         let after = shell(&handle, "awk '/MemAvailable:/ {print $2}' /proc/meminfo")
             .await?
             .trim()
@@ -442,13 +432,10 @@ mount -o remount,bind,ro /tmp/cpu-online-block /sys/devices/system/cpu/cpu2/onli
             .await?;
         let restored_record = allocation(&backend, &request).await?;
         assert_eq!(restored.live_resource_grant().await?, Some(grown));
-        assert_eq!(
-            fs::read_to_string(
-                firecracker_cgroup_dir(&config, &restored_record.machine_id).join("cpu.max")
-            )?
-            .trim(),
-            "400000 100000"
-        );
+        assert_limit(
+            &firecracker_cgroup_dir(&config, &restored_record.machine_id).join("cpu.max"),
+            "400000 100000",
+        )?;
         let available = shell(&restored, "awk '/MemAvailable:/ {print $2}' /proc/meminfo")
             .await?
             .trim()
@@ -511,13 +498,12 @@ fn assert_resident_snapshots(config: &FirecrackerConfig, record: &MachineRecord)
         !tracking.track_dirty_pages,
         "live growth enabled KVM dirty logging"
     );
-    let swap_max = fs::read_to_string(
-        firecracker_cgroup_dir(config, &record.machine_id).join("memory.swap.max"),
+    // Resident-page snapshots require host swap to be disabled. On macOS they look for swapped
+    // pages too.
+    assert_limit(
+        &firecracker_cgroup_dir(config, &record.machine_id).join("memory.swap.max"),
+        "0",
     )?;
-    ensure!(
-        swap_max.trim() == "0",
-        "resident-page snapshots require host swap to be disabled"
-    );
     Ok(())
 }
 
@@ -537,7 +523,10 @@ async fn live_memory_ram_fork_and_restore_retain_grant_and_identity() -> Result<
     target.sandbox_id = "ram-target".into();
     let exercise = async {
         let handle = backend.acquire(source.clone()).await?;
-        assert_resident_snapshots(&config, &allocation(&backend, &source).await?)?;
+        assert_resident_snapshots(
+            &backend.shared.config,
+            &allocation(&backend, &source).await?,
+        )?;
         assert!(matches!(
             handle
                 .expand_resources(SandboxResourceShape::new(2, 1025).unwrap())
@@ -574,7 +563,7 @@ with open("/dev/shm/ram-state", "r+b") as f:
         assert_eq!(shell(&handle, check).await?, original);
         let fork = backend.fork_sandbox(source.clone(), target.clone()).await?;
         let fork_record = allocation(&backend, &target).await?;
-        assert_resident_snapshots(&config, &fork_record)?;
+        assert_resident_snapshots(&backend.shared.config, &fork_record)?;
         assert_eq!(
             fork.live_resource_grant().await?,
             SandboxResourceShape::new(2, 1025)
@@ -612,12 +601,12 @@ with open("/dev/shm/ram-state", "r+b") as f:
             .acquire_from_snapshot(target.clone(), snapshot.clone())
             .await?;
         let restored_record = allocation(&backend, &target).await?;
-        assert_resident_snapshots(&config, &restored_record)?;
+        assert_resident_snapshots(&backend.shared.config, &restored_record)?;
         assert_eq!(
             restored.live_resource_grant().await?,
             SandboxResourceShape::new(2, 1025)
         );
-        assert_balloon(&config, &restored_record, 1)?;
+        assert_balloon(&backend.shared.config, &restored_record, 1)?;
         assert_eq!(shell(&restored, check).await?, changed);
         assert_eq!(shell(&handle, check).await?, source_digest);
         // Resident-page diffs may include clean pages across a mapped slot;
@@ -664,7 +653,7 @@ async fn live_memory_disconnect_capture_and_shutdown_races() -> Result<()> {
         assert!(futures::poll!(&mut expansion).is_pending());
         drop(expansion);
         assert_eq!(handle.live_resource_grant().await?, Some(grown));
-        assert_balloon(&config, &record, 0)?;
+        assert_balloon(&backend.shared.config, &record, 0)?;
 
         // Cancellation while waiting for ownership must not dispatch growth.
         let guard = backend
@@ -691,7 +680,7 @@ async fn live_memory_disconnect_capture_and_shutdown_races() -> Result<()> {
             balloon::grant(&allocation(&backend, &request).await?)?,
             8192
         );
-        assert_balloon(&config, &record, 0)?;
+        assert_balloon(&backend.shared.config, &record, 0)?;
         assert_eq!(shell(&handle, "printf usable").await?, "usable");
         backend.delete_snapshot(capture).await?;
         let (growth, stop) = tokio::join!(
@@ -829,7 +818,7 @@ async fn live_memory_small_grant_is_writable() -> Result<()> {
                 .unwrap()
                 .resources;
             assert_eq!(handle.live_resource_ceiling(), Some(capacity));
-            assert_balloon(&config, &record, memory % 2)?;
+            assert_balloon(&backend.shared.config, &record, memory % 2)?;
             let available = shell(&handle, "awk '/MemAvailable:/ {print $2}' /proc/meminfo")
                 .await?
                 .trim()
@@ -855,30 +844,26 @@ print("verified")'
             workload.stdout.read_exact(&mut ready).await?;
             assert_eq!(&ready, b"ready\n");
             let cgroup = firecracker_cgroup_dir(&config, &record.machine_id);
-            assert_eq!(
-                fs::read_to_string(cgroup.join("memory.high"))?.trim(),
-                "max"
-            );
-            let hard = fs::read_to_string(cgroup.join("memory.max"))?
-                .trim()
-                .parse::<u64>()?;
-            let current = fs::read_to_string(cgroup.join("memory.current"))?
-                .trim()
-                .parse::<u64>()?;
-            let events = fs::read_to_string(cgroup.join("memory.events"))?;
-            assert!(current < hard, "balloon memory exceeds host reservation");
-            let reservation =
-                backend.host_resource_reservation(request.spec.resources.unwrap(), None)?;
-            assert_eq!(hard, u64::from(reservation.memory_mib.get()) * 1024 * 1024);
-            assert_eq!(
-                fs::read_to_string(cgroup.join("memory.swap.max"))?.trim(),
-                "0"
-            );
-            for key in ["high", "max", "oom", "oom_kill"] {
-                assert!(
-                    events.lines().any(|line| line == format!("{key} 0")),
-                    "{events}"
-                );
+            if cfg!(target_os = "linux") {
+                assert_limit(&cgroup.join("memory.high"), "max")?;
+                let hard = fs::read_to_string(cgroup.join("memory.max"))?
+                    .trim()
+                    .parse::<u64>()?;
+                let current = fs::read_to_string(cgroup.join("memory.current"))?
+                    .trim()
+                    .parse::<u64>()?;
+                let events = fs::read_to_string(cgroup.join("memory.events"))?;
+                assert!(current < hard, "balloon memory exceeds host reservation");
+                let reservation =
+                    backend.host_resource_reservation(request.spec.resources.unwrap(), None)?;
+                assert_eq!(hard, u64::from(reservation.memory_mib.get()) * 1024 * 1024);
+                assert_limit(&cgroup.join("memory.swap.max"), "0")?;
+                for key in ["high", "max", "oom", "oom_kill"] {
+                    assert!(
+                        events.lines().any(|line| line == format!("{key} 0")),
+                        "{events}"
+                    );
+                }
             }
             workload.stdin.write_all(b"verify\n").await?;
             workload.stdin.close().await?;

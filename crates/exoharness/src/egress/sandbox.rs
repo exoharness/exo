@@ -249,7 +249,7 @@ impl<H: ManagedSandboxHandle + 'static, P: SandboxProxy> EgressRuntime<H, P> {
     }
 
     // Called by each backend's ManagedSandboxBackend::acquire implementation.
-    // `transport` opens listeners locally or through Lima; `build` acquires the
+    // `transport` opens listeners; `build` acquires the
     // VM, binds its source address, and installs trust. T/B are those closures,
     // and TF/BF are the futures they return. Keeping that work in callbacks lets
     // both backends share cache checks and cleanup without a second VM wrapper.
