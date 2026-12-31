@@ -110,20 +110,18 @@ impl ProxySession {
         Ok(self)
     }
 
-    /// Sends an intercepted HTTPS host's requests to `upstream`, with the request path added to
-    /// the end of its path. Credentials are still authorized for `host`. The caller must trust
-    /// `upstream`, because it can be a private address or plain HTTP.
-    pub fn with_upstream_url(mut self, host: &str, upstream: reqwest::Url) -> Result<Self> {
-        ensure!(
-            matches!(upstream.scheme(), "http" | "https")
-                && upstream.query().is_none()
-                && upstream.fragment().is_none(),
-            "upstream must be an HTTP URL without a query or fragment"
-        );
+    /// Sends each request for an intercepted HTTPS host to the URL that `route` returns.
+    /// Credentials are still authorized for `host`. The caller must trust these URLs, because
+    /// they can be private addresses or plain HTTP.
+    pub fn with_upstream(
+        mut self,
+        host: &str,
+        route: impl Fn(&EgressDestination) -> Result<reqwest::Url> + Send + Sync + 'static,
+    ) -> Result<Self> {
         let (state, host) = self.intercepted_host(host)?;
         state
-            .upstream_urls
-            .insert(host, (upstream, upstream_client().build()?));
+            .upstream_routes
+            .insert(host, (Box::new(route), upstream_client().build()?));
         Ok(self)
     }
 

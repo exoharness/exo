@@ -216,6 +216,8 @@ type HttpStreamConnector = dyn Fn() -> futures::future::BoxFuture<'static, Resul
     + Send
     + Sync;
 
+type UpstreamRoute = dyn Fn(&EgressDestination) -> Result<reqwest::Url> + Send + Sync;
+
 enum HttpUpstream<'a> {
     Network(reqwest::Client),
     Stream(&'a HttpStreamConnector),
@@ -233,7 +235,7 @@ pub(crate) struct State {
     max_request_body_bytes: usize,
     clients: Mutex<HashMap<(String, u16), PooledClient>>,
     http_streams: HashMap<String, Box<HttpStreamConnector>>,
-    upstream_urls: HashMap<String, (reqwest::Url, reqwest::Client)>,
+    upstream_routes: HashMap<String, (Box<UpstreamRoute>, reqwest::Client)>,
     hosts: HashSet<String>,
     network: crate::egress_credentials::NetworkPolicy,
     bindings: Vec<Binding>,
@@ -459,7 +461,7 @@ impl State {
             },
             clients: Mutex::new(HashMap::new()),
             http_streams: HashMap::new(),
-            upstream_urls: HashMap::new(),
+            upstream_routes: HashMap::new(),
             hosts,
             network,
             bindings,
@@ -534,15 +536,9 @@ impl State {
                 }
                 HttpUpstream::Stream(connect.as_ref())
             }
-            None => HttpUpstream::Network(match self.upstream_urls.get(&destination.host) {
-                Some((upstream, client)) => {
-                    url = format!(
-                        "{}{}",
-                        upstream.as_str().trim_end_matches('/'),
-                        destination.path
-                    )
-                    .parse()
-                    .context("invalid upstream URL")?;
+            None => HttpUpstream::Network(match self.upstream_routes.get(&destination.host) {
+                Some((route, client)) => {
+                    url = route(&destination)?;
                     client.clone()
                 }
                 None => self.client(&destination.host, destination.port).await?,

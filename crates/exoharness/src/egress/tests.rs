@@ -2664,7 +2664,7 @@ async fn hosted_proxy_routes_private_streams_by_session_without_dns_fallback() -
 async fn hosted_proxy_sends_a_host_to_another_url_with_the_credentials_headers() -> Result<()> {
     let upstream = Upstream::start().await?;
     let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let service_url = format!("http://{}/base/", service.local_addr()?).parse()?;
+    let service_url = format!("http://{}/base", service.local_addr()?);
     let service = tokio::spawn(async move {
         loop {
             let (stream, _) = service.accept().await.unwrap();
@@ -2693,7 +2693,9 @@ async fn hosted_proxy_sends_a_host_to_another_url_with_the_credentials_headers()
     let session = sessions
         .remove("first")
         .unwrap()
-        .with_upstream_url("API.test", service_url)?;
+        .with_upstream("API.test", move |destination| {
+            Ok(format!("{service_url}{}", destination.path).parse()?)
+        })?;
     let placeholder = session.state.bindings[0].placeholder.clone();
     sessions.insert("first".into(), session);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
