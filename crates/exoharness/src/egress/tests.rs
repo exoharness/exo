@@ -2544,7 +2544,10 @@ async fn hosted_proxy_routes_private_streams_by_session_without_dns_fallback() -
             accept.send(server).unwrap();
             async move { Ok(Box::pin(client) as crate::BoxSandboxTcpStream) }
         })?
-        .with_http_stream("public.test", || async { bail!("service stopped") })?;
+        .with_http_stream("public.test", || async { bail!("service stopped") })?
+        .with_upstream("API.test", |destination| {
+            Ok(format!("http://api.test/v1{}", destination.path).parse()?)
+        })?;
     sessions.insert("first".into(), first);
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -2585,7 +2588,7 @@ async fn hosted_proxy_routes_private_streams_by_session_without_dns_fallback() -
             let echo = service_fn(|request: Request<Incoming>| async move {
                 use futures::StreamExt;
                 assert_eq!(request.method(), Method::POST);
-                assert_eq!(request.uri(), "/messages?cursor=1");
+                assert_eq!(request.uri(), "/v1/messages?cursor=1");
                 assert_eq!(request.headers()[HOST], "api.test");
                 assert_eq!(request.headers()["authorization"], "Bearer canary-v1");
                 assert!(!request.headers().contains_key("proxy-authorization"));

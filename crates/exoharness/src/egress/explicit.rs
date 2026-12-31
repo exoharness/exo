@@ -112,7 +112,8 @@ impl ProxySession {
 
     /// Sends each request for an intercepted HTTPS host to the URL that `route` returns.
     /// Credentials are still authorized for `host`. The caller must trust these URLs, because
-    /// they can be private addresses or plain HTTP.
+    /// they can be private addresses or plain HTTP. For a host with an HTTP stream, the stream
+    /// receives the request for the returned URL, which sets its path and `Host` header.
     pub fn with_upstream(
         mut self,
         host: &str,
