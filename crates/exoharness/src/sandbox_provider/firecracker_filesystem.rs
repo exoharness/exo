@@ -459,38 +459,6 @@ fn validate_capture_runtime(version: &str) -> Result<()> {
     Ok(())
 }
 
-fn base_image_identity(image: &Path) -> Result<ImageIdentity> {
-    let metadata = fs::metadata(image)?;
-    Ok((
-        metadata.dev(),
-        metadata.ino(),
-        metadata.len(),
-        metadata.mtime(),
-        metadata.mtime_nsec(),
-    ))
-}
-
-impl Shared {
-    fn base_image_digest(&self, image: &Path) -> Result<String> {
-        let identity = base_image_identity(image)?;
-        if let Some(digest) = self
-            .base_image_digests
-            .lock()
-            .expect("image digest cache poisoned")
-            .get(&identity)
-            .cloned()
-        {
-            return Ok(digest);
-        }
-        let digest = super::super::firecracker_image::sha256_hex_of_file(image)?;
-        self.base_image_digests
-            .lock()
-            .expect("image digest cache poisoned")
-            .insert(identity, digest.clone());
-        Ok(digest)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FilesystemLayout {
     workdir: String,
@@ -1070,7 +1038,7 @@ impl FirecrackerSandboxBackend {
                     return Ok(false);
                 };
                 validate_cached_base(&fs::symlink_metadata(&rootfs)?)?;
-                if shared.base_image_digest(&rootfs)? != *digest {
+                if super::super::firecracker_image::image_digest(&rootfs)? != *digest {
                     return Ok(false);
                 }
                 let cached = cache_base_image(&shared.config, &rootfs, digest)?;
@@ -1495,12 +1463,7 @@ impl FirecrackerSandboxBackend {
             let capture = open_capture_manifest(&shared.config, &manifest)?;
             let digest = manifest.metadata.base_image_sha256;
             let image = cache_base_image(&shared.config, &capture.base_image, &digest)?;
-            let identity = base_image_identity(&image)?;
-            shared
-                .base_image_digests
-                .lock()
-                .expect("image digest cache poisoned")
-                .insert(identity, digest);
+            super::super::firecracker_image::record_image_digest(&File::open(&image)?, &digest)?;
             Ok::<_, anyhow::Error>((Arc::new(capture), image))
         })
         .await
@@ -1814,7 +1777,7 @@ pub(super) async fn snapshot_filesystem(
                     },
                     key: new_capture_key(),
                     sandbox_id: request.sandbox_id,
-                    base_image_sha256: capture_shared.base_image_digest(
+                    base_image_sha256: super::super::firecracker_image::image_digest(
                         &jail_root(&capture_shared.config, &source_for_capture.machine_id)
                             .join("rootfs.ext4"),
                     )?,
@@ -1921,6 +1884,7 @@ fn prepare_imported_base(
         super::super::firecracker_image::sha256_hex_of_file(target)? == digest,
         "filesystem import base image does not match"
     );
+    super::super::firecracker_image::record_image_digest(&File::open(target)?, digest)?;
     fs::set_permissions(target, Permissions::from_mode(0o444))?;
     cache_base_image(config, target, digest)?;
     fs::remove_file(target)?;

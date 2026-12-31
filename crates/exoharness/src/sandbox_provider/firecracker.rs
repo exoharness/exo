@@ -1080,8 +1080,6 @@ impl Drop for MachineCapacityReservation {
     }
 }
 
-type ImageIdentity = (u64, u64, u64, i64, i64);
-
 struct Shared {
     config: FirecrackerConfig,
     host_fingerprint: FirecrackerHostFingerprint,
@@ -1096,7 +1094,6 @@ struct Shared {
     lifecycle_locks: MachineLifecycleLocks,
     capacity_gate: Mutex<()>,
     starting_machines: Arc<StdMutex<HashSet<String>>>,
-    base_image_digests: StdMutex<HashMap<ImageIdentity, String>>,
     filesystem_disks: StdMutex<HashMap<SandboxId, Arc<filesystem::AttachedDisks>>>,
     active_filesystem_disks: StdMutex<HashMap<String, Arc<filesystem::AttachedDisks>>>,
     uncommitted_allocations: StdMutex<HashMap<String, Weak<AllocationClaim>>>,
@@ -1481,7 +1478,6 @@ impl FirecrackerSandboxBackend {
                 lifecycle_locks: MachineLifecycleLocks::default(),
                 capacity_gate: Mutex::new(()),
                 starting_machines: Arc::new(StdMutex::new(HashSet::new())),
-                base_image_digests: StdMutex::new(HashMap::new()),
                 filesystem_disks: StdMutex::new(HashMap::new()),
                 active_filesystem_disks: StdMutex::new(HashMap::new()),
                 uncommitted_allocations: StdMutex::default(),
@@ -1615,6 +1611,15 @@ impl FirecrackerSandboxBackend {
         )
         .await?;
         request.spec.image = image.to_string_lossy().into_owned();
+        // Only warm sandboxes can be captured. Hash a new image now, so the first capture
+        // does not have to.
+        if request.lifecycle.idle_ttl.is_some() {
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = super::firecracker_image::image_digest(&image) {
+                    tracing::warn!(image = %image.display(), %error, "hashing Firecracker image failed");
+                }
+            });
+        }
         Ok(request)
     }
 

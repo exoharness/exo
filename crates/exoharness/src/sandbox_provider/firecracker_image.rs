@@ -15,6 +15,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime};
 
@@ -741,10 +742,85 @@ fn validate_cached_blob(path: &Path, descriptor: &OciDescriptor) -> Result<()> {
 }
 
 pub(super) fn sha256_hex_of_file(path: &Path) -> Result<String> {
-    let mut input = File::open(path)?;
-    let mut hasher = Sha256::new();
-    io::copy(&mut input, &mut hasher)?;
-    Ok(format!("{:x}", hasher.finalize()))
+    hash_file(&File::open(path)?)
+}
+
+fn hash_file(mut input: &File) -> Result<String> {
+    // sha2 has no hardware SHA-256 on arm64 without its assembly feature. ring always does.
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => hasher.update(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(hasher
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+const IMAGE_DIGEST_ATTRIBUTE: &str = "user.exo.sha256";
+
+/// Returns the SHA-256 of a cached image. The digest is stored on the file itself, so every
+/// hard link to the image shares it and it survives restarts.
+pub(super) fn image_digest(path: &Path) -> Result<String> {
+    // Callers that need a digest being computed wait for it instead of hashing again.
+    static HASHING: Mutex<()> = Mutex::new(());
+    let file = File::open(path)?;
+    if let Some(digest) = recorded_image_digest(&file)? {
+        return Ok(digest);
+    }
+    let _hashing = HASHING.lock().expect("image hashing lock poisoned");
+    if let Some(digest) = recorded_image_digest(&file)? {
+        return Ok(digest);
+    }
+    let digest = hash_file(&file)?;
+    record_image_digest(&file, &digest)?;
+    Ok(digest)
+}
+
+pub(super) fn record_image_digest(file: &File, digest: &str) -> Result<()> {
+    let value = format!("{}{digest}", image_version(file)?);
+    rustix::fs::fsetxattr(
+        file,
+        IMAGE_DIGEST_ATTRIBUTE,
+        value.as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )
+    .context("recording image digest")
+}
+
+fn recorded_image_digest(file: &File) -> Result<Option<String>> {
+    let mut value = [0; 256];
+    let length = match rustix::fs::fgetxattr(file, IMAGE_DIGEST_ATTRIBUTE, &mut value) {
+        Ok(length) => length,
+        // Linux and macOS name the missing-attribute error differently.
+        #[cfg(target_os = "linux")]
+        Err(rustix::io::Errno::NODATA) => return Ok(None),
+        #[cfg(not(target_os = "linux"))]
+        Err(rustix::io::Errno::NOATTR) => return Ok(None),
+        Err(error) => return Err(error).context("reading image digest"),
+    };
+    Ok(std::str::from_utf8(&value[..length])?
+        .strip_prefix(&image_version(file)?)
+        .map(str::to_owned))
+}
+
+/// Changes when the file's contents are rewritten.
+fn image_version(file: &File) -> Result<String> {
+    let metadata = file.metadata()?;
+    Ok(format!(
+        "{}:{}:{}:",
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec()
+    ))
 }
 
 #[tracing::instrument(name = "firecracker.image.materialize", skip_all)]
@@ -1623,6 +1699,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn image_digest_is_stored_on_the_file_until_its_contents_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("rootfs.ext4");
+        fs::write(&image, b"first").unwrap();
+        let first = image_digest(&image).unwrap();
+        assert_eq!(first, format!("{:x}", Sha256::digest(b"first")));
+
+        // A stored digest is returned without reading the image again.
+        let known = "a".repeat(64);
+        record_image_digest(&File::open(&image).unwrap(), &known).unwrap();
+        let link = directory.path().join("base.ext4");
+        fs::hard_link(&image, &link).unwrap();
+        fs::set_permissions(&link, Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(image_digest(&link).unwrap(), known);
+
+        fs::set_permissions(&image, Permissions::from_mode(0o644)).unwrap();
+        fs::write(&image, b"second image").unwrap();
+        assert_eq!(
+            image_digest(&image).unwrap(),
+            format!("{:x}", Sha256::digest(b"second image"))
+        );
     }
 
     #[test]
