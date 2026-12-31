@@ -188,9 +188,6 @@ impl FirecrackerFilesystemDisk for DeviceAlias {
 }
 
 impl FirecrackerFilesystemDisk for LoopDisk {
-    fn backing_file(&self) -> Option<&Path> {
-        Some(&self.backing)
-    }
     fn device_path(&self) -> &Path {
         &self.device
     }

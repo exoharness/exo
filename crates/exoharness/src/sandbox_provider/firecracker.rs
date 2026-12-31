@@ -822,6 +822,11 @@ enum ResolvedAcquisition {
     },
 }
 
+enum MachineStart {
+    Acquire(Option<Arc<filesystem::AttachedDisks>>),
+    Restore(DiskPreparation),
+}
+
 pub(super) struct AcquisitionGuard {
     shared: Arc<Shared>,
     claim: StdMutex<Option<Arc<AllocationClaim>>>,
@@ -1987,6 +1992,7 @@ impl FirecrackerSandboxBackend {
         if self.shared.machine_teardown_pending(&target_machine_id) {
             return Err(anyhow!("Firecracker machine teardown is pending").into());
         }
+        let restoring = matches!(&launch, ResolvedAcquisition::Restore { .. });
         let (mut existing, mut fresh_disks, capacity_reservation, preparation) = match launch {
             ResolvedAcquisition::Ordinary(disks) => (
                 self.shared.load_machine_record(&target_machine_id).await?,
@@ -2157,8 +2163,11 @@ impl FirecrackerSandboxBackend {
                 &request,
                 (&target_machine_id, &spec_hash),
                 existing,
-                preparation,
-                fresh_disks,
+                if restoring {
+                    MachineStart::Restore(preparation)
+                } else {
+                    MachineStart::Acquire(fresh_disks)
+                },
                 acquisition,
             )
             .await?;
@@ -3050,10 +3059,14 @@ impl Shared {
         request: &FirecrackerRequest,
         (machine_id, spec_hash): (&str, &str),
         existing: Option<MachineRecord>,
-        preparation: DiskPreparation,
-        fresh_disks: Option<Arc<filesystem::AttachedDisks>>,
+        start: MachineStart,
         acquisition: &AcquisitionGuard,
     ) -> SandboxResult<Machine> {
+        let restoring = matches!(&start, MachineStart::Restore(_));
+        let (fresh_disks, preparation) = match start {
+            MachineStart::Acquire(disks) => (disks, DiskPreparation::Fresh),
+            MachineStart::Restore(preparation) => (None, preparation),
+        };
         let resources = request.spec.resources.unwrap_or_default();
         let runtime = existing
             .as_ref()
@@ -3068,9 +3081,7 @@ impl Shared {
         let reusing_existing_machine = existing
             .as_ref()
             .is_some_and(|record| record.spec_hash == spec_hash && record.runtime == runtime);
-        if !acquisition.is_armed()
-            && let Some(record) = existing.as_ref()
-        {
+        if !restoring && let Some(record) = existing.as_ref() {
             if !reusing_existing_machine {
                 record.validate_replacement()?;
                 self.cleanup_machine(machine_id, true).await?;
@@ -3166,12 +3177,12 @@ impl Shared {
                 record
             }
         };
-        let preparation =
-            if !acquisition.is_armed() && reusing_existing_machine && record.has_external_disks() {
-                DiskPreparation::Restart
-            } else {
-                preparation
-            };
+        let restarting = !restoring && reusing_existing_machine;
+        let preparation = if restarting && record.has_external_disks() {
+            DiskPreparation::Restart
+        } else {
+            preparation
+        };
         let machine = machine_from_record(&self.config, record);
         let ready = async {
             let readiness = self
@@ -3218,8 +3229,7 @@ impl Shared {
         }
         .await;
         if let Err(error) = ready {
-            if !acquisition.is_armed()
-                && let Err(cleanup_error) = self.cleanup_machine(machine_id, false).await
+            if restarting && let Err(cleanup_error) = self.cleanup_machine(machine_id, false).await
             {
                 tracing::warn!(%cleanup_error, machine_id, "failed cleaning up unsuccessful Firecracker restart");
             }
@@ -5776,7 +5786,7 @@ fn validate_local_disks(
 ) -> Result<()> {
     use filesystem::DiskRole;
 
-    for role in filesystem::disk_roles(record.workspace_id.is_some(), record.resource_paths.len()) {
+    for role in DiskRole::ordered(record.workspace_id.is_some(), record.resource_paths.len()) {
         if record.is_external_disk(role) {
             continue;
         }
@@ -6076,7 +6086,7 @@ fn firecracker_vm_configuration(
     let resource_slots = resource_slot_count(config, record, request.spec.mounts.len());
     // Writeback turns guest virtio-blk FLUSH into fsync on the backing disk.
     // https://github.com/firecracker-microvm/firecracker/blob/main/docs/api_requests/block-caching.md#writeback-mode
-    for role in filesystem::disk_roles(record.workspace_id.is_some(), resource_slots) {
+    for role in filesystem::DiskRole::ordered(record.workspace_id.is_some(), resource_slots) {
         let (drive_id, read_only) = match role {
             filesystem::DiskRole::Overlay => ("overlay".into(), false),
             filesystem::DiskRole::Workspace => ("workspace".into(), false),

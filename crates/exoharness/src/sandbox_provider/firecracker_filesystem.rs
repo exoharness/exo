@@ -1,7 +1,6 @@
 use super::*;
 use futures::StreamExt;
 use std::collections::BTreeMap;
-use std::os::unix::fs::OpenOptionsExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 static CLAIMED_DEVICES: std::sync::LazyLock<StdMutex<HashSet<(u64, u64)>>> =
@@ -97,9 +96,6 @@ impl FirecrackerDiskCapture {
 pub trait FirecrackerFilesystemDisk: Send + Sync {
     fn device_path(&self) -> &Path;
     fn capacity_bytes(&self) -> u64;
-    fn backing_file(&self) -> Option<&Path> {
-        None
-    }
     fn restored_from(&self) -> Option<&FirecrackerProviderSnapshot> {
         None
     }
@@ -184,7 +180,7 @@ impl AttachedDisks {
 
     pub(super) fn validate(&self, root: &Path) -> Result<()> {
         for disk in &self.disks {
-            disk.validate(&root.join(disk.role.file_name(false)))?;
+            disk.validate(root)?;
         }
         Ok(())
     }
@@ -214,7 +210,6 @@ struct AttachedDisk {
     device_number: u64,
     sequence: u64,
     capacity: u64,
-    backing: Option<(PathBuf, u64, u64)>,
     owner: Arc<dyn FirecrackerFilesystemDisk>,
 }
 
@@ -249,17 +244,6 @@ impl AttachedDisk {
             ),
             "external filesystem capacity differs from the snapshot"
         );
-        let backing = owner
-            .backing_file()
-            .map(|path| {
-                let metadata = fs::symlink_metadata(path)?;
-                ensure!(
-                    metadata.is_file() && metadata.len() == capacity,
-                    "external filesystem backing size mismatch"
-                );
-                Ok((path.to_owned(), metadata.dev(), metadata.ino()))
-            })
-            .transpose()?;
         let mut device = File::open(owner.device_path())?;
         let metadata = device.metadata()?;
         ensure!(
@@ -278,30 +262,16 @@ impl AttachedDisk {
             sequence: disk_sequence(&device)?,
             device: StdMutex::new(Some(device)),
             capacity,
-            backing,
         })
     }
 
     fn install(&self, root: &Path, uid: u32) -> Result<()> {
-        let jailed = root.join(self.role.file_name(false));
-        if let Some((backing, device, inode)) = &self.backing {
-            fs::hard_link(backing, &jailed)?;
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&jailed)?;
-            let metadata = file.metadata()?;
-            self.validate_backing(&metadata, *device, *inode)?;
-            if metadata.mode() & 0o7777 != 0o600 {
-                file.set_permissions(Permissions::from_mode(0o600))?;
-            }
-        }
         install_block_device(
             self.owner.device_path(),
             &root.join(self.role.file_name(true)),
             uid,
         )?;
-        self.validate(&jailed)
+        self.validate(root)
     }
 
     fn validate_device(&self, mut device: &File) -> Result<()> {
@@ -349,17 +319,7 @@ impl AttachedDisk {
         })
     }
 
-    fn validate_backing(&self, metadata: &fs::Metadata, device: u64, inode: u64) -> Result<()> {
-        ensure!(
-            metadata.is_file()
-                && (metadata.dev(), metadata.ino(), metadata.len())
-                    == (device, inode, self.capacity),
-            "external filesystem backing was replaced"
-        );
-        Ok(())
-    }
-
-    fn validate(&self, jailed: &Path) -> Result<()> {
+    fn validate(&self, root: &Path) -> Result<()> {
         ensure!(
             self.device
                 .lock()
@@ -367,18 +327,11 @@ impl AttachedDisk {
                 .is_some(),
             "external block device was detached"
         );
-        if let Some((backing, device, inode)) = &self.backing {
-            for path in [backing.as_path(), jailed] {
-                self.validate_backing(&fs::symlink_metadata(path)?, *device, *inode)?;
-            }
-        }
         ensure!(
             fs::metadata(self.owner.device_path())?.rdev() == self.device_number,
             "external block device generation changed"
         );
-        self.validate_device(&File::open(
-            jailed.with_file_name(self.role.file_name(true)),
-        )?)
+        self.validate_device(&File::open(root.join(self.role.file_name(true)))?)
     }
 
     fn detach(&self, flush: bool) {
@@ -411,7 +364,7 @@ impl Shared {
                 "fresh external filesystem disks require a warm sandbox"
             );
             ensure!(
-                disks.disks.iter().all(|disk| disk_roles(
+                disks.disks.iter().all(|disk| DiskRole::ordered(
                     !request.spec.durable_file_systems.is_empty(),
                     request.spec.mounts.len(),
                 )
@@ -567,7 +520,7 @@ impl FilesystemLayout {
     }
 
     fn disk_roles(&self) -> impl Iterator<Item = DiskRole> + Clone + use<> {
-        disk_roles(!self.workspaces.is_empty(), self.mounts.len())
+        DiskRole::ordered(!self.workspaces.is_empty(), self.mounts.len())
     }
 
     fn sync_paths(&self) -> impl Iterator<Item = &str> {
@@ -615,6 +568,13 @@ pub enum DiskRole {
 }
 
 impl DiskRole {
+    /// Iterate over writable drives in their Firecracker attachment order.
+    pub fn ordered(workspace: bool, resources: usize) -> impl Iterator<Item = Self> + Clone {
+        std::iter::once(Self::Overlay)
+            .chain(workspace.then_some(Self::Workspace))
+            .chain((0..resources).map(Self::Resource))
+    }
+
     pub(super) fn file_name(self, external: bool) -> String {
         let extension = if external { "block" } else { "ext4" };
         match self {
@@ -623,15 +583,6 @@ impl DiskRole {
             Self::Resource(index) => format!("resource-{index}.{extension}"),
         }
     }
-}
-
-pub(super) fn disk_roles(
-    workspace: bool,
-    resources: usize,
-) -> impl Iterator<Item = DiskRole> + Clone {
-    std::iter::once(DiskRole::Overlay)
-        .chain(workspace.then_some(DiskRole::Workspace))
-        .chain((0..resources).map(DiskRole::Resource))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2261,7 +2212,7 @@ fn install_disks(
 ) -> Result<InstalledDisks> {
     let root = jail_root(config, &record.machine_id);
     fs::create_dir_all(&root)?;
-    let roles = disk_roles(
+    let roles = DiskRole::ordered(
         !template && record.workspace_id.is_some(),
         if template {
             0
