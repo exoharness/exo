@@ -1034,16 +1034,7 @@ async fn external_workspace_growth_uses_the_device_and_preserves_sparse_backing(
         let timeout =
             Duration::from_millis(FirecrackerTimeouts::default().guest_request_timeout_ms);
         install_block_device(&other.device, &node, 65534)?;
-        assert!(
-            grow_workspace(
-                &disk.backing,
-                size,
-                65534,
-                Some((size / 2, &identity)),
-                timeout
-            )
-            .is_err()
-        );
+        assert!(grow_external_workspace(&node, &identity, size / 2, size, 65534, timeout).is_err());
         fs::remove_file(&node)?;
         install_block_device(&disk.device, &node, 65534)?;
         assert_error_contains(
@@ -1057,13 +1048,7 @@ async fn external_workspace_growth_uses_the_device_and_preserves_sparse_backing(
             ),
             "timed out",
         )?;
-        grow_workspace(
-            &disk.backing,
-            size,
-            65534,
-            Some((size / 2, &identity)),
-            timeout,
-        )?;
+        grow_external_workspace(&node, &identity, size / 2, size, 65534, timeout)?;
         let mut count = [0; 4];
         File::open(&disk.device)?.read_exact_at(&mut count, 1028)?;
         assert_eq!(u64::from(u32::from_le_bytes(count)) * 4096, size);

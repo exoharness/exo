@@ -2152,51 +2152,63 @@ async fn workspace_tool_output(
 }
 
 #[cfg(target_os = "linux")]
-fn grow_workspace(
-    path: &Path,
+fn grow_local_workspace(path: &Path, size: u64, uid: u32, timeout: Duration) -> Result<()> {
+    if fs::metadata(path)?.len() >= size {
+        return Ok(());
+    }
+    let disk = OpenOptions::new().read(true).write(true).open(path)?;
+    chown(path, Some(uid), Some(uid))?;
+    resize_workspace(&disk, Some(size), uid, timeout)
+}
+
+#[cfg(target_os = "linux")]
+fn grow_external_workspace(
+    device: &Path,
+    identity: &AttachedDisk,
+    original: u64,
     size: u64,
     uid: u32,
-    external: Option<(u64, &AttachedDisk)>,
     timeout: Duration,
 ) -> Result<()> {
-    let device;
-    let path = if let Some((original, identity)) = external {
-        let capacity = identity.capacity;
-        ensure!(
-            capacity == size.max(original),
-            "external workspace has the wrong capacity"
-        );
-        if capacity == original {
-            return Ok(());
-        }
-        device = path.with_file_name(DiskRole::Workspace.file_name(true));
-        device.as_path()
-    } else {
-        if fs::metadata(path)?.len() >= size {
-            return Ok(());
-        }
-        path
-    };
-    let disk = OpenOptions::new().read(true).write(true).open(path)?;
-    if let Some((_, identity)) = external {
-        identity.validate_device(&disk)?;
+    ensure!(
+        identity.capacity == size.max(original),
+        "external workspace has the wrong capacity"
+    );
+    if identity.capacity == original {
+        return Ok(());
     }
-    // The parsers operate on guest-controlled data. Give the VM's unprivileged
-    // UID access to this copy via an open descriptor, leaving the parent private.
-    chown(path, Some(uid), Some(uid))?;
-    run_workspace_tool(&disk, uid, "e2fsck", &["-pf"], &[0, 1], timeout)?;
-    if external.is_none() {
+    let disk = OpenOptions::new().read(true).write(true).open(device)?;
+    identity.validate_device(&disk)?;
+    resize_workspace(&disk, None, uid, timeout)
+}
+
+#[cfg(target_os = "linux")]
+fn resize_workspace(
+    disk: &File,
+    local_size: Option<u64>,
+    uid: u32,
+    timeout: Duration,
+) -> Result<()> {
+    // The parsers use an open descriptor under the VM's unprivileged UID.
+    run_workspace_tool(disk, uid, "e2fsck", &["-pf"], &[0, 1], timeout)?;
+    if let Some(size) = local_size {
         disk.set_len(size)?;
     }
-    run_workspace_tool(&disk, uid, "resize2fs", &[], &[0], timeout)
+    run_workspace_tool(disk, uid, "resize2fs", &[], &[0], timeout)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn grow_workspace(
-    _path: &Path,
+fn grow_local_workspace(_path: &Path, _size: u64, _uid: u32, _timeout: Duration) -> Result<()> {
+    bail!("Firecracker workspace growth requires Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn grow_external_workspace(
+    _device: &Path,
+    _identity: &AttachedDisk,
+    _original: u64,
     _size: u64,
     _uid: u32,
-    _external: Option<(u64, &AttachedDisk)>,
     _timeout: Duration,
 ) -> Result<()> {
     bail!("Firecracker workspace growth requires Linux")
@@ -2275,13 +2287,19 @@ fn install_disks(
         if source.role == DiskRole::Workspace
             && let Some(size) = request.spec.durable_file_systems[0].size_bytes
         {
-            grow_workspace(
-                &jailed,
-                size.get(),
-                host_uid,
-                external.map(|disk| (source.capacity_bytes, disk)),
-                Duration::from_millis(config.timeouts.guest_request_timeout_ms),
-            )?;
+            let timeout = Duration::from_millis(config.timeouts.guest_request_timeout_ms);
+            if let Some(disk) = external {
+                grow_external_workspace(
+                    &root.join(source.role.file_name(true)),
+                    disk,
+                    source.capacity_bytes,
+                    size.get(),
+                    host_uid,
+                    timeout,
+                )?;
+            } else {
+                grow_local_workspace(&jailed, size.get(), host_uid, timeout)?;
+            }
         }
         if external.is_none() {
             File::open(&jailed)?.sync_all()?;
