@@ -110,6 +110,21 @@ impl ProxySession {
         Ok(self)
     }
 
+    /// Sends each request for an intercepted HTTPS host to the URL that `route` returns.
+    /// Credentials are still authorized for `host`. The caller must trust these URLs, because
+    /// they can be private addresses or plain HTTP.
+    pub fn with_upstream(
+        mut self,
+        host: &str,
+        route: impl Fn(&EgressDestination) -> Result<reqwest::Url> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let (state, host) = self.intercepted_host(host)?;
+        state
+            .upstream_routes
+            .insert(host, (Box::new(route), upstream_client().build()?));
+        Ok(self)
+    }
+
     /// Pins a single policy-authorized hostname to private HTTPS addresses chosen
     /// by the trusted proxy authorizer. TLS still verifies the requested hostname.
     pub fn with_pinned_https_upstream(
