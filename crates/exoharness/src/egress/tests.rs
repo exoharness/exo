@@ -133,6 +133,18 @@ impl EgressCredentialResolver for TestResolver {
             .clone()
             .context("credential removed")?)
     }
+
+    async fn request_headers(
+        &self,
+        _identity: &EgressIdentity,
+        _binding_name: &str,
+        _destination: &EgressDestination,
+    ) -> Result<HeaderMap, EgressError> {
+        Ok(HeaderMap::from_iter([(
+            hyper::header::HeaderName::from_static("x-account"),
+            HeaderValue::from_static("trusted"),
+        )]))
+    }
 }
 
 struct GitResolver;
@@ -2643,6 +2655,73 @@ async fn hosted_proxy_routes_private_streams_by_session_without_dns_fallback() -
         .await?;
     assert_eq!(other.text().await?, "anonymous");
     assert_eq!(upstream.connections.load(Ordering::SeqCst), 1);
+    cancel.cancel();
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_proxy_sends_a_host_to_another_url_with_the_credentials_headers() -> Result<()> {
+    let upstream = Upstream::start().await?;
+    let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let service_url = format!("http://{}/base/", service.local_addr()?).parse()?;
+    let service = tokio::spawn(async move {
+        loop {
+            let (stream, _) = service.accept().await.unwrap();
+            tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(
+                TokioIo::new(stream),
+                service_fn(|request: Request<Incoming>| async move {
+                    let header = |name| {
+                        request
+                            .headers()
+                            .get(name)
+                            .and_then(|value: &HeaderValue| value.to_str().ok())
+                            .unwrap_or("none")
+                    };
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                        "{} {} {}",
+                        request.uri(),
+                        header("authorization"),
+                        header("x-account"),
+                    )))))
+                }),
+            ));
+        }
+    });
+    let mut authorizer = TestProxyAuthorizer::new(&upstream)?;
+    let sessions = &mut Arc::get_mut(&mut authorizer).unwrap().sessions;
+    let session = sessions
+        .remove("first")
+        .unwrap()
+        .with_upstream_url("API.test", service_url)?;
+    let placeholder = session.state.bindings[0].placeholder.clone();
+    sessions.insert("first".into(), session);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn(serve_connect_proxy(
+        listener,
+        authorizer.clone(),
+        cancel.clone(),
+    ));
+    let client = authorizer.client(address, "first")?;
+    for (key, expected) in [
+        (placeholder.as_str(), "Bearer canary-v1 trusted"),
+        ("own-key", "Bearer own-key forged"),
+    ] {
+        let response = client
+            .get("https://api.test/logs?page=1")
+            .bearer_auth(key)
+            .header("x-account", "forged")
+            .send()
+            .await?;
+        assert_eq!(
+            response.text().await?,
+            format!("/base/logs?page=1 {expected}")
+        );
+    }
+    assert_eq!(upstream.connections.load(Ordering::SeqCst), 0);
+    service.abort();
     cancel.cancel();
     server.await??;
     Ok(())

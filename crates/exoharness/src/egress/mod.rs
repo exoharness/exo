@@ -233,6 +233,7 @@ pub(crate) struct State {
     max_request_body_bytes: usize,
     clients: Mutex<HashMap<(String, u16), PooledClient>>,
     http_streams: HashMap<String, Box<HttpStreamConnector>>,
+    upstream_urls: HashMap<String, (reqwest::Url, reqwest::Client)>,
     hosts: HashSet<String>,
     network: crate::egress_credentials::NetworkPolicy,
     bindings: Vec<Binding>,
@@ -458,6 +459,7 @@ impl State {
             },
             clients: Mutex::new(HashMap::new()),
             http_streams: HashMap::new(),
+            upstream_urls: HashMap::new(),
             hosts,
             network,
             bindings,
@@ -515,7 +517,7 @@ impl State {
         mut request: Request<Incoming>,
         sni: Option<&str>,
     ) -> Result<Response<ProxyBody>, EgressError> {
-        let (destination, url) = self.destination(&request, sni)?;
+        let (destination, mut url) = self.destination(&request, sni)?;
         let validated_body = if let Some(validator) = &self.request_validator {
             let body = self.read_request_body(request.body_mut()).await?;
             validator.validate_request(&destination, request.headers(), &body)?;
@@ -532,7 +534,19 @@ impl State {
                 }
                 HttpUpstream::Stream(connect.as_ref())
             }
-            None => HttpUpstream::Network(self.client(&destination.host, destination.port).await?),
+            None => HttpUpstream::Network(match self.upstream_urls.get(&destination.host) {
+                Some((upstream, client)) => {
+                    url = format!(
+                        "{}{}",
+                        upstream.as_str().trim_end_matches('/'),
+                        destination.path
+                    )
+                    .parse()
+                    .context("invalid upstream URL")?;
+                    client.clone()
+                }
+                None => self.client(&destination.host, destination.port).await?,
+            }),
         };
         let original_headers = headers.clone();
         let credentials = crate::egress_credentials::rewrite_headers(
@@ -667,11 +681,7 @@ impl State {
         {
             return Ok(cached.client.clone());
         }
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .resolve_to_addrs(host, &upstream.addresses);
+        let mut builder = upstream_client().resolve_to_addrs(host, &upstream.addresses);
         if let Some(certificate) = upstream.root_certificate {
             builder = builder.add_root_certificate(certificate);
         }
@@ -685,6 +695,13 @@ impl State {
         );
         Ok(client)
     }
+}
+
+fn upstream_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
 }
 
 async fn relay(
@@ -1278,6 +1295,20 @@ impl EgressCredentialResolver for TimedResolver<'_> {
         tokio::time::timeout(IO_TIMEOUT, self.0.resolve(identity, name, destination))
             .await
             .context("credential resolution timed out")?
+    }
+
+    async fn request_headers(
+        &self,
+        identity: &EgressIdentity,
+        name: &str,
+        destination: &EgressDestination,
+    ) -> Result<HeaderMap, EgressError> {
+        tokio::time::timeout(
+            IO_TIMEOUT,
+            self.0.request_headers(identity, name, destination),
+        )
+        .await
+        .context("credential header resolution timed out")?
     }
 }
 
