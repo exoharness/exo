@@ -397,7 +397,7 @@ Pass the snapshot for a restore. Every incomplete disk needs a binding. A comple
 disk can use a local file or a device. The immutable base stays a cached local file.
 The leased snapshot view identifies each disk by role.
 
-Exo checks device capacity, generation, and optional backing-file identity.
+Exo checks device capacity and generation.
 Dropping the registration prevents future allocations from using it. Running
 VMs keep their owners until termination. Call `shutdown_external_filesystems`
 before dropping the controller. If device ownership is lost, recover the VM
@@ -412,8 +412,9 @@ aborts provider work if any disk fails. The caller publishes a durable checkpoin
 once every dependency is available on another worker. Incomplete captures use
 `firecracker-lazy-filesystem-ref-v1`. Sparse ranges may refer to data in the
 authenticated parent.
-RAM capture and forks reject external disks. `link_cached_filesystem_base`
-pins an immutable cached base into private staging.
+RAM capture and forks reject external disks.
+`link_cached_filesystem_base_from_image` pins an immutable cached base into
+private staging.
 
 RAM templates, filesystem captures, and retained snapshot memory share a budget
 under each `state_root`, configured with `FirecrackerConfig::snapshot_budget_bytes`
