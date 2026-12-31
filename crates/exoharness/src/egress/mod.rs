@@ -534,6 +534,9 @@ impl State {
                 if sni.is_none() {
                     return Err(anyhow!("private HTTP streams require HTTPS").into());
                 }
+                if let Some((route, _)) = self.upstream_routes.get(&destination.host) {
+                    url = route(&destination)?;
+                }
                 HttpUpstream::Stream(connect.as_ref())
             }
             None => HttpUpstream::Network(match self.upstream_routes.get(&destination.host) {
