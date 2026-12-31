@@ -2156,7 +2156,9 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
     let result = async {
         let mut first = native_request(&config, "repo-first", &image)?;
         add_local_resource(&mut first)?;
-        let second = native_request(&config, "repo-second", &image)?;
+        let mut second = native_request(&config, "repo-second", &image)?;
+        first.spec.mounts[0].guest_path = "/workspace/repo".into();
+        second.spec.mounts[0].guest_path = "/workspace/repo".into();
         let size = gib_bytes(config.workspace_size_gib, "workspace")?;
         first.spec.durable_file_systems[0].size_bytes = NonZeroU64::new(size);
         let seed = first.spec.mounts[0].host_path.join("volume.ext4");
@@ -2198,10 +2200,10 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         let b = backend.acquire(second).await?;
         drop((first_binding, second_binding));
         assert_eq!(shell(&a, "cat /workspace/existing").await?, "existing");
-        shell(&a, "test ! -e /repo/proof && printf first > /repo/proof && printf local > /workspace/proof && printf resource > /local/proof && sync").await?;
-        shell(&b, "test ! -e /repo/proof && printf second > /repo/proof").await?;
-        assert_eq!(shell(&a, "cat /repo/proof").await?, "first");
-        assert_eq!(shell(&b, "cat /repo/proof").await?, "second");
+        shell(&a, "test ! -e /workspace/repo/proof && printf first > /workspace/repo/proof && printf local > /workspace/proof && printf resource > /local/proof && sync").await?;
+        shell(&b, "test ! -e /workspace/repo/proof && printf second > /workspace/repo/proof").await?;
+        assert_eq!(shell(&a, "cat /workspace/repo/proof").await?, "first");
+        assert_eq!(shell(&b, "cat /workspace/repo/proof").await?, "second");
         let (a_capture, b_capture) = tokio::join!(
             a.snapshot(SnapshotKind::Filesystem),
             b.snapshot(SnapshotKind::Filesystem),
@@ -2249,7 +2251,7 @@ async fn native_external_repo_clones_keep_local_workspaces() -> Result<()> {
         assert!(disk.is_file());
         assert!(backend.reclaim_suspended_workspace(&first.sandbox_id, snapshot).await?);
         assert!(!disk.exists());
-        assert_eq!(shell(&b, "cat /repo/proof").await?, "second");
+        assert_eq!(shell(&b, "cat /workspace/repo/proof").await?, "second");
         Ok::<_, anyhow::Error>(())
     }.await;
     let cleanup = backend.terminate_all().await;

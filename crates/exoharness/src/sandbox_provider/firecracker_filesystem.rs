@@ -642,16 +642,68 @@ struct DiskManifest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct FilesystemManifestMetadata {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    resource_grant: Option<SandboxResourceShape>,
+#[serde(try_from = "FilesystemPurposeFields", into = "FilesystemPurposeFields")]
+enum FilesystemPurpose {
+    Checkpoint { original_key: Option<String> },
+    Template,
+    PreparedFork,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct FilesystemPurposeFields {
     template: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     prepared_fork: bool,
-    key: String,
-    // Imports get a new local key. Recovery still identifies the original checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     original_checkpoint_key: Option<String>,
+}
+
+impl TryFrom<FilesystemPurposeFields> for FilesystemPurpose {
+    type Error = anyhow::Error;
+
+    fn try_from(fields: FilesystemPurposeFields) -> Result<Self> {
+        if let Some(key) = &fields.original_checkpoint_key {
+            validate_snapshot_key(key)?;
+        }
+        match (
+            fields.template,
+            fields.prepared_fork,
+            fields.original_checkpoint_key,
+        ) {
+            (false, false, original_key) => Ok(Self::Checkpoint { original_key }),
+            (true, false, _) => Ok(Self::Template),
+            (false, true, None) => Ok(Self::PreparedFork),
+            _ => bail!("invalid prepared filesystem purpose"),
+        }
+    }
+}
+
+impl From<FilesystemPurpose> for FilesystemPurposeFields {
+    fn from(purpose: FilesystemPurpose) -> Self {
+        match purpose {
+            FilesystemPurpose::Checkpoint { original_key } => Self {
+                original_checkpoint_key: original_key,
+                ..Self::default()
+            },
+            FilesystemPurpose::Template => Self {
+                template: true,
+                ..Self::default()
+            },
+            FilesystemPurpose::PreparedFork => Self {
+                prepared_fork: true,
+                ..Self::default()
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FilesystemManifestMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resource_grant: Option<SandboxResourceShape>,
+    #[serde(flatten)]
+    purpose: FilesystemPurpose,
+    key: String,
     sandbox_id: SandboxId,
     base_image_sha256: String,
     layout: FilesystemLayout,
@@ -719,9 +771,6 @@ impl FilesystemManifest {
             validate_resource_shape(grant)?;
         }
         validate_snapshot_key(&metadata.key)?;
-        if let Some(key) = &metadata.original_checkpoint_key {
-            validate_snapshot_key(key)?;
-        }
         validate_snapshot_key(&metadata.base_image_sha256)?;
         let layout = &metadata.layout;
         ensure!(
@@ -743,7 +792,7 @@ impl FilesystemManifest {
         for ((role, capacity), capture) in roles.zip(disk_sizes).zip(disk_captures) {
             capture.validate()?;
             ensure!(
-                !metadata.template || capture.is_complete(),
+                !matches!(metadata.purpose, FilesystemPurpose::Template) || capture.is_complete(),
                 "filesystem templates require complete local disk captures"
             );
             disks.push(DiskManifest {
@@ -1045,17 +1094,8 @@ fn remove_workspace_disk(path: &Path, source: Option<&WorkspaceSource>) -> Resul
 }
 
 impl FirecrackerSandboxBackend {
-    /// Pin an immutable cached base into the caller's private staging directory.
-    pub async fn link_cached_filesystem_base(
-        &self,
-        payload: SnapshotPayload,
-        destination: PathBuf,
-    ) -> Result<bool> {
-        self.link_cached_filesystem_base_from_image(payload, None, destination)
-            .await
-    }
-
-    /// Also try the locally materialized pinned image, verifying its exact disk digest.
+    /// Pin the cached base to the staging directory, falling back to the exact
+    /// digest of a locally materialized pinned image when available.
     pub async fn link_cached_filesystem_base_from_image(
         &self,
         payload: SnapshotPayload,
@@ -1111,7 +1151,8 @@ impl FirecrackerSandboxBackend {
             .transpose()?;
         if let Some(manifest) = &manifest {
             ensure!(
-                manifest.metadata.sandbox_id == sandbox_id && !manifest.metadata.template,
+                manifest.metadata.sandbox_id == sandbox_id
+                    && !matches!(manifest.metadata.purpose, FilesystemPurpose::Template),
                 "external filesystem disks belong to another sandbox"
             );
             ensure!(
@@ -1264,9 +1305,10 @@ impl FirecrackerSandboxBackend {
     ) -> crate::SandboxResult<SnapshotPayload> {
         let mut manifest = FilesystemManifest::from_payload(&payload)?;
         if sandbox_id == manifest.metadata.sandbox_id
-            || manifest.metadata.template
-            || manifest.metadata.prepared_fork
-            || manifest.metadata.original_checkpoint_key.is_some()
+            || !matches!(
+                manifest.metadata.purpose,
+                FilesystemPurpose::Checkpoint { original_key: None }
+            )
             || manifest.metadata.source_workspace.is_some()
             || !manifest.complete()
         {
@@ -1276,7 +1318,7 @@ impl FirecrackerSandboxBackend {
             .into());
         }
         manifest.metadata.sandbox_id = sandbox_id;
-        manifest.metadata.prepared_fork = true;
+        manifest.metadata.purpose = FilesystemPurpose::PreparedFork;
         manifest.metadata.resource_grant = None;
         self.import_filesystem_disks(manifest, base_image, disks)
             .await
@@ -1309,11 +1351,8 @@ impl FirecrackerSandboxBackend {
         let config = self.shared.config.clone();
         tokio::task::spawn_blocking(move || {
             let previous_key = std::mem::replace(&mut manifest.metadata.key, new_capture_key());
-            if !manifest.metadata.prepared_fork {
-                manifest
-                    .metadata
-                    .original_checkpoint_key
-                    .get_or_insert(previous_key);
+            if let FilesystemPurpose::Checkpoint { original_key } = &mut manifest.metadata.purpose {
+                original_key.get_or_insert(previous_key);
             }
             manifest.metadata.source_workspace = None;
             let (temporary, _staging_lease) = manifest.staging_directory(&config)?;
@@ -1365,7 +1404,9 @@ impl FirecrackerSandboxBackend {
                     copy_sparse_reflink(&file, &temporary.path().join(name))?;
                 }
             }
-            if manifest.metadata.template && !manifest.complete() {
+            if matches!(manifest.metadata.purpose, FilesystemPurpose::Template)
+                && !manifest.complete()
+            {
                 return Err(
                     anyhow!("filesystem templates require complete local disk captures").into(),
                 );
@@ -1446,7 +1487,7 @@ impl FirecrackerSandboxBackend {
         if request.lifecycle.idle_ttl.is_none() {
             return Err(anyhow::anyhow!("filesystem restore requires a warm sandbox").into());
         }
-        let prepared_fork = manifest.metadata.prepared_fork;
+        let prepared_fork = matches!(manifest.metadata.purpose, FilesystemPurpose::PreparedFork);
         if prepared_fork
             && (manifest.metadata.sandbox_id != request.sandbox_id
                 || request.provider_state.is_some())
@@ -1478,7 +1519,7 @@ impl FirecrackerSandboxBackend {
                 anyhow::anyhow!("external disks belong to another filesystem snapshot").into(),
             );
         }
-        let template = manifest.metadata.template;
+        let template = matches!(manifest.metadata.purpose, FilesystemPurpose::Template);
         if !((template
             && manifest.metadata.layout.workdir == request.spec.default_workdir
             && manifest.metadata.layout.mounts.is_empty()
@@ -1491,12 +1532,13 @@ impl FirecrackerSandboxBackend {
         let mut resolved = prepare_request(request)?;
         validate_resource_shape(resolved.spec.resources.unwrap_or_default())?;
         let resource_grant = manifest.metadata.resource_grant;
-        let checkpoint_key = manifest
-            .metadata
-            .original_checkpoint_key
-            .as_ref()
-            .unwrap_or(&manifest.metadata.key)
-            .clone();
+        let checkpoint_key = match &manifest.metadata.purpose {
+            FilesystemPurpose::Checkpoint {
+                original_key: Some(key),
+            } => key,
+            _ => &manifest.metadata.key,
+        }
+        .clone();
         let shared = Arc::clone(&self.shared);
         let (capture, image) = tokio::task::spawn_blocking(move || {
             let capture = open_capture_manifest(&shared.config, &manifest)?;
@@ -1814,10 +1856,12 @@ pub(super) async fn snapshot_filesystem(
             Ok::<_, anyhow::Error>(FilesystemManifest {
                 metadata: FilesystemManifestMetadata {
                     resource_grant: source_for_capture.live_resource_grant()?,
-                    template,
-                    prepared_fork: false,
+                    purpose: if template {
+                        FilesystemPurpose::Template
+                    } else {
+                        FilesystemPurpose::Checkpoint { original_key: None }
+                    },
                     key: new_capture_key(),
-                    original_checkpoint_key: None,
                     sandbox_id: request.sandbox_id,
                     base_image_sha256: capture_shared.base_image_digest(
                         &jail_root(&capture_shared.config, &source_for_capture.machine_id)

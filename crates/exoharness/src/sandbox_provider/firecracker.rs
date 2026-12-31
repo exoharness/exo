@@ -1762,6 +1762,11 @@ impl FirecrackerSandboxBackend {
         let template_key = manifest.template_key.clone();
         let restore = async {
             manifest.validate()?;
+            if self.shared.filesystem_disks.lock().unwrap().contains_key(&request.sandbox_id) {
+                return Err(crate::SandboxFailure::InvalidRequest {
+                    message: "Firecracker memory snapshot restore does not support external filesystem disks".into(),
+                }.into());
+            }
             if request.lifecycle.idle_ttl.is_none() {
                 return Err(crate::SandboxFailure::InvalidRequest {
                     message: "Firecracker snapshot restore requires a warm sandbox lifecycle"
@@ -3983,8 +3988,13 @@ fn validate_request(mut request: FirecrackerRequest) -> Result<FirecrackerReques
         for other in &request.spec.mounts[..index] {
             crate::resources::validate_mount_overlap(&mount.guest_path, &other.guest_path)?;
         }
-        for other in &request.spec.durable_file_systems {
-            crate::resources::validate_mount_overlap(&mount.guest_path, &other.mount_path)?;
+        for workspace in &request.spec.durable_file_systems {
+            if !path
+                .strip_prefix(&workspace.mount_path)
+                .is_ok_and(|relative| !relative.as_os_str().is_empty())
+            {
+                crate::resources::validate_mount_overlap(&mount.guest_path, &workspace.mount_path)?;
+            }
         }
     }
     match request.spec.durable_file_systems.as_slice() {

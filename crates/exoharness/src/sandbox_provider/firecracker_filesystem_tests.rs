@@ -50,6 +50,44 @@ fn fixture(config: &FirecrackerConfig) -> Result<SnapshotPayload> {
 }
 
 #[test]
+fn filesystem_purpose_decodes_legacy_checkpoints_and_rejects_conflicting_flags() -> Result<()> {
+    let key = "a".repeat(64);
+    for (fields, purpose) in [
+        (
+            serde_json::json!({"template": false}),
+            FilesystemPurpose::Checkpoint { original_key: None },
+        ),
+        (
+            serde_json::json!({"template": false, "original_checkpoint_key": key}),
+            FilesystemPurpose::Checkpoint {
+                original_key: Some(key.clone()),
+            },
+        ),
+        (
+            serde_json::json!({"template": true}),
+            FilesystemPurpose::Template,
+        ),
+        (
+            serde_json::json!({"template": false, "prepared_fork": true}),
+            FilesystemPurpose::PreparedFork,
+        ),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<FilesystemPurpose>(fields.clone())?,
+            purpose
+        );
+        assert_eq!(serde_json::to_value(purpose)?, fields);
+    }
+    assert!(
+        serde_json::from_value::<FilesystemPurpose>(
+            serde_json::json!({"template": true, "prepared_fork": true})
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn duplicate_restore_destinations_are_rejected() -> Result<()> {
     let root = tempfile::tempdir()?;
     let target = root.path().join("resource.ext4");
@@ -371,8 +409,10 @@ async fn prepared_fork_imports_into_its_own_capture_namespace() -> Result<()> {
         second_manifest.directory(&config)
     );
     assert_eq!(first_manifest.metadata.sandbox_id, "first-fork");
-    assert!(first_manifest.metadata.prepared_fork);
-    assert_eq!(first_manifest.metadata.original_checkpoint_key, None);
+    assert_eq!(
+        first_manifest.metadata.purpose,
+        FilesystemPurpose::PreparedFork
+    );
     assert_eq!(first_manifest.metadata.resource_grant, None);
     backend.delete_snapshot(first).await?;
     assert_eq!(
