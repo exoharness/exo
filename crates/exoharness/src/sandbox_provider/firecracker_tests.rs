@@ -1326,7 +1326,6 @@ pub(super) fn test_shared(
         lifecycle_locks: MachineLifecycleLocks::default(),
         capacity_gate: Mutex::new(()),
         starting_machines: Arc::new(StdMutex::new(HashSet::new())),
-        base_image_digests: StdMutex::new(HashMap::new()),
         filesystem_disks: StdMutex::new(HashMap::new()),
         active_filesystem_disks: StdMutex::new(HashMap::new()),
         uncommitted_allocations: StdMutex::default(),

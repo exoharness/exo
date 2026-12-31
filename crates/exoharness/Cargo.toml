@@ -60,6 +60,7 @@ firecracker = [
   "dep:ipnet",
   "dep:libc",
   "dep:oci-client",
+  "dep:ring",
   "dep:rustix",
   "dep:sha2",
   "dep:tar",
@@ -109,6 +110,7 @@ oci-client = { workspace = true, optional = true }
 pem = { version = "4", optional = true }
 rcgen = { version = "0.14.7", features = ["x509-parser"], optional = true }
 reqwest = { workspace = true, optional = true }
+ring = { version = "0.17.14", optional = true }
 rustix = { workspace = true, optional = true, features = ["fs", "net"] }
 semver = "1"
 smolmachines = { version = "=1.40.5", optional = true }
