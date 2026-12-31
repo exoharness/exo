@@ -492,7 +492,7 @@ impl AgentState {
             } => self.process_bridge(&process_id, request),
             Request::KillProcess { process_id } => self.kill_process(&process_id),
             Request::SyncFilesystem { path } => sync_filesystem(&path),
-            Request::MountResources { mounts } => match mount_resources(mounts) {
+            Request::MountResources { mounts } => match mount_resources(mounts, None) {
                 Ok(()) => Response::ok(),
                 Err(error) => Response::error(error),
             },
@@ -1115,8 +1115,9 @@ fn initialize_guest() -> Result<(), String> {
     configure_network(&command_line)?;
     let workspace = command_line_value(&command_line, "exo_workdir")
         .unwrap_or_else(|| "/home/exo/workspace".to_string());
-    if let Some(path) = command_line_value(&command_line, "exo_workspace") {
-        mount_workspace(&path, &workspace, allow_guest_root)?;
+    let mounted_workspace = command_line_value(&command_line, "exo_workspace");
+    if let Some(path) = &mounted_workspace {
+        mount_workspace(path, &workspace, allow_guest_root)?;
     } else {
         fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
         chown(&workspace, Some(GUEST_UID), Some(GUEST_GID)).map_err(|error| error.to_string())?;
@@ -1127,7 +1128,7 @@ fn initialize_guest() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         let mounts: Vec<exo_firecracker_protocol::GuestResourceMount> =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        mount_resources(mounts)?;
+        mount_resources(mounts, mounted_workspace.as_deref().map(Path::new))?;
     }
     std::env::set_current_dir(&workspace).map_err(|error| error.to_string())?;
     Ok(())
@@ -1172,12 +1173,56 @@ fn mount_workspace(path: &str, workdir: &str, allow_guest_root: bool) -> Result<
     Ok(())
 }
 
+fn create_resource_mount_point(path: &Path, workspace: Option<&Path>) -> Result<(), String> {
+    if let Some((root, relative)) = workspace.and_then(|root| {
+        path.strip_prefix(root)
+            .ok()
+            .map(|relative| (root, relative))
+    }) {
+        let mut dir = root.to_owned();
+        if !fs::symlink_metadata(&dir)
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            return Err(format!(
+                "workspace mount is not a directory: {}",
+                dir.display()
+            ));
+        }
+        for component in relative.components() {
+            let std::path::Component::Normal(component) = component else {
+                return Err(format!("invalid resource mount path: {}", path.display()));
+            };
+            dir.push(component);
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !fs::symlink_metadata(&dir)
+                        .map_err(|error| error.to_string())?
+                        .is_dir()
+                    {
+                        return Err(format!(
+                            "resource mount path is not a directory: {}",
+                            dir.display()
+                        ));
+                    }
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(())
+    } else {
+        fs::create_dir_all(path).map_err(|error| error.to_string())
+    }
+}
+
 fn mount_resources(
     mounts: Vec<exo_firecracker_protocol::GuestResourceMount>,
+    workspace: Option<&Path>,
 ) -> Result<(), String> {
     for mount in mounts {
         wait_for_device(&mount.device)?;
-        fs::create_dir_all(&mount.path).map_err(|error| error.to_string())?;
+        create_resource_mount_point(Path::new(&mount.path), workspace)?;
         let flags =
             libc::MS_NOSUID | libc::MS_NODEV | if mount.read_only { libc::MS_RDONLY } else { 0 };
         mount_filesystem(Some(&mount.device), &mount.path, Some("ext4"), flags, None)?;

@@ -275,10 +275,13 @@ impl BridgeBackendCache {
         request: FirecrackerRequest,
     ) -> crate::SandboxResult<Arc<dyn ManagedSandboxHandle>> {
         let endpoints = request.egress_proxy;
-        let handle = backend.acquire_request(request).await?;
-        self.track_egress(backend, handle.as_ref(), endpoints)
-            .await?;
-        Ok(handle)
+        backend
+            .with_acquisition(async |acquisition| {
+                let handle = backend.acquire_raw(request, acquisition).await?;
+                self.track_egress(backend, &handle, endpoints).await?;
+                Ok(Arc::new(handle) as Arc<dyn ManagedSandboxHandle>)
+            })
+            .await
     }
 
     async fn track_egress(
@@ -396,6 +399,18 @@ pub async fn run_firecracker_bridge() -> Result<Option<i32>> {
     for (_, sender) in streams {
         if sender.send(BridgeStreamInput::Cancel).await.is_err() {
             tracing::debug!("Firecracker bridge stream already closed during shutdown");
+        }
+    }
+    let backends = backends
+        .backends
+        .lock()
+        .await
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    for backend in backends {
+        if let Err(error) = backend.shutdown_external_filesystems().await {
+            tracing::warn!(%error, "shutting down Firecracker external filesystems");
         }
     }
     Ok(None)
@@ -559,44 +574,35 @@ async fn handle_request(
                 .context("decoding Firecracker snapshot bridge payload")?;
             let backend = backends.backend(config).await?;
             let endpoints = request.egress_proxy;
-            let cleanup_request = request.sandbox.clone();
             let payload = SnapshotPayload {
                 format,
                 bytes: payload.into(),
             };
-            let filesystem = payload.format == SnapshotFormat::FirecrackerFilesystemRef;
-            let handle: Arc<dyn ManagedSandboxHandle> = if filesystem {
-                Arc::new(
-                    backend
-                        .acquire_filesystem_request(request, payload, None)
-                        .await?,
-                )
-            } else {
-                backend
-                    .acquire_from_snapshot(request.sandbox, payload)
-                    .await?
-            };
-            let connected = async {
+            let connect = async |handle: Arc<dyn ManagedSandboxHandle>| {
                 backends
                     .track_egress(&backend, handle.as_ref(), endpoints)
                     .await?;
-                backend.egress_source(handle.as_ref()).await
-            }
-            .await;
-            let source_ipv4 = match connected {
-                Ok(source) => source,
-                Err(error) => {
-                    if filesystem {
-                        return match backend.terminate(cleanup_request).await {
-                            Ok(()) => Err(error.into()),
-                            Err(cleanup) => Err(error
-                                .context(format!("filesystem restore cleanup failed: {cleanup:#}"))
-                                .into()),
-                        };
-                    }
-                    return Err(error.into());
-                }
+                let source = backend.egress_source(handle.as_ref()).await?;
+                Ok::<_, crate::SandboxError>((handle, source))
             };
+            let (handle, source_ipv4) =
+                if super::firecracker::is_filesystem_snapshot(&payload.format) {
+                    backend
+                        .with_acquisition(async |acquisition| {
+                            let handle = backend
+                                .acquire_filesystem_request(request, payload, None, acquisition)
+                                .await?;
+                            connect(Arc::new(handle)).await
+                        })
+                        .await?
+                } else {
+                    connect(
+                        backend
+                            .acquire_from_snapshot(request.sandbox, payload)
+                            .await?,
+                    )
+                    .await?
+                };
             Ok(FirecrackerBridgeResponse::Handle {
                 id: handle.id().to_string(),
                 provider_state: handle.provider_state(),

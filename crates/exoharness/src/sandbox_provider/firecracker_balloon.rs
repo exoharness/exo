@@ -434,6 +434,7 @@ mod tests {
             spec_hash: "spec".to_owned(),
             runtime,
             resource_grant: SandboxResourceShape::new(2, 4096),
+            external_disks: Vec::new(),
             resolved_image: "image".to_owned(),
             slot: 1,
             network_enabled: false,
@@ -442,6 +443,7 @@ mod tests {
             idle_ttl_seconds: None,
             snapshot_template: None,
             snapshot_network_slot: None,
+            workspace_recovery: None,
         }
     }
 

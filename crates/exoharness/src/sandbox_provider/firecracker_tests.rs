@@ -81,14 +81,14 @@ fn ordinary_launch_relinks_durable_disks_after_an_uncommitted_restore() -> Resul
     let jailed = root.path().join("workspace.ext4");
     fs::write(&durable, b"previous")?;
     fs::write(&jailed, b"restored")?;
-    link_durable_disk(&durable, &jailed, true)?;
+    link_durable_disk(&durable, &jailed, DiskPreparation::Staged)?;
     assert_eq!(fs::read(&jailed)?, b"restored");
     assert_eq!(fs::read(&durable)?, b"previous");
-    link_durable_disk(&durable, &jailed, false)?;
+    link_durable_disk(&durable, &jailed, DiskPreparation::Fresh)?;
     assert_eq!(fs::read(&jailed)?, b"previous");
     assert_eq!(fs::metadata(&durable)?.ino(), fs::metadata(&jailed)?.ino());
     fs::remove_file(&jailed)?;
-    assert!(link_durable_disk(&durable, &jailed, true).is_err());
+    assert!(link_durable_disk(&durable, &jailed, DiskPreparation::Staged).is_err());
     Ok(())
 }
 
@@ -368,8 +368,8 @@ fn validates_ext4_magic() {
 fn resource_slot_claims_are_atomic_and_owner_checked() {
     let directory = tempfile::tempdir().unwrap();
     fs::create_dir(directory.path().join("slots")).unwrap();
-    let first = allocate_resource_slot(directory.path(), "fc-first").unwrap();
-    let second = allocate_resource_slot(directory.path(), "fc-second").unwrap();
+    let (first, _) = allocate_resource_slot(directory.path(), "fc-first").unwrap();
+    let (second, _) = allocate_resource_slot(directory.path(), "fc-second").unwrap();
     assert_ne!(first, second);
     assert!(release_resource_slot(directory.path(), first, "fc-second").is_err());
     release_resource_slot(directory.path(), first, "fc-first").unwrap();
@@ -469,6 +469,7 @@ fn capacity_scan_counts_processes_instead_of_manifests() {
         spec_hash: "live".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: Vec::new(),
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -477,6 +478,7 @@ fn capacity_scan_counts_processes_instead_of_manifests() {
         idle_ttl_seconds: Some(60),
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     let dead = MachineRecord {
         machine_id: "fc-dead".to_string(),
@@ -498,12 +500,12 @@ fn capacity_scan_counts_processes_instead_of_manifests() {
 fn snapshot_resource_slots_form_a_reusable_dense_pool() {
     let directory = tempfile::tempdir().unwrap();
     fs::create_dir(directory.path().join("slots")).unwrap();
-    let first = allocate_resource_slot_from(directory.path(), "fc-first", 0).unwrap();
-    let second = allocate_resource_slot_from(directory.path(), "fc-second", 0).unwrap();
+    let (first, _) = allocate_resource_slot_from(directory.path(), "fc-first", 0).unwrap();
+    let (second, _) = allocate_resource_slot_from(directory.path(), "fc-second", 0).unwrap();
     assert_eq!(first, 0);
     assert_eq!(second, 1);
     release_resource_slot(directory.path(), first, "fc-first").unwrap();
-    let reused = allocate_resource_slot_from(directory.path(), "fc-third", 0).unwrap();
+    let (reused, _) = allocate_resource_slot_from(directory.path(), "fc-third", 0).unwrap();
     assert_eq!(reused, 0);
 }
 
@@ -516,6 +518,7 @@ fn manifest_publish_does_not_replace_an_existing_machine() {
         spec_hash: "first".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: Vec::new(),
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -524,6 +527,7 @@ fn manifest_publish_does_not_replace_an_existing_machine() {
         idle_ttl_seconds: Some(60),
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     let second = MachineRecord {
         spec_hash: "second".to_string(),
@@ -548,6 +552,7 @@ fn persisted_lease_expires_machine_after_idle_ttl() {
         spec_hash: "spec".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: Vec::new(),
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -556,6 +561,7 @@ fn persisted_lease_expires_machine_after_idle_ttl() {
         idle_ttl_seconds: Some(60),
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     write_manifest(directory.path(), &record).unwrap();
     touch_machine_lease(directory.path(), &record.machine_id).unwrap();
@@ -570,20 +576,22 @@ fn persisted_lease_expires_machine_after_idle_ttl() {
             .is_empty()
     );
     assert!(
-        !machine_lease_expired(
+        expired_machine_record(
             directory.path(),
             &record.machine_id,
             last_used + Duration::from_secs(59)
         )
         .unwrap()
+        .is_none()
     );
     assert!(
-        machine_lease_expired(
+        expired_machine_record(
             directory.path(),
             &record.machine_id,
             last_used + Duration::from_secs(60)
         )
         .unwrap()
+        .is_some()
     );
     assert_eq!(
         expired_machine_ids(directory.path(), last_used + Duration::from_secs(60)).unwrap(),
@@ -640,6 +648,7 @@ fn snapshot_gc_reaps_only_unreferenced_fork_templates() {
             spec_hash: "spec".to_string(),
             runtime: test_runtime(),
             resource_grant: None,
+            external_disks: Vec::new(),
             resolved_image: "/images/base.ext4".to_string(),
             slot: 1,
             network_enabled: false,
@@ -651,6 +660,7 @@ fn snapshot_gc_reaps_only_unreferenced_fork_templates() {
                 lifecycle: SnapshotTemplateLifecycle::Machine,
             }),
             snapshot_network_slot: Some(0),
+            workspace_recovery: None,
         },
     )
     .unwrap();
@@ -707,6 +717,7 @@ fn snapshot_gc_does_not_delete_fork_between_capture_and_manifest_publish() {
             spec_hash: "spec".to_string(),
             runtime: test_runtime(),
             resource_grant: None,
+            external_disks: Vec::new(),
             resolved_image: "/images/base.ext4".to_string(),
             slot: 1,
             network_enabled: false,
@@ -718,6 +729,7 @@ fn snapshot_gc_does_not_delete_fork_between_capture_and_manifest_publish() {
                 lifecycle: SnapshotTemplateLifecycle::Machine,
             }),
             snapshot_network_slot: Some(0),
+            workspace_recovery: None,
         },
     )
     .unwrap();
@@ -755,6 +767,7 @@ fn fork_snapshots_are_unique_per_target() {
         spec_hash: "spec".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: Vec::new(),
         resolved_image: "/images/base.ext4".to_string(),
         slot: 1,
         network_enabled: false,
@@ -766,6 +779,7 @@ fn fork_snapshots_are_unique_per_target() {
             lifecycle: SnapshotTemplateLifecycle::Machine,
         }),
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
 
     let first = fork_snapshot_template_key(&source, "fc-target-1");
@@ -787,6 +801,7 @@ fn explicit_snapshots_are_unique_and_reusable() {
         spec_hash: "spec".to_string(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: Vec::new(),
         resolved_image: "/images/base.ext4".to_string(),
         slot: 7,
         network_enabled: true,
@@ -795,6 +810,7 @@ fn explicit_snapshots_are_unique_and_reusable() {
         idle_ttl_seconds: Some(60),
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     let first_id = Uuid::from_u128(1);
     let second_id = Uuid::from_u128(2);
@@ -816,6 +832,35 @@ fn explicit_snapshots_are_unique_and_reusable() {
     assert_eq!(decoded.format_version, SNAPSHOT_FORMAT_VERSION);
     assert_eq!(decoded.source_network_slot, 7);
     validate_snapshot_key(&decoded.template_key).unwrap();
+}
+
+#[tokio::test]
+async fn ram_capture_rejects_external_disks_before_touching_the_source() -> Result<()> {
+    let fixture = DurableStopFixture::new().await?;
+    let shared = &fixture.backend.shared;
+    let mut source = fixture.machine.record.clone();
+    source.external_disks = vec![filesystem::DiskRole::Overlay];
+    replace_manifest(&shared.config.state_root, &source)?;
+    let error = FirecrackerSandboxBackend::capture_snapshot_locked(
+        shared,
+        &FirecrackerRequest {
+            sandbox: fixture.request.clone(),
+            egress_proxy: None,
+        },
+        &source.machine_id,
+        &source.spec_hash,
+        "a".repeat(64),
+        SnapshotTemplateLifecycle::Snapshot,
+    )
+    .await
+    .err()
+    .context("external RAM capture accepted")?;
+    assert_eq!(
+        error.to_string(),
+        "Firecracker RAM snapshots do not support external disks; use filesystem snapshots"
+    );
+    assert!(!shared.config.state_root.join("snapshots").exists());
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
@@ -1282,6 +1327,18 @@ pub(super) fn test_shared(
         capacity_gate: Mutex::new(()),
         starting_machines: Arc::new(StdMutex::new(HashSet::new())),
         base_image_digests: StdMutex::new(HashMap::new()),
+        filesystem_disks: StdMutex::new(HashMap::new()),
+        active_filesystem_disks: StdMutex::new(HashMap::new()),
+        uncommitted_allocations: StdMutex::default(),
+        pending_machine_teardowns: StdMutex::default(),
+        #[cfg(target_os = "linux")]
+        stop_cgroup_override: StdMutex::default(),
+        #[cfg(target_os = "linux")]
+        stop_pid_override: StdMutex::default(),
+        #[cfg(target_os = "linux")]
+        egress_init_fault: StdMutex::default(),
+        #[cfg(target_os = "linux")]
+        remove_disk_before_restore_commit: AtomicBool::default(),
     }))
 }
 
@@ -1310,6 +1367,7 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
             "spec",
             None,
             SandboxResourceShape::new(1, 8193),
+            Vec::new(),
         )
         .await
         .unwrap_err();
@@ -1321,19 +1379,20 @@ async fn snapshot_grant_is_part_of_the_allocation_without_changing_its_identity(
     oversized.spec.resources = SandboxResourceShape::new(1, 8193);
     assert!(
         shared
-            .new_machine_record(&oversized, "fc-oversized", "spec", None, None)
+            .new_machine_record(&oversized, "fc-oversized", "spec", None, None, Vec::new())
             .await
             .is_err()
     );
     assert_eq!(fs::read_dir(directory.path().join("manifests"))?.count(), 0);
     assert_eq!(fs::read_dir(directory.path().join("slots"))?.count(), 0);
-    let record = shared
+    let (record, _) = shared
         .new_machine_record(
             &request,
             "fc-grant",
             "spec",
             None,
             SandboxResourceShape::new(1, 8192),
+            Vec::new(),
         )
         .await?;
     let persisted = shared
@@ -1395,7 +1454,7 @@ async fn reapers_skip_busy_families_and_revisit_them_after_release() -> Result<(
             let hash = sandbox_spec_hash(&request.spec);
             let id = machine_id(sandbox, &hash);
             shared
-                .new_machine_record(&request, &id, &hash, None, None)
+                .new_machine_record(&request, &id, &hash, None, None, Vec::new())
                 .await?;
             ids.push(id);
         }
@@ -1419,6 +1478,124 @@ async fn reapers_skip_busy_families_and_revisit_them_after_release() -> Result<(
         reap().await?;
         assert!(backend.shared.load_machine_record(&ids[0]).await?.is_none());
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn lifecycle_backend(root: &Path) -> Result<FirecrackerSandboxBackend> {
+    for name in ["manifests", "leases", "slots"] {
+        fs::create_dir_all(root.join(name))?;
+    }
+    let shared = test_shared(
+        FirecrackerConfig {
+            state_root: root.into(),
+            ..Default::default()
+        },
+        HashMap::new(),
+    )?;
+    Ok(FirecrackerSandboxBackend {
+        external_proxy: None,
+        shared,
+        egress: Arc::new(EgressRuntime::new(None, Arc::new(PublicUpstreamResolver))),
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn workspace_request(id: &str) -> FirecrackerRequest {
+    let mut request = test_request(id, 512);
+    request.lifecycle.idle_ttl = Some(Duration::from_secs(600));
+    request
+        .spec
+        .durable_file_systems
+        .push(crate::DurableFileSystem {
+            name: "workspace".into(),
+            mount_path: "/workspace".into(),
+            mode: FileSystemMountMode::ReadWrite,
+            size_bytes: None,
+        });
+    FirecrackerRequest::from(request)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn expired_external_workspace_still_requires_restore() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let backend = lifecycle_backend(directory.path())?;
+    let shared = &backend.shared;
+    let mut request = workspace_request("expired-workspace");
+    request.lifecycle.idle_ttl = Some(Duration::ZERO);
+    let hash = sandbox_spec_hash(&request.spec);
+    let id = machine_id(&request.sandbox_id, &hash);
+    let role = FirecrackerFilesystemDiskRole::Workspace;
+    let (record, _) = shared
+        .new_machine_record(&request, &id, &hash, None, None, vec![role])
+        .await?;
+    shared.touch_machine_lease(&id).await?;
+    request.sandbox.provider_state = Some(serde_json::to_value(FirecrackerProviderState {
+        machine_id: id.clone(),
+        spec_hash: hash,
+        guest_ip: None,
+    })?);
+
+    backend.reap_expired_machines().await?;
+    assert!(!resource_slot_path(directory.path(), record.slot).try_exists()?);
+    drop(backend);
+    let backend = lifecycle_backend(directory.path())?;
+    let marker = workspace_restore_marker(
+        directory.path(),
+        &sandbox_lifecycle_key(&request.sandbox_id),
+    );
+
+    // Check before rollback removes the allocation. The fixture has no boot image,
+    // so even a fresh local launch would eventually return an error.
+    let result = backend
+        .with_acquisition(async |guard| {
+            let acquired = backend
+                .acquire_resolved_guarded(request.clone(), Arc::clone(&guard))
+                .await;
+            assert!(
+                !guard.is_armed(),
+                "allocated a fresh workspace without restoring the external disk"
+            );
+            acquired
+        })
+        .await;
+    assert!(result.is_err());
+    backend.stop_request(request.sandbox.clone()).await?;
+    assert!(marker.is_file());
+    backend.terminate(request.sandbox).await?;
+    assert!(!marker.exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn expired_external_allocation_releases_slot_and_backing_file() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let backend = lifecycle_backend(root)?;
+    let mut request = FirecrackerRequest::from(test_request("expired-external", 512));
+    request.lifecycle.idle_ttl = Some(Duration::ZERO);
+    let hash = sandbox_spec_hash(&request.spec);
+    let id = machine_id(&request.sandbox_id, &hash);
+    let role = FirecrackerFilesystemDiskRole::Overlay;
+    let (record, _) = backend
+        .shared
+        .new_machine_record(&request, &id, &hash, None, None, vec![role])
+        .await?;
+    let jail = jail_root(&backend.shared.config, &id);
+    fs::create_dir_all(&jail)?;
+    let backing = root.join("backing.ext4");
+    fs::write(&backing, b"overlay")?;
+    fs::hard_link(&backing, jail.join(role.file_name(false)))?;
+    backend.shared.touch_machine_lease(&id).await?;
+    assert!(expired_machine_record(root, &id, SystemTime::now())?.is_some());
+
+    backend.reap_expired_machines().await?;
+
+    let slot_claimed = resource_slot_path(root, record.slot).try_exists()?;
+    let backing_links = fs::metadata(backing)?.nlink();
+    assert_eq!((slot_claimed, backing_links), (false, 1));
     Ok(())
 }
 
@@ -1573,6 +1750,7 @@ async fn idle_reap_closes_egress_before_machine_cleanup_can_fail() -> Result<()>
         spec_hash: "test".into(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: Vec::new(),
         resolved_image: "/images/test.ext4".into(),
         slot: 1,
         network_enabled: false,
@@ -1581,6 +1759,7 @@ async fn idle_reap_closes_egress_before_machine_cleanup_can_fail() -> Result<()>
         idle_ttl_seconds: Some(0),
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     write_manifest(directory.path(), &record)?;
     let shared = test_shared(config, HashMap::new())?;
@@ -1663,6 +1842,7 @@ impl DurableStopFixture {
             spec_hash: sandbox_spec_hash(&request.spec),
             runtime: test_runtime(),
             resource_grant: None,
+            external_disks: Vec::new(),
             resolved_image: request.spec.image.clone(),
             slot: 1,
             network_enabled: false,
@@ -1671,6 +1851,7 @@ impl DurableStopFixture {
             idle_ttl_seconds: None,
             snapshot_template: None,
             snapshot_network_slot: None,
+            workspace_recovery: None,
         };
         write_manifest(directory.path(), &record)?;
         let shared = test_shared(
@@ -1679,6 +1860,7 @@ impl DurableStopFixture {
                 request.sandbox_id.clone(),
                 WarmMachineEntry {
                     egress_proxy: None,
+                    networking: SandboxNetworkPolicy::Disabled,
                     machine_id: record.machine_id.clone(),
                     spec_hash: record.spec_hash.clone(),
                     idle_ttl: None,
@@ -1989,6 +2171,7 @@ fn resource_disks_have_independent_guest_mounts_and_read_only_drives() -> Result
         spec_hash: "resources".into(),
         runtime: test_runtime(),
         resource_grant: None,
+        external_disks: Vec::new(),
         resolved_image: "/base.ext4".into(),
         slot: 1,
         network_enabled: false,
@@ -1997,6 +2180,7 @@ fn resource_disks_have_independent_guest_mounts_and_read_only_drives() -> Result
         idle_ttl_seconds: None,
         snapshot_template: None,
         snapshot_network_slot: None,
+        workspace_recovery: None,
     };
     let configuration =
         firecracker_vm_configuration(&FirecrackerConfig::default(), &request, &record)?;
@@ -2283,36 +2467,12 @@ fn resource_backing_disks_are_private_to_the_thread() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
-    let directory = tempfile::tempdir_in("/tmp")?;
-    for name in ["manifests", "leases", "slots"] {
-        fs::create_dir(directory.path().join(name))?;
-    }
-    let mut shared = test_shared(
-        FirecrackerConfig {
-            state_root: directory.path().into(),
-            ..Default::default()
-        },
-        HashMap::new(),
-    )?;
-    Arc::get_mut(&mut shared)
-        .unwrap()
-        .host_fingerprint
-        .growth_capacity = Some(test_growth_capacity(1, 1024));
-    let mut request = FirecrackerRequest::from(test_request("initial-balloon", 512));
-    request.lifecycle.idle_ttl = Some(Duration::from_secs(600));
-    let spec_hash = sandbox_spec_hash(&request.spec);
-    let id = machine_id(&request.sandbox_id, &spec_hash);
-    let record = shared
-        .new_machine_record(&request, &id, &spec_hash, None, None)
-        .await?;
-    let machine = machine_from_record(&shared.config, record);
-    fs::create_dir_all(machine.vsock_path.parent().unwrap())?;
-    fs::write(shared.pid_path(&id), std::process::id().to_string())?;
-    let guest = UnixListener::bind(&machine.vsock_path)?;
-    let guest_peer = tokio::spawn(async move {
-        for _ in 0..4 {
+pub(super) fn spawn_readiness_guest(
+    guest: UnixListener,
+    requests: usize,
+) -> tokio::task::JoinHandle<Result<()>> {
+    tokio::spawn(async move {
+        for _ in 0..requests {
             let (stream, _) = guest.accept().await?;
             let mut reader = AsyncBufReader::new(stream);
             let mut handshake = String::new();
@@ -2342,7 +2502,69 @@ async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
             stream.write_all(&payload).await?;
         }
         Ok::<_, anyhow::Error>(())
-    });
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_acquisition_preserves_a_successful_retry() -> Result<()> {
+    let directory = tempfile::tempdir_in("/tmp")?;
+    let backend = lifecycle_backend(directory.path())?;
+    let shared = &backend.shared;
+    let mut request = FirecrackerRequest::from(test_request("cancelled-launch", 512));
+    request.lifecycle.idle_ttl = Some(Duration::from_secs(600));
+    let hash = sandbox_spec_hash(&request.spec);
+    let id = machine_id(&request.sandbox_id, &hash);
+    let launch = shared.lifecycle_locks.lock_machine(&id).await;
+    let (record, claim) = shared
+        .new_machine_record(&request, &id, &hash, None, None, Vec::new())
+        .await?;
+    let machine = machine_from_record(&shared.config, record);
+    fs::create_dir_all(machine.vsock_path.parent().unwrap())?;
+    fs::write(shared.pid_path(&id), std::process::id().to_string())?;
+    *shared.stop_pid_override.lock().unwrap() = Some(directory.path().join("no-vmm"));
+    let guest = spawn_readiness_guest(UnixListener::bind(&machine.vsock_path)?, 1);
+
+    // Queue the retry behind the launch lock before cancellation schedules rollback.
+    let mut first = Box::pin(backend.with_acquisition(async |guard| {
+        guard.arm(&machine.record, claim, None);
+        std::future::pending::<SandboxResult<()>>().await
+    }));
+    assert!(futures::poll!(&mut first).is_pending());
+    let mut retry = Box::pin(backend.acquire_resolved(request));
+    assert!(futures::poll!(&mut retry).is_pending());
+    drop(first);
+    drop(launch);
+
+    let handle = tokio::time::timeout(Duration::from_secs(2), retry).await??;
+    tokio::time::timeout(Duration::from_secs(2), guest).await???;
+    let _after_rollback = shared.lifecycle_locks.lock_machine(&id).await;
+    assert_eq!(handle.is_running().await?, Some(true));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
+    let directory = tempfile::tempdir_in("/tmp")?;
+    let mut backend = lifecycle_backend(directory.path())?;
+    let shared = &mut backend.shared;
+    Arc::get_mut(shared)
+        .unwrap()
+        .host_fingerprint
+        .growth_capacity = Some(test_growth_capacity(1, 1024));
+    let mut request = FirecrackerRequest::from(test_request("initial-balloon", 512));
+    request.lifecycle.idle_ttl = Some(Duration::from_secs(600));
+    let spec_hash = sandbox_spec_hash(&request.spec);
+    let id = machine_id(&request.sandbox_id, &spec_hash);
+    let (record, _) = shared
+        .new_machine_record(&request, &id, &spec_hash, None, None, Vec::new())
+        .await?;
+    let machine = machine_from_record(&shared.config, record);
+    fs::create_dir_all(machine.vsock_path.parent().unwrap())?;
+    fs::write(shared.pid_path(&id), std::process::id().to_string())?;
+    let guest = UnixListener::bind(&machine.vsock_path)?;
+    let guest_peer = spawn_readiness_guest(guest, 4);
     let api = StdUnixListener::bind(jail_root(&shared.config, &id).join("run/firecracker.socket"))?;
     let (waiting, inflation_waiting) = tokio::sync::oneshot::channel();
     let (release, inflated) = tokio::sync::oneshot::channel();
@@ -2377,11 +2599,6 @@ async fn cancelled_acquisition_retains_balloon_readiness_lock() -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     });
-    let backend = FirecrackerSandboxBackend {
-        external_proxy: None,
-        shared,
-        egress: Arc::new(EgressRuntime::new(None, Arc::new(PublicUpstreamResolver))),
-    };
     let acquiring = {
         let backend = backend.clone();
         let request = request.clone();
@@ -2422,6 +2639,7 @@ async fn lease_renewal_does_not_wait_for_growth_or_recreate_deleted_leases() -> 
                 machine_id: id.into(),
                 spec_hash: "spec".into(),
                 egress_proxy: None,
+                networking: SandboxNetworkPolicy::Disabled,
                 idle_ttl: Some(Duration::from_secs(60)),
                 last_used_at: Instant::now(),
             },

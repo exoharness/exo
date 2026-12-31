@@ -155,12 +155,9 @@ pub(super) async fn resolve_image(
     // used without contacting the registry again. This keeps ECR authentication
     // and manifest lookup out of every warm VM launch.
     // https://github.com/opencontainers/distribution-spec/blob/main/spec.md#pulling-manifests
-    if let Some(source_digest) = immutable_reference_digest(&reference)? {
-        let cache_dir = cache_image_dir(&cache_root, &platform, source_digest)?;
-        if cache_dir.try_exists()? {
-            tracing::Span::current().record("cache_hit", true);
-            return validate_cache_entry(&cache_dir, source_digest, None, &platform);
-        }
+    if let Some(image) = cached_pinned_image(&cache_root, &reference, &platform)? {
+        tracing::Span::current().record("cache_hit", true);
+        return Ok(image);
     }
 
     tracing::Span::current().record("cache_hit", false);
@@ -331,6 +328,32 @@ fn looks_like_local_image(source: &str) -> bool {
         || source.starts_with("./")
         || source.starts_with("../")
         || source.ends_with(".ext4")
+}
+
+pub(super) fn cached_pinned_rootfs(state_root: &Path, source: &str) -> Result<Option<PathBuf>> {
+    if !source.contains('@') || looks_like_local_image(source) {
+        return Ok(None);
+    }
+    cached_pinned_image(
+        &state_root.join("images"),
+        &source.parse::<Reference>()?,
+        &current_platform()?,
+    )
+}
+
+fn cached_pinned_image(
+    cache_root: &Path,
+    reference: &Reference,
+    platform: &str,
+) -> Result<Option<PathBuf>> {
+    let Some(digest) = immutable_reference_digest(reference)? else {
+        return Ok(None);
+    };
+    let directory = cache_image_dir(cache_root, platform, digest)?;
+    if !directory.try_exists()? {
+        return Ok(None);
+    }
+    validate_cache_entry(&directory, digest, None, platform).map(Some)
 }
 
 fn immutable_reference_digest(reference: &Reference) -> Result<Option<&str>> {

@@ -6,6 +6,8 @@ use std::fs::{self, File, TryLockError};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+pub(super) const MAX_MANIFEST_BYTES: usize = 1_048_576;
+
 pub(super) fn exclusive_lock(path: &Path) -> Result<SnapshotLease> {
     let file = File::options()
         .read(true)
@@ -45,10 +47,10 @@ pub(super) fn read_lease(directory: &Path) -> Result<SnapshotLease> {
 pub(super) fn read_manifest<M: DeserializeOwned>(directory: &Path) -> Result<M> {
     let file = File::open(directory.join("manifest.json"))?;
     ensure!(
-        file.metadata()?.len() <= 1_048_576,
+        file.metadata()?.len() <= MAX_MANIFEST_BYTES as u64,
         "capture manifest exceeds its limit"
     );
-    Ok(serde_json::from_reader(file)?)
+    Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
 }
 
 pub(super) fn directories(root: &Path) -> Result<impl Iterator<Item = Result<PathBuf>>> {
