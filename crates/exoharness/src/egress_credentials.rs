@@ -397,6 +397,7 @@ pub(crate) struct NetworkPolicy {
     unrestricted: bool,
     enabled: bool,
     ports: Option<Vec<u16>>,
+    proxy_authorizes_https: bool,
 }
 impl NetworkPolicy {
     pub(crate) fn new(policy: &crate::EgressPolicy) -> Result<Self> {
@@ -418,6 +419,7 @@ impl NetworkPolicy {
             unrestricted: policy.networking == crate::SandboxNetworkPolicy::Unrestricted,
             enabled: policy.networking_enabled(),
             ports: policy.allowed_tcp_ports.clone(),
+            proxy_authorizes_https: policy.proxy_authorizes_https,
         })
     }
     #[cfg(feature = "basic-backend")]
@@ -430,6 +432,9 @@ impl NetworkPolicy {
     }
     pub(crate) fn permits_host(&self, host: &str) -> bool {
         self.enabled && (self.unrestricted || self.hosts.contains(host))
+    }
+    pub(crate) fn proxy_authorizes_https(&self) -> bool {
+        self.enabled && self.proxy_authorizes_https
     }
     pub(crate) fn check_port(&self, port: u16) -> Result<()> {
         ensure!(

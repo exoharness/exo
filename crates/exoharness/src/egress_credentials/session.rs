@@ -171,6 +171,7 @@ mod tests {
             .await?;
         let conversation = agent.new_conversation(Default::default()).await?;
         let policy = EgressPolicy {
+            proxy_authorizes_https: false,
             networking: SandboxNetworkPolicy::Unrestricted,
             allowed_tcp_ports: None,
             credentials: vec![EgressCredentialBinding {

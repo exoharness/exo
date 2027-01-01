@@ -888,6 +888,7 @@ async fn filesystem_snapshot_suspend_restart_and_import_round_trip() -> Result<(
     for id in ["seed-first", "seed-second"] {
         let mut target = native_request(&config, id, &image)?;
         target.policy = crate::EgressPolicy {
+            proxy_authorizes_https: false,
             networking: SandboxNetworkPolicy::Limited {
                 allowed_hosts: vec!["github.com".into()],
             },

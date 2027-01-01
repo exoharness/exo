@@ -38,6 +38,7 @@ pub struct EnvironmentDefinition {
 impl EnvironmentDefinition {
     pub fn policy(&self) -> Option<EgressPolicy> {
         self.networking.clone().map(|networking| EgressPolicy {
+            proxy_authorizes_https: false,
             networking,
             allowed_tcp_ports: self.allowed_tcp_ports.clone(),
             credentials: self.credentials.clone(),

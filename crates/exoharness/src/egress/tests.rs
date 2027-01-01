@@ -1,4 +1,4 @@
-use super::transport::dns_response;
+use super::transport::{NetworkDns, SYNTHETIC_IP, dns_response, network_dns_response};
 use super::*;
 use crate::egress_credentials::PLACEHOLDER_PREFIX;
 use crate::{CredentialInjectionLocation, CredentialNetworkPolicy};
@@ -502,6 +502,7 @@ fn identity(sandbox_id: &str) -> EgressIdentity {
 
 fn policy() -> EgressPolicy {
     EgressPolicy {
+        proxy_authorizes_https: false,
         allowed_tcp_ports: None,
         networking: SandboxNetworkPolicy::Limited {
             allowed_hosts: vec!["api.test".into(), "public.test".into()],
@@ -1288,6 +1289,52 @@ fn empty_credential_allowlist_does_not_inherit_sandbox_hosts() -> Result<()> {
         path: "/auth".into(),
         method: Method::GET
     }));
+    Ok(())
+}
+
+// With `proxy_authorizes_https`, DNS answers a name outside the policy with the proxy's address
+// and never looks it up, so the firewall doesn't open to the name's real addresses. Without it, the
+// name doesn't exist.
+#[tokio::test]
+async fn dns_answers_any_name_only_when_the_proxy_authorizes_https() -> Result<()> {
+    use hickory_proto::op::Query;
+    use hickory_proto::rr::{Name, RData};
+    struct NoLookups;
+    #[async_trait::async_trait]
+    impl NetworkDns for NoLookups {
+        async fn resolve(&self, _source: Ipv4Addr, host: &str) -> Result<Vec<Ipv4Addr>> {
+            bail!("looked up {host}")
+        }
+    }
+    let hosts = HashSet::from(["api.test".to_owned()]);
+    let mut query = Message::new();
+    query.set_id(7).add_query(Query::query(
+        Name::from_ascii("routed.test")?,
+        RecordType::A,
+    ));
+    for any_name in [false, true] {
+        let response = Message::from_vec(
+            &network_dns_response(
+                Some(&hosts),
+                any_name,
+                Some(&NoLookups),
+                Ipv4Addr::LOCALHOST.into(),
+                &query.to_vec()?,
+            )
+            .await?,
+        )?;
+        let answers = response
+            .answers()
+            .iter()
+            .map(|record| record.data().clone())
+            .collect::<Vec<_>>();
+        if any_name {
+            assert_eq!(answers, [RData::A(SYNTHETIC_IP.into())]);
+        } else {
+            assert_eq!(response.response_code(), ResponseCode::NXDomain);
+            assert!(answers.is_empty());
+        }
+    }
     Ok(())
 }
 
@@ -2618,6 +2665,57 @@ async fn hosted_proxy_routes_private_streams_by_session_without_dns_fallback() -
         .await?;
     assert_eq!(other.text().await?, "anonymous");
     assert_eq!(upstream.connections.load(Ordering::SeqCst), 1);
+    cancel.cancel();
+    server.await??;
+    Ok(())
+}
+
+// With `proxy_authorizes_https`, a worker sends HTTPS for a host outside its own policy to the
+// external proxy, which decides. Without it, the worker rejects the host itself.
+#[tokio::test]
+async fn worker_lets_the_external_proxy_authorize_https_hosts() -> Result<()> {
+    let upstream = Upstream::start().await?;
+    let authorizer = TestProxyAuthorizer::new(&upstream)?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn(serve_connect_proxy(
+        listener,
+        authorizer.clone(),
+        cancel.clone(),
+    ));
+    for delegated in [false, true] {
+        let policy = EgressPolicy {
+            networking: SandboxNetworkPolicy::Limited {
+                allowed_hosts: vec!["api.test".into()],
+            },
+            credentials: Vec::new(),
+            proxy_authorizes_https: delegated,
+            ..policy()
+        };
+        let worker = worker_proxy(
+            ExternalProxyConfig {
+                url: format!("http://{address}").parse()?,
+                username: "sandbox".into(),
+                password: "second".into(),
+                ca_pem: authorizer.ca_pem.clone(),
+                environment: HashMap::new(),
+                credential_authorizations: HashMap::new(),
+            },
+            &policy,
+        )
+        .await?;
+        let response = client(&worker)?
+            .get("https://public.test/auth")
+            .send()
+            .await;
+        if delegated {
+            assert_eq!(response?.text().await?, "anonymous");
+        } else {
+            assert!(response.is_err());
+        }
+        worker.shutdown().await?;
+    }
     cancel.cancel();
     server.await??;
     Ok(())
