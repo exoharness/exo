@@ -1374,7 +1374,7 @@ impl FirecrackerSandboxBackend {
 
     async fn egress_transport(
         &self,
-        policy: &crate::SandboxNetworkPolicy,
+        policy: &crate::EgressPolicy,
     ) -> Result<Arc<dyn crate::egress::EgressTransport>> {
         Ok(Arc::new(
             native_egress_transport(
@@ -5292,9 +5292,10 @@ fn network_firewall_rules(
 
 pub(super) async fn native_egress_transport(
     state_root: &Path,
-    policy: &SandboxNetworkPolicy,
+    egress: &crate::EgressPolicy,
     listen: Option<crate::EgressListenConfig>,
 ) -> Result<crate::egress::LocalEgressTransport> {
+    let policy = &egress.networking;
     // The port to macOS connects to the proxy from the Mac itself.
     let listen = listen.or_else(|| {
         cfg!(target_os = "macos").then_some(crate::EgressListenConfig {
@@ -5305,7 +5306,7 @@ pub(super) async fn native_egress_transport(
             dns_port: 0,
         })
     });
-    crate::egress::LocalEgressTransport::for_policy_with_dns(
+    let transport = crate::egress::LocalEgressTransport::for_policy_with_dns(
         policy,
         listen,
         Some(Arc::new(FirecrackerDns {
@@ -5317,7 +5318,11 @@ pub(super) async fn native_egress_transport(
             )),
         })),
     )
-    .await
+    .await?;
+    transport
+        .proxy_authorizes_https
+        .store(egress.proxy_authorizes_https, Ordering::SeqCst);
+    Ok(transport)
 }
 
 struct FirecrackerDns {

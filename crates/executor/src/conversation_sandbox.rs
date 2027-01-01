@@ -533,6 +533,7 @@ mod tests {
                 .await?;
             let config = ConversationConfig {
                 egress_policy: Some(exoharness::EgressPolicy {
+                    proxy_authorizes_https: false,
                     networking: exoharness::SandboxNetworkPolicy::Unrestricted,
                     allowed_tcp_ports: Some(vec![443]),
                     credentials: vec![],

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -26,7 +26,7 @@ const DNS_BUFFER_SIZE: usize = 4096;
 const DNS_BIND_ATTEMPTS: usize = 16;
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-const SYNTHETIC_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+pub(super) const SYNTHETIC_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
 /// The network side of a proxy: endpoint addresses and incoming byte streams.
 /// This layer never receives credentials or the TLS signing key.
@@ -72,6 +72,8 @@ pub struct LocalEgressTransport {
     // rejects 0.0.0.0 so the sentinel cannot collide with a real source.
     source: Arc<AtomicU32>,
     hosts: Arc<RwLock<Option<HashSet<String>>>>,
+    /// Set by `EgressPolicy::proxy_authorizes_https`: DNS answers names outside `hosts` too.
+    pub(crate) proxy_authorizes_https: Arc<AtomicBool>,
     resolver: Option<Arc<dyn NetworkDns>>,
     cancel: CancellationToken,
 }
@@ -238,10 +240,12 @@ impl LocalEgressTransport {
         let dns = Arc::new(Socket::new(dns));
         let dns_tcp = Arc::new(Socket::new(dns_tcp));
         let hosts = Arc::new(RwLock::new(hosts));
+        let proxy_authorizes_https = Arc::new(AtomicBool::new(false));
         tokio::spawn(serve_dns(
             dns.clone(),
             dns_tcp.clone(),
             hosts.clone(),
+            proxy_authorizes_https.clone(),
             resolver.clone(),
             source.clone(),
             cancel.clone(),
@@ -254,6 +258,7 @@ impl LocalEgressTransport {
             dns_tcp,
             source,
             hosts,
+            proxy_authorizes_https,
             resolver,
             cancel,
         })
@@ -284,6 +289,8 @@ impl EgressTransport for LocalEgressTransport {
                 .await?;
         }
         *current = hosts;
+        self.proxy_authorizes_https
+            .store(policy.proxy_authorizes_https, Ordering::SeqCst);
         Ok(())
     }
 
@@ -364,6 +371,7 @@ async fn serve_dns(
     dns: Arc<Socket<UdpSocket>>,
     tcp: Arc<Socket<TcpListener>>,
     hosts: Arc<RwLock<Option<HashSet<String>>>>,
+    any_name: Arc<AtomicBool>,
     resolver: Option<Arc<dyn NetworkDns>>,
     source: Arc<AtomicU32>,
     cancel: CancellationToken,
@@ -390,12 +398,13 @@ async fn serve_dns(
                 if !accepts_peer(&source, peer) || tasks.len() >= MAX_DNS_TASKS { continue; }
                 let guest = Ipv4Addr::from(source.load(Ordering::SeqCst)).into();
                 let hosts = hosts.clone();
+                let any_name = any_name.clone();
                 let resolver = resolver.clone();
                 let dns = dns.clone();
                 let query = buffer[..size].to_vec();
                 tasks.spawn(async move {
                     let hosts = hosts.read().await;
-                    let answer = network_dns_response(hosts.as_ref(), resolver.as_deref(), guest, &query).await?;
+                    let answer = network_dns_response(hosts.as_ref(), any_name.load(Ordering::SeqCst), resolver.as_deref(), guest, &query).await?;
                     dns.send_to(&answer, peer).await?;
                     Ok::<_, anyhow::Error>(())
                 });
@@ -414,6 +423,7 @@ async fn serve_dns(
                 if !accepts_peer(&source, peer) || tasks.len() >= MAX_DNS_TASKS { continue; }
                 let guest = Ipv4Addr::from(source.load(Ordering::SeqCst)).into();
                 let hosts = hosts.clone();
+                let any_name = any_name.clone();
                 let resolver = resolver.clone();
                 tasks.spawn(async move {
                     tokio::time::timeout(IO_TIMEOUT, async {
@@ -422,7 +432,7 @@ async fn serve_dns(
                         let mut bytes = vec![0; size as usize];
                         stream.read_exact(&mut bytes).await?;
                         let hosts = hosts.read().await;
-                        let answer = network_dns_response(hosts.as_ref(), resolver.as_deref(), guest, &bytes).await?;
+                        let answer = network_dns_response(hosts.as_ref(), any_name.load(Ordering::SeqCst), resolver.as_deref(), guest, &bytes).await?;
                         stream.write_u16(answer.len().try_into()?).await?;
                         stream.write_all(&answer).await?;
                         Ok::<_, anyhow::Error>(())
@@ -433,13 +443,19 @@ async fn serve_dns(
     }
     tasks.shutdown().await;
 }
-async fn network_dns_response(
+pub(super) async fn network_dns_response(
     hosts: Option<&HashSet<String>>,
+    any_name: bool,
     resolver: Option<&dyn NetworkDns>,
     source: IpAddr,
     query: &[u8],
 ) -> Result<Vec<u8>> {
     let answer = dns_response(hosts, query)?;
+    if any_name && Message::from_vec(&answer)?.response_code() == ResponseCode::NXDomain {
+        // The external proxy decides whether the host is allowed. Answer with the proxy's address
+        // without looking the name up, so the firewall stays closed to it.
+        return dns_response(None, query);
+    }
     let Some(resolver) = resolver else {
         return Ok(answer);
     };

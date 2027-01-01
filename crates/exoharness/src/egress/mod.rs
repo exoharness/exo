@@ -183,7 +183,11 @@ impl SessionState {
             .expect("egress connections poisoned");
         let state = connections.state.clone();
         state.check_port(port)?;
-        ensure!(state.network.permits_host(host), "host is not allowed");
+        let permitted = match (port, opaque) {
+            (443, false) => state.permits_https(host),
+            _ => state.network.permits_host(host),
+        };
+        ensure!(permitted, "host is not allowed");
         ensure!(
             !opaque || state.network.unrestricted(),
             "opaque TCP requires unrestricted networking"
@@ -343,6 +347,13 @@ impl Drop for EgressProxy {
 }
 
 impl State {
+    /// Whether HTTPS to `host` is allowed here, or goes to the external proxy, which decides.
+    /// Without an external proxy, the policy's hosts decide.
+    fn permits_https(&self, host: &str) -> bool {
+        self.network.permits_host(host)
+            || (self.external.is_some() && self.network.proxy_authorizes_https())
+    }
+
     fn preserves(
         &self,
         next: &Self,
@@ -1018,7 +1029,7 @@ where
     let (read, write) = tokio::io::split(stream);
     let mut stream = tokio::io::join(std::io::Cursor::new(prefix).chain(read), write);
     let state = session.destination(&host, 443, false)?;
-    ensure!(state.network.permits_host(&host), "host is not allowed");
+    ensure!(state.permits_https(&host), "host is not allowed");
     if state.hosts.contains(&host)
         && let Some(tls) = tls
     {

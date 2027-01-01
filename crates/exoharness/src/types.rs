@@ -965,6 +965,12 @@ pub struct EgressPolicy {
     pub allowed_tcp_ports: Option<Vec<u16>>,
     #[serde(default)]
     pub credentials: Vec<EgressCredentialBinding>,
+    /// Lets the external proxy decide which HTTPS hosts the sandbox reaches, beyond
+    /// `networking`. DNS answers every name without looking it up, and HTTPS to a host that
+    /// `networking` doesn't allow goes to the proxy, which can reject it. Requires an external
+    /// proxy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_authorizes_https: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1035,6 +1041,7 @@ impl From<SandboxNetworkPolicy> for EgressPolicy {
             networking,
             allowed_tcp_ports: None,
             credentials: Vec::new(),
+            proxy_authorizes_https: false,
         }
     }
 }

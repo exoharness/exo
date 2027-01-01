@@ -1689,6 +1689,7 @@ async fn template_restore_with_restricted_egress_still_validates_mounts() -> Res
     })?;
     let request = SandboxRequest {
         policy: crate::EgressPolicy {
+            proxy_authorizes_https: false,
             networking: SandboxNetworkPolicy::Limited {
                 allowed_hosts: vec!["github.com".into()],
             },

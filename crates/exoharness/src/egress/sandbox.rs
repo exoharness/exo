@@ -430,12 +430,12 @@ impl<H: ManagedSandboxHandle + 'static> EgressRuntime<H> {
         terminate: impl Future<Output = Result<()>>,
     ) -> crate::SandboxResult<Arc<H>>
     where
-        T: FnOnce(crate::SandboxNetworkPolicy) -> TF,
+        T: FnOnce(crate::EgressPolicy) -> TF,
         TF: Future<Output = Result<Arc<dyn EgressTransport>>>,
         B: FnOnce(Option<Arc<SandboxEgress>>) -> BF,
         BF: Future<Output = crate::SandboxResult<H>>,
     {
-        let policy = request.policy.networking.clone();
+        let policy = request.policy.clone();
         self.acquire_with_proxy(
             mode,
             request,
