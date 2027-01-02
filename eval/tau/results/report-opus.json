@@ -1,0 +1,334 @@
+{
+  "held_out": {
+    "exocode-opus55-med-s300": {
+      "trials": 36,
+      "passed": 22,
+      "pass^1": 0.6111111111111112,
+      "input_per_trial": 820824.9722222222,
+      "output_per_trial": 5182.611111111111,
+      "cached_share": 0.9551668191273285,
+      "calls_per_trial": 21.805555555555557,
+      "minutes_per_trial": 1.7467102045126484,
+      "agent_cost_per_trial": 0.48884493166666665,
+      "customer_cost_per_trial": 0.022648205555555558,
+      "agent_cost_per_pass": 0.79992807
+    },
+    "plain Opus 5.5": {
+      "trials": 36,
+      "passed": 19,
+      "pass^1": 0.5277777777777778,
+      "input_per_trial": 615341.3888888889,
+      "output_per_trial": 6328.277777777777,
+      "cached_share": null,
+      "calls_per_trial": 22.083333333333332,
+      "minutes_per_trial": 1.5106446388121522,
+      "agent_cost_per_trial": 0.4591870433333334,
+      "customer_cost_per_trial": 0.024433154166666665,
+      "agent_cost_per_pass": 0.8700386084210527
+    }
+  },
+  "training": {
+    "exocode-opus55-med-s300": {
+      "tasks": 61,
+      "passed": 29,
+      "agent_cost": 60.93898733999997,
+      "feedback_cost": 26.260796540000015,
+      "customer_cost": 1.666841,
+      "hours": 2.8613091982735526,
+      "curve": [
+        {
+          "positions": "1-10",
+          "passed": 4,
+          "tasks": 10,
+          "calls_per_task": 34.1,
+          "input_per_call": 35483.26686217009,
+          "cached_share": 0.9125737181971858
+        },
+        {
+          "positions": "11-20",
+          "passed": 6,
+          "tasks": 10,
+          "calls_per_task": 28.4,
+          "input_per_call": 30771.316901408452,
+          "cached_share": 0.8918525964023108
+        },
+        {
+          "positions": "21-30",
+          "passed": 5,
+          "tasks": 10,
+          "calls_per_task": 34.4,
+          "input_per_call": 32900.70930232558,
+          "cached_share": 0.9089089759498363
+        },
+        {
+          "positions": "31-40",
+          "passed": 5,
+          "tasks": 10,
+          "calls_per_task": 31.4,
+          "input_per_call": 34202.07324840764,
+          "cached_share": 0.8948828948518877
+        },
+        {
+          "positions": "41-50",
+          "passed": 4,
+          "tasks": 10,
+          "calls_per_task": 26.2,
+          "input_per_call": 33048.50381679389,
+          "cached_share": 0.8901766868682949
+        },
+        {
+          "positions": "51-60",
+          "passed": 5,
+          "tasks": 10,
+          "calls_per_task": 30.5,
+          "input_per_call": 37456.744262295084,
+          "cached_share": 0.9112952759410264
+        },
+        {
+          "positions": "61-61",
+          "passed": 0,
+          "tasks": 1,
+          "calls_per_task": 50.0,
+          "input_per_call": 42582.34,
+          "cached_share": 0.9067970430934514
+        }
+      ],
+      "total_cost_incl_learning": 81.01958127999997
+    }
+  },
+  "transfer": {
+    "task_002": {
+      "case_type": "card-application",
+      "same_type_in_training": 5,
+      "closest": "task_001",
+      "similarity": 0.87
+    },
+    "task_004": {
+      "case_type": "transfer-only",
+      "same_type_in_training": 7,
+      "closest": "task_012",
+      "similarity": 1.0
+    },
+    "task_010": {
+      "case_type": "referral",
+      "same_type_in_training": 4,
+      "closest": "task_016",
+      "similarity": 0.47
+    },
+    "task_014": {
+      "case_type": "transfer-only",
+      "same_type_in_training": 7,
+      "closest": "task_012",
+      "similarity": 0.68
+    },
+    "task_018": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_017",
+      "similarity": 0.76
+    },
+    "task_020": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_017",
+      "similarity": 0.8
+    },
+    "task_021": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_019",
+      "similarity": 0.76
+    },
+    "task_023": {
+      "case_type": "card-application",
+      "same_type_in_training": 5,
+      "closest": "task_063",
+      "similarity": 0.42
+    },
+    "task_024": {
+      "case_type": "card-application",
+      "same_type_in_training": 5,
+      "closest": "task_025",
+      "similarity": 0.78
+    },
+    "task_026": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_017",
+      "similarity": 0.53
+    },
+    "task_027": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_017",
+      "similarity": 0.77
+    },
+    "task_028": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_022",
+      "similarity": 0.51
+    },
+    "task_029": {
+      "case_type": "cash-back",
+      "same_type_in_training": 3,
+      "closest": "task_017",
+      "similarity": 0.71
+    },
+    "task_031": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_041",
+      "similarity": 0.75
+    },
+    "task_036": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_016",
+      "similarity": 0.2
+    },
+    "task_037": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_041",
+      "similarity": 0.6
+    },
+    "task_038": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_041",
+      "similarity": 0.6
+    },
+    "task_039": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_041",
+      "similarity": 0.8
+    },
+    "task_040": {
+      "case_type": "credit-card-dispute",
+      "same_type_in_training": 4,
+      "closest": "task_041",
+      "similarity": 1.0
+    },
+    "task_043": {
+      "case_type": "credit-card-closure",
+      "same_type_in_training": 4,
+      "closest": "task_048",
+      "similarity": 0.62
+    },
+    "task_045": {
+      "case_type": "credit-card-closure",
+      "same_type_in_training": 4,
+      "closest": "task_048",
+      "similarity": 0.7
+    },
+    "task_046": {
+      "case_type": "info-only",
+      "same_type_in_training": 1,
+      "closest": "task_041",
+      "similarity": 0.38
+    },
+    "task_051": {
+      "case_type": "credit-limit",
+      "same_type_in_training": 3,
+      "closest": "task_050",
+      "similarity": 0.6
+    },
+    "task_052": {
+      "case_type": "credit-limit",
+      "same_type_in_training": 3,
+      "closest": "task_050",
+      "similarity": 0.79
+    },
+    "task_055": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_057",
+      "similarity": 0.78
+    },
+    "task_058": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_063",
+      "similarity": 0.68
+    },
+    "task_060": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_066",
+      "similarity": 0.67
+    },
+    "task_061": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_057",
+      "similarity": 0.57
+    },
+    "task_070": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_062",
+      "similarity": 0.54
+    },
+    "task_071": {
+      "case_type": "accounts-open-close",
+      "same_type_in_training": 13,
+      "closest": "task_056",
+      "similarity": 0.51
+    },
+    "task_073": {
+      "case_type": "checking-fees",
+      "same_type_in_training": 2,
+      "closest": "task_072",
+      "similarity": 0.74
+    },
+    "task_079": {
+      "case_type": "debit-card-problem",
+      "same_type_in_training": 4,
+      "closest": "task_078",
+      "similarity": 0.88
+    },
+    "task_085": {
+      "case_type": "debit-card-dispute",
+      "same_type_in_training": 6,
+      "closest": "task_083",
+      "similarity": 0.68
+    },
+    "task_088": {
+      "case_type": "debit-card-dispute",
+      "same_type_in_training": 6,
+      "closest": "task_087",
+      "similarity": 0.73
+    },
+    "task_094": {
+      "case_type": "savings-interest",
+      "same_type_in_training": 4,
+      "closest": "task_095",
+      "similarity": 0.95
+    },
+    "task_098": {
+      "case_type": "referral",
+      "same_type_in_training": 4,
+      "closest": "task_101",
+      "similarity": 0.77
+    }
+  },
+  "by_closeness": {
+    "high (>= 0.6)": {
+      "tasks": 27,
+      "exocode-opus55-med-s300": 0.7037037037037037,
+      "plain Opus 5.5": 0.5925925925925926
+    },
+    "medium (0.4-0.6)": {
+      "tasks": 7,
+      "exocode-opus55-med-s300": 0.2857142857142857,
+      "plain Opus 5.5": 0.2857142857142857
+    },
+    "low (< 0.4)": {
+      "tasks": 2,
+      "exocode-opus55-med-s300": 0.5,
+      "plain Opus 5.5": 0.5
+    }
+  }
+}

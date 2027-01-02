@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "description": "Sandbox runtime (srt) for the shell tool of τ-bench's banking_knowledge domain",
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.23"
+  }
+}
